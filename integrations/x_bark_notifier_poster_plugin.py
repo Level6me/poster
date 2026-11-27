@@ -1,4 +1,4 @@
-"""x-bark-notifier -> Poster 富文本与实时卡片推送适配插件。
+"""x-bark-notifier -> Poster 标准消息推送协议 (v1) 适配客户端。
 
 可直接放入 x-bark-notifier 或任何 Python 自动化脚本中使用，零额外第三方依赖（仅用标准库 urllib）。
 """
@@ -23,11 +23,20 @@ def _is_local_target(base_url: str) -> bool:
 
 
 class PosterClient:
-    """轻量级 Poster API 客户端，支持富文本推送、双语推文卡与实时数据卡原地刷新。"""
+    """轻量级 Poster 标准 v1 API 客户端，支持富文本推送、双语推文卡与实时数据卡原地刷新。"""
 
-    def __init__(self, base_url: str, push_key: str, *, timeout: float = 10.0, bypass_proxy: bool | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        push_key: str,
+        *,
+        source: str = "x-bark-notifier",
+        timeout: float = 10.0,
+        bypass_proxy: bool | None = None,
+    ):
         self.base_url = base_url.rstrip("/")
         self.push_key = push_key.strip()
+        self.source = source.strip() or "poster-client"
         self.timeout = timeout
         use_direct = _is_local_target(self.base_url) if bypass_proxy is None else bypass_proxy
         self._opener = (
@@ -48,8 +57,10 @@ class PosterClient:
             return json.loads(raw) if raw else {"ok": True}
 
     def push(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """发送标准富文本/结构化消息。"""
-        return self._request("POST", "/api/v1/push", payload)
+        """发送符合 Poster v1 规范的富文本/结构化消息。"""
+        body = dict(payload)
+        body.setdefault("source", self.source)
+        return self._request("POST", "/api/v1/push", body)
 
     def push_bilingual_tweet(
         self,
@@ -66,37 +77,35 @@ class PosterClient:
         tags: list[str] | None = None,
         level: str = "active",
     ) -> dict[str, Any]:
-        """推送双语对照推文卡（无 4KB 字符限制，支持多图画廊与一键跳原文）。"""
-        blocks: list[dict[str, Any]] = [
-            {
-                "type": "bilingual",
-                "translation": translation.strip(),
-                "original": original.strip(),
-            }
-        ]
-        imgs = [u for u in (images or []) if u]
-        if imgs:
-            blocks.append({"type": "gallery", "images": imgs})
+        """推送标准双语对照推文卡（无 4KB 字符限制，自动整合画廊缩略图与一键跳原文）。"""
+        clean_handle = author_handle.strip().lstrip("@")
+        clean_zh = translation.strip()
+        clean_orig = original.strip()
+        imgs = [u.strip() for u in (images or []) if u and u.strip()]
 
         actions: list[dict[str, Any]] = []
         if tweet_url:
             actions.append({"type": "open_url", "label": "查看原推 ↗", "url": tweet_url, "tone": "accent"})
-        if translation:
-            actions.append({"type": "copy", "label": "复制译文", "value": translation.strip()})
+        if clean_zh:
+            actions.append({"type": "copy", "label": "复制译文", "value": clean_zh})
+
+        clean_tags = [t.strip().lstrip("#") for t in (tags or ["X", clean_handle]) if t and t.strip().lstrip("#")]
 
         return self.push(
             {
                 "channel": channel,
-                "thread": thread or f"@{author_handle.lstrip('@')}",
-                "title": f"{author_name} (@{author_handle.lstrip('@')})",
+                "thread": thread or f"@{clean_handle}",
+                "title": f"{author_name.strip()} (@{clean_handle})" if clean_handle else author_name.strip(),
                 "subtitle": "X 社媒动态",
-                "summary": translation.strip()[:140] or original.strip()[:140],
+                "summary": (clean_zh or clean_orig)[:140],
                 "icon": avatar_url,
-                "image": imgs[0] if imgs else "",
                 "images": imgs,
                 "url": tweet_url,
-                "tags": tags or ["X", author_handle.lstrip("@")],
-                "blocks": blocks,
+                "tags": clean_tags,
+                "bilingual": {
+                    "translation": clean_zh,
+                    "original": clean_orig,
+                },
                 "actions": actions,
                 "level": level,
             }
@@ -106,6 +115,7 @@ class PosterClient:
         """创建或全量更新实时数据卡片（默认静默不弹打扰通知）。"""
         body = dict(payload)
         body.setdefault("notify", False)
+        body.setdefault("source", self.source)
         return self._request("PUT", f"/api/v1/cards/{urllib.parse.quote(card_key, safe='')}", body)
 
     def patch_live_card(
@@ -114,14 +124,16 @@ class PosterClient:
         *,
         metrics: dict[str, Any] | list[dict[str, Any]] | None = None,
         progress: dict[str, Any] | int | None = None,
-        timeline_append: dict[str, Any] | None = None,
+        timeline_append: dict[str, Any] | str | None = None,
         title: str | None = None,
+        subtitle: str | None = None,
         footer: str | None = None,
+        tone: str | None = None,
         notify: bool = False,
         level: str = "active",
     ) -> dict[str, Any]:
         """原地静默增量刷新实时卡片（仅 Deep Merge 变化指标，记录趋势曲线，不新增历史记录）。"""
-        patch: dict[str, Any] = {"notify": notify, "level": level}
+        patch: dict[str, Any] = {"notify": notify, "level": level, "source": self.source}
         if metrics is not None:
             patch["metrics"] = metrics
         if progress is not None:
@@ -130,8 +142,12 @@ class PosterClient:
             patch["timeline_append"] = timeline_append
         if title is not None:
             patch["title"] = title
+        if subtitle is not None:
+            patch["subtitle"] = subtitle
         if footer is not None:
             patch["footer"] = footer
+        if tone is not None:
+            patch["tone"] = tone
         return self._request("PATCH", f"/api/v1/cards/{urllib.parse.quote(card_key, safe='')}", patch)
 
     def delete_card(self, card_key: str) -> dict[str, Any]:

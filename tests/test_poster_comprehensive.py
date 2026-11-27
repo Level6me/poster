@@ -754,5 +754,195 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 429)
 
 
+class TestMessagePushStandardizationV1(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = PosterDB(Path(self.tmp.name) / "std.db")
+        self.pushed_events: list[dict] = []
+
+        def _fake_sender(**kwargs):
+            self.pushed_events.append(kwargs)
+            return {"ok": True, "status": 201, "gone": False, "error": ""}
+
+        self.svc = PosterService(self.db, start_background=False, web_push_sender=_fake_sender)
+        p256dh, auth, _, _ = _make_fake_subscription()
+        self.svc.register_device(
+            {
+                "name": "Mac PWA",
+                "platform": "macOS",
+                "subscription": {
+                    "endpoint": "https://web.push.apple.com/std-dev-1",
+                    "keys": {"p256dh": p256dh, "auth": auth},
+                },
+            }
+        )
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="")
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.svc.shutdown()
+        self.tmp.cleanup()
+
+    def test_schema_endpoint_and_bark_markdown_flag_vs_heading_extraction(self) -> None:
+        with self.opener.open(f"{self.base}/api/v1/schema", timeout=5) as resp:
+            spec = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(spec["schema_version"], 1)
+            self.assertEqual(spec["spec"], "poster.push.v1")
+            self.assertIn("bilingual", spec["block_types"])
+
+        # Bark boolean `markdown=true` must NOT overwrite `content` or turn body into "True"
+        r1 = self.svc.push(
+            {
+                "channel": "ops",
+                "content": "# 节点巡检报告\r\n\r\nCPU 与磁盘均处于健康区间\x00。",
+                "markdown": True,
+                "subtitle": "集群 A\n节点 01",
+                "thread": "##ops-daily",
+                "tags": ["#巡检", "巡检", " #告警 ", ""],
+                "sound": "bell",
+                "call": 1,
+            },
+            sync_delivery=True,
+            source="bark",
+        )
+        msg = r1["message"]
+        self.assertEqual(msg["title"], "节点巡检报告")
+        self.assertEqual(msg["subtitle"], "集群 A 节点 01")
+        self.assertIn("CPU 与磁盘均处于健康区间", msg["summary"])
+        self.assertNotIn("节点巡检报告", msg["summary"])
+        self.assertNotIn("\r", msg["body"])
+        self.assertNotIn("\x00", msg["body"])
+        self.assertEqual(msg["thread"], "ops-daily")
+        self.assertEqual(msg["tags"], ["巡检", "告警"])
+        self.assertEqual(msg["level"], "critical")  # upgraded via Bark call=1 when level omitted
+        self.assertEqual(msg["meta"]["schema_version"], 1)
+        self.assertEqual(msg["meta"]["source"], "bark")
+        self.assertEqual(msg["meta"]["sound"], "bell")
+        self.assertTrue(msg["meta"]["call"])
+
+        # Filter by #tag or plain tag and #thread or plain thread both match
+        self.assertEqual(self.svc.list_messages(tag="#巡检")["total"], 1)
+        self.assertEqual(self.svc.list_messages(tag="巡检")["total"], 1)
+        self.assertEqual(self.svc.list_messages(thread="#ops-daily")["total"], 1)
+
+        # Lockscreen Web Push combines subtitle + summary cleanly
+        wp = self.pushed_events[-1]["payload"]
+        self.assertEqual(wp["schema_version"], 1)
+        self.assertEqual(wp["title"], "节点巡检报告")
+        self.assertEqual(wp["subtitle"], "集群 A 节点 01")
+        self.assertTrue(wp["body"].startswith("集群 A 节点 01\n"))
+
+    def test_strict_blocks_sanitization_gallery_consolidation_and_fts(self) -> None:
+        res = self.svc.push(
+            {
+                "title": "结构化数据块清洗测试",
+                "blocks": [
+                    {"type": "unknown_evil_widget", "script": "alert(1)"},
+                    {"type": "bilingual", "translation": "   ", "original": ""},
+                    {"type": "markdown", "text": "   "},
+                    {"type": "kv", "data": {"QPS": "12,400"}},
+                    {
+                        "type": "bilingual",
+                        "zh": "这是通过别名传入的双语译文特异词条瑞雪兆丰年",
+                        "en": "Distinctive English phrase serendipity",
+                        "lang": "en",
+                    },
+                    {
+                        "type": "gallery",
+                        "images": [
+                            "javascript:alert(1)",
+                            {"url": "https://example.com/pic1.png"},
+                            "https://example.com/pic1.png",
+                            "https://example.com/pic2.png",
+                        ],
+                    },
+                ],
+                "actions": [
+                    {"type": "open_url", "label": "非法协议", "url": "javascript:void(0)"},
+                    {"type": "copy", "label": "空复制", "value": ""},
+                    {"type": "copy", "label": "复制口令", "value": "OK-123"},
+                ],
+            },
+            sync_delivery=True,
+        )
+        msg = res["message"]
+        btypes = [b["type"] for b in msg["blocks"]]
+        self.assertEqual(btypes, ["metrics", "bilingual", "gallery"])
+        self.assertEqual(msg["image"], "https://example.com/pic1.png")
+        self.assertEqual(msg["images"], ["https://example.com/pic1.png", "https://example.com/pic2.png"])
+        self.assertEqual(len(msg["actions"]), 1)
+        self.assertEqual(msg["actions"][0]["label"], "复制口令")
+
+        # FTS5 indexes bilingual & metrics block text even when msg.body is empty
+        self.assertEqual(self.svc.list_messages(query="瑞雪兆丰年")["total"], 1)
+        self.assertEqual(self.svc.list_messages(query="serendipity")["total"], 1)
+        self.assertEqual(self.svc.list_messages(query="12,400")["total"], 1)
+
+    def test_upsert_timeline_append_and_patch_card_full_field_parity(self) -> None:
+        # 1. Upsert with timeline_append initializes & preserves timeline across upserts
+        u1 = self.svc.push(
+            {
+                "mode": "upsert",
+                "card_key": "deploy-pipe",
+                "title": "发布流水线",
+                "progress": {"label": "构建阶段", "percent": 30, "status": "1/3"},
+                "timeline_append": {"title": "拉取源码", "text": "完成 a35f38c"},
+            },
+            sync_delivery=True,
+        )
+        self.assertIn("构建阶段: 30% (1/3)", u1["message"]["summary"])
+        self.assertEqual(len(u1["message"]["blocks"]), 2)
+
+        u2 = self.svc.push(
+            {
+                "mode": "upsert",
+                "card_key": "deploy-pipe",
+                "title": "发布流水线",
+                "progress": {"label": "镜像推送", "percent": 70, "status": "2/3"},
+                "timeline_append": "镜像构建完成",
+            },
+            sync_delivery=True,
+        )
+        tl_blk = next(b for b in u2["message"]["blocks"] if b["type"] == "timeline")
+        self.assertEqual(len(tl_blk["items"]), 2)
+        self.assertEqual(tl_blk["items"][0]["text"], "镜像构建完成")
+        self.assertEqual(tl_blk["items"][1]["title"], "拉取源码")
+
+        # 2. patch_card supports camelCase, case-insensitive level, color->tone, tags, copy, actions, bilingual
+        self.pushed_events.clear()
+        patched = self.svc.patch_card(
+            "deploy-pipe",
+            {
+                "color": "success",
+                "level": "timesensitive",
+                "notify": True,
+                "copy": "RELEASE-OK",
+                "autoCopy": True,
+                "tags": "#prod, release",
+                "topic": "#ci-cd",
+                "progress": {"label": "发布完成", "percent": 100, "status": "3/3", "tone": "success"},
+                "timelineAppend": {"title": "健康检查", "text": "200 OK", "tone": "success"},
+                "actions": [{"type": "open_url", "label": "访问线上", "url": "https://example.com"}],
+            },
+            sync_delivery=True,
+        )
+        pm = patched["message"]
+        self.assertTrue(patched["notified"])
+        self.assertEqual(pm["tone"], "success")
+        self.assertEqual(pm["level"], "timeSensitive")
+        self.assertEqual(pm["copy"], "RELEASE-OK")
+        self.assertTrue(pm["auto_copy"])
+        self.assertEqual(pm["tags"], ["prod", "release"])
+        self.assertEqual(pm["thread"], "ci-cd")
+        self.assertEqual(len(pm["actions"]), 1)
+        self.assertIn("发布完成: 100% (3/3)", pm["summary"])
+        self.assertEqual(self.pushed_events[-1]["urgency"], "high")
+
+
 if __name__ == "__main__":
     unittest.main()

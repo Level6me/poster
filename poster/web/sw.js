@@ -1,5 +1,5 @@
 /* Poster Service Worker — Instant Stale-While-Revalidate App Shell + Native Web Push + Deep Link + Badge Sync */
-const CACHE_NAME = 'poster-shell-v6';
+const CACHE_NAME = 'poster-shell-v7';
 const SHELL_URLS = ['/'];
 
 self.addEventListener('install', (event) => {
@@ -130,7 +130,7 @@ self.addEventListener('push', (event) => {
     icon: data.icon || '/assets/icon-192.png',
     badge: '/assets/icon-192.png',
     tag: data.tag || 'poster-default',
-    renotify: Boolean(data.tag),
+    renotify: Boolean(data.tag) && data.level !== 'passive',
     silent: data.level === 'passive',
     data: {
       id: data.id || 0,

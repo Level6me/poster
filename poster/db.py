@@ -13,6 +13,7 @@ import threading
 import time
 from typing import Any, Iterator
 
+from .schema import extract_blocks_search_text
 from .webpush import generate_vapid_keypair
 
 logger = logging.getLogger(__name__)
@@ -419,6 +420,9 @@ class PosterDB:
     def sync_fts(self, conn: sqlite3.Connection, row_id: int, row: dict[str, Any]) -> None:
         conn.execute("DELETE FROM messages_fts WHERE rowid=?", (row_id,))
         tags_str = " ".join(row.get("tags") or [])
+        body_str = str(row.get("body") or "")
+        blocks_text = extract_blocks_search_text(row.get("blocks"))
+        indexed_body = f"{body_str}\n{blocks_text}".strip() if blocks_text else body_str
         conn.execute(
             "INSERT INTO messages_fts(rowid, title, subtitle, summary, body, tags, thread) VALUES (?,?,?,?,?,?,?)",
             (
@@ -426,7 +430,7 @@ class PosterDB:
                 str(row.get("title") or ""),
                 str(row.get("subtitle") or ""),
                 str(row.get("summary") or ""),
-                str(row.get("body") or ""),
+                indexed_body,
                 tags_str,
                 str(row.get("thread") or ""),
             ),

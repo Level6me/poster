@@ -525,9 +525,10 @@ class PosterHandler(BaseHTTPRequestHandler):
         scope = key_rec.get("channel_scope") or ""
         if scope:
             payload["channel"] = scope
+        src = "bark" if path.startswith("/bark/") else "shorthand"
 
         try:
-            res = self.svc.push(payload, channel_scope=scope)
+            res = self.svc.push(payload, channel_scope=scope, source=src)
             self._respond_json(200, {"code": 200, "message": "success", **res})
         except PermissionError as exc:
             self._respond_json(403, {"code": 403, "error": "forbidden", "message": str(exc)})
@@ -543,7 +544,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self._serve_static_or_index(path, head_only=True):
             return
-        if path == "/health":
+        if path in {"/health", "/api/v1/schema"}:
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -569,11 +570,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "version": "1.0.0",
+                    "schema_version": 1,
                     "uptime_seconds": int(time.time() - self.svc.started_at),
                     "sse_clients": self.svc.hub.active_count(),
                     "unread": self.svc.unread_count(),
                 },
             )
+            return
+
+        if path == "/api/v1/schema":
+            from .schema import PUSH_SCHEMA_V1
+
+            self._respond_json(200, PUSH_SCHEMA_V1)
             return
 
         if self._handle_shorthand_push(path, parsed.query, allow_body=False):
@@ -748,7 +756,7 @@ class PosterHandler(BaseHTTPRequestHandler):
 
             if path == "/api/app/push-test":
                 try:
-                    res = self.svc.push(body)
+                    res = self.svc.push(body, source="webui")
                     self._respond_json(200, res)
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})

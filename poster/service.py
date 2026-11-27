@@ -18,65 +18,51 @@ import urllib.parse
 import urllib.request
 
 from .db import PosterDB
+from .schema import (
+    HHMM_RE as _HHMM_RE,
+    LEVEL_TO_URGENCY,
+    LIMITS,
+    NUM_RE as _NUM_RE,
+    PUSH_SCHEMA_V1,
+    SAFE_SLUG_RE as _SAFE_SLUG_RE,
+    VALID_LEVELS,
+    VALID_TONES,
+    allow_private_outbound as _allow_private_outbound,
+    append_timeline_entries as _append_timeline_entries,
+    build_bark_fallback_payload,
+    build_web_push_payload,
+    derive_summary as _derive_summary,
+    is_forbidden_ip as _is_forbidden_ip,
+    normalize_actions as _normalize_actions,
+    normalize_bilingual_block as _normalize_bilingual_block,
+    normalize_blocks as _normalize_blocks,
+    normalize_gallery_images as _normalize_gallery_images,
+    normalize_level as _normalize_level,
+    normalize_meta as _normalize_meta,
+    normalize_metrics_items as _normalize_metrics_items,
+    normalize_progress_block as _normalize_progress_block,
+    normalize_push_payload,
+    normalize_slug as _normalize_slug,
+    normalize_tags as _normalize_tags,
+    normalize_thread as _normalize_thread,
+    normalize_timeline_items as _normalize_timeline_items,
+    normalize_tone as _normalize_tone,
+    resolve_body_field as _resolve_body_field,
+    safe_http_url as _safe_http_url,
+    sanitize_multiline as _sanitize_multiline,
+    sanitize_single_line as _sanitize_single_line,
+    strip_markdown as _strip_markdown,
+    to_bool as _to_bool,
+    to_int as _to_int,
+    to_scalar_str as _to_scalar_str,
+    to_str_list as _to_str_list,
+)
 from .webpush import is_valid_vapid_subject, send_web_push
 
 logger = logging.getLogger(__name__)
 
-VALID_TONES = {"accent", "success", "warning", "danger", "indigo", "purple", "teal", "pink", "neutral"}
-VALID_LEVELS = {"passive", "active", "timeSensitive", "critical"}
-LEVEL_TO_URGENCY = {
-    "passive": "very-low",
-    "active": "normal",
-    "timeSensitive": "high",
-    "critical": "high",
-}
-_SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
-_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
-_PRIVATE_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
-_MAX_BODY_CHARS = 200_000
+_MAX_BODY_CHARS = LIMITS["body"]
 _KEY_LAST_USED_FLUSH_INTERVAL = 60.0
-
-
-def _allow_private_outbound() -> bool:
-    return os.getenv("POSTER_ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in {"1", "true", "yes"}
-
-
-def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
-    return (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
-
-
-def _safe_http_url(url: Any, *, allow_private: bool | None = None) -> str:
-    """Validate http/https URL syntax and reject obvious local/private literal targets."""
-    raw = str(url or "").strip()
-    if not raw:
-        return ""
-    parsed = urllib.parse.urlsplit(raw)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        return ""
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return ""
-    permit_private = _allow_private_outbound() if allow_private is None else allow_private
-    if not permit_private:
-        if host in _PRIVATE_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
-            return ""
-        try:
-            ip_obj = ipaddress.ip_address(host)
-            if _is_forbidden_ip(ip_obj):
-                return ""
-        except ValueError:
-            pass
-    return raw
 
 
 def _validate_outbound_url(url: Any) -> str:
@@ -122,55 +108,6 @@ def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def _to_bool(val: Any, default: bool = False) -> bool:
-    if isinstance(val, list):
-        val = val[-1] if val else ""
-    if val is None or val == "":
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)):
-        return val != 0
-    return str(val).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _to_int(val: Any, default: int = 0) -> int:
-    if isinstance(val, list):
-        val = val[-1] if val else ""
-    if val is None or val == "":
-        return default
-    try:
-        return int(float(val))
-    except (ValueError, TypeError):
-        return default
-
-
-def _to_scalar_str(val: Any, default: str = "") -> str:
-    if val is None:
-        return default
-    if isinstance(val, list):
-        return str(val[-1]) if val else default
-    return str(val)
-
-
-def _to_str_list(val: Any) -> list[str]:
-    if not val:
-        return []
-    if isinstance(val, list):
-        return [str(x).strip() for x in val if str(x).strip()]
-    return [x.strip() for x in str(val).split(",") if x.strip()]
-
-
-def _strip_markdown(text: str) -> str:
-    s = re.sub(r"```[\s\S]*?```", " ", text)
-    s = re.sub(r"`([^`]+)`", r"\1", s)
-    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", " ", s)
-    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
-    s = re.sub(r"[#>*_~]+", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
-
-
 def _in_quiet_window(start_hhmm: str, end_hhmm: str, now_ts: float | None = None) -> bool:
     if not (_HHMM_RE.match(start_hhmm or "") and _HHMM_RE.match(end_hhmm or "")):
         return False
@@ -192,308 +129,6 @@ def _extract_numeric(val: Any) -> float | None:
         return float(m.group(0))
     except ValueError:
         return None
-
-
-def _normalize_metrics_items(
-    raw_metrics: Any,
-    *,
-    with_label_flag: bool = False,
-) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    if isinstance(raw_metrics, dict):
-        for k, v in raw_metrics.items():
-            if isinstance(v, dict):
-                tone = str(v.get("tone") or "accent")
-                entry: dict[str, Any] = {
-                    "key": str(v.get("key") or k),
-                    "label": str(v.get("label") or k),
-                    "value": str(v.get("value") if v.get("value") is not None else ""),
-                    "unit": str(v.get("unit") or ""),
-                    "delta": str(v.get("delta") or ""),
-                    "tone": tone if tone in VALID_TONES else "accent",
-                }
-                if with_label_flag:
-                    entry["_explicit_label"] = "label" in v and v["label"] is not None
-                items.append(entry)
-            else:
-                entry = {
-                    "key": str(k),
-                    "label": str(k),
-                    "value": str(v),
-                    "unit": "",
-                    "delta": "",
-                    "tone": "accent",
-                }
-                if with_label_flag:
-                    entry["_explicit_label"] = False
-                items.append(entry)
-    elif isinstance(raw_metrics, list):
-        for idx, item in enumerate(raw_metrics):
-            if not isinstance(item, dict):
-                continue
-            label = str(item.get("label") or item.get("key") or f"项 {idx + 1}")
-            key = str(item.get("key") or label)
-            tone = str(item.get("tone") or "accent")
-            entry = {
-                "key": key,
-                "label": label,
-                "value": str(item.get("value") if item.get("value") is not None else ""),
-                "unit": str(item.get("unit") or ""),
-                "delta": str(item.get("delta") or ""),
-                "tone": tone if tone in VALID_TONES else "accent",
-            }
-            if with_label_flag:
-                entry["_explicit_label"] = "label" in item and item["label"] is not None
-            items.append(entry)
-    return items
-
-
-def _normalize_blocks(raw_blocks: Any) -> list[dict[str, Any]]:
-    blocks: list[dict[str, Any]] = []
-    if not isinstance(raw_blocks, list):
-        return blocks
-    for blk in raw_blocks:
-        if not isinstance(blk, dict) or not blk.get("type"):
-            continue
-        b = dict(blk)
-        if b["type"] == "metrics":
-            b["items"] = _normalize_metrics_items(b.get("items"))
-        elif b["type"] == "progress":
-            tone = str(b.get("tone") or "accent")
-            b["label"] = str(b.get("label") or "")
-            b["percent"] = max(0, min(100, _to_int(b.get("percent"), 0)))
-            b["tone"] = tone if tone in VALID_TONES else "accent"
-        elif b["type"] == "timeline":
-            b["items"] = [dict(x) for x in (b.get("items") or []) if isinstance(x, dict)]
-        blocks.append(b)
-    return blocks
-
-
-def normalize_push_payload(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalize Bark-compatible camelCase/snake_case and Poster structured push payloads."""
-    def pick(*keys: str, default: Any = None) -> Any:
-        for k in keys:
-            if k in raw and raw[k] is not None:
-                return raw[k]
-        return default
-
-    channel_raw = _to_scalar_str(pick("channel", "group", default="default"), "default").strip() or "default"
-    channel_id = _SAFE_SLUG_RE.sub("-", channel_raw).strip("-").lower()[:48] or "default"
-    channel_display = channel_raw[:48]
-
-    card_key_raw = _to_scalar_str(pick("card_key", "collapse_key", "collapseKey", "id", default=""), "").strip()
-    card_key = _SAFE_SLUG_RE.sub("-", card_key_raw).strip("-")[:80] if card_key_raw else ""
-
-    title = _to_scalar_str(pick("title", default=""), "").strip()[:300]
-    subtitle = _to_scalar_str(pick("subtitle", default=""), "").strip()[:300]
-    body = _to_scalar_str(pick("body", "markdown", "content", default=""), "")[:_MAX_BODY_CHARS]
-    summary = _to_scalar_str(pick("summary", default=""), "").strip()[:280]
-    thread = _to_scalar_str(pick("thread", "topic", default=""), "").strip()[:120]
-    footer = _to_scalar_str(pick("footer", default=""), "").strip()[:240]
-
-    tone = _to_scalar_str(pick("tone", "color", default="accent"), "accent").strip() or "accent"
-    if tone not in VALID_TONES:
-        tone = "accent"
-
-    level_raw = _to_scalar_str(pick("level", default="active"), "active").strip() or "active"
-    level_map = {
-        "passive": "passive",
-        "active": "active",
-        "timesensitive": "timeSensitive",
-        "time_sensitive": "timeSensitive",
-        "critical": "critical",
-    }
-    level = level_map.get(level_raw.lower(), "active")
-    if _to_bool(pick("silent", default=False), False):
-        level = "passive"
-
-    # Blocks
-    blocks = _normalize_blocks(pick("blocks", default=None))
-
-    # Shorthand top-level structured keys: metrics / progress / bilingual / timeline
-    raw_metrics = pick("metrics", default=None)
-    if raw_metrics:
-        blocks.insert(0, {"type": "metrics", "items": _normalize_metrics_items(raw_metrics)})
-    raw_progress = pick("progress", default=None)
-    if isinstance(raw_progress, dict):
-        p_tone = str(raw_progress.get("tone") or tone)
-        blocks.append(
-            {
-                "type": "progress",
-                "label": str(raw_progress.get("label") or ""),
-                "percent": max(0, min(100, _to_int(raw_progress.get("percent"), 0))),
-                "tone": p_tone if p_tone in VALID_TONES else tone,
-            }
-        )
-    elif isinstance(raw_progress, (int, float)):
-        blocks.append({"type": "progress", "label": "", "percent": max(0, min(100, int(raw_progress))), "tone": tone})
-
-    raw_bilingual = pick("bilingual", default=None)
-    if isinstance(raw_bilingual, dict):
-        blocks.append(
-            {
-                "type": "bilingual",
-                "translation": str(raw_bilingual.get("translation") or ""),
-                "original": str(raw_bilingual.get("original") or ""),
-            }
-        )
-
-    raw_timeline = pick("timeline", default=None)
-    if isinstance(raw_timeline, list):
-        blocks.append({"type": "timeline", "items": [dict(x) for x in raw_timeline if isinstance(x, dict)]})
-
-    # Images
-    image = _safe_http_url(_to_scalar_str(pick("image", default="")), allow_private=True)
-    images: list[str] = []
-    raw_images = pick("images", default=None)
-    if isinstance(raw_images, list):
-        for u in raw_images:
-            su = _safe_http_url(u, allow_private=True)
-            if su and su not in images:
-                images.append(su)
-    elif isinstance(raw_images, str) and raw_images.strip():
-        for u in raw_images.split(","):
-            su = _safe_http_url(u, allow_private=True)
-            if su and su not in images:
-                images.append(su)
-    if image and image not in images:
-        images.insert(0, image)
-    if not image and images:
-        image = images[0]
-
-    # Actions
-    actions: list[dict[str, Any]] = []
-    raw_actions = pick("actions", default=None)
-    if isinstance(raw_actions, list):
-        for act in raw_actions:
-            if not isinstance(act, dict):
-                continue
-            atype = str(act.get("type") or "open_url").strip()
-            label = str(act.get("label") or "").strip()[:48]
-            if not label:
-                continue
-            if atype in {"open_url", "webhook"}:
-                target_url = _safe_http_url(
-                    act.get("url") or act.get("value"),
-                    allow_private=(atype == "open_url"),
-                )
-                if not target_url:
-                    continue
-                method = str(act.get("method") or "POST").strip().upper()
-                actions.append(
-                    {
-                        "type": atype,
-                        "label": label,
-                        "url": target_url,
-                        "method": method if method in {"GET", "POST"} else "POST",
-                        "tone": str(act.get("tone") or "neutral"),
-                    }
-                )
-            elif atype == "copy":
-                actions.append(
-                    {
-                        "type": "copy",
-                        "label": label,
-                        "value": str(act.get("value") or ""),
-                        "tone": str(act.get("tone") or "neutral"),
-                    }
-                )
-
-    # Auto-derive summary if missing
-    if not summary:
-        if body:
-            summary = _strip_markdown(body)[:140]
-        else:
-            for blk in blocks:
-                if blk.get("type") == "metrics" and blk.get("items"):
-                    parts = [
-                        f"{it.get('label')}: {it.get('value')}{it.get('unit') or ''}"
-                        for it in blk["items"][:3]
-                    ]
-                    summary = " · ".join(parts)[:140]
-                    break
-                if blk.get("type") == "bilingual" and blk.get("translation"):
-                    summary = str(blk["translation"])[:140]
-                    break
-                if blk.get("type") == "markdown" and blk.get("text"):
-                    summary = _strip_markdown(str(blk["text"]))[:140]
-                    break
-
-    ttl = max(0, _to_int(pick("ttl", default=0), 0))
-    delay = max(0, _to_int(pick("delay", default=0), 0))
-    schedule_at_raw = pick("schedule_at", "scheduleAt", default=0)
-    if isinstance(schedule_at_raw, list):
-        schedule_at_raw = schedule_at_raw[-1] if schedule_at_raw else 0
-    schedule_at = 0.0
-    if schedule_at_raw:
-        try:
-            schedule_at = float(schedule_at_raw)
-        except (ValueError, TypeError):
-            schedule_at = 0.0
-    elif delay > 0:
-        schedule_at = time.time() + delay
-
-    badge_raw = pick("badge", default=None)
-    if isinstance(badge_raw, list):
-        badge_raw = badge_raw[-1] if badge_raw else None
-    badge: int | None = None
-    if badge_raw is not None and str(badge_raw).strip().lower() not in {"", "auto"}:
-        badge = max(0, _to_int(badge_raw, 0))
-
-    mode = _to_scalar_str(pick("mode", "update_mode", default="new"), "new").strip().lower() or "new"
-    if mode not in {"new", "upsert", "patch"}:
-        mode = "new"
-    kind = _to_scalar_str(
-        pick("kind", default="live_card" if mode in {"upsert", "patch"} else "message"),
-        "message",
-    ).strip()
-    if kind not in {"message", "live_card"}:
-        kind = "message"
-
-    notify_raw = pick("notify", default=None)
-    if notify_raw is None:
-        notify = (kind != "live_card") and (level != "passive")
-    else:
-        notify = _to_bool(notify_raw, True)
-
-    pinned_explicit = "pinned" in raw and raw["pinned"] is not None
-
-    return {
-        "mode": mode,
-        "kind": kind,
-        "card_key": card_key,
-        "channel": channel_id,
-        "channel_display": channel_display,
-        "thread": thread,
-        "title": title,
-        "subtitle": subtitle,
-        "summary": summary,
-        "body": body,
-        "blocks": blocks,
-        "actions": actions,
-        "tags": _to_str_list(pick("tags", default=[])),
-        "icon": _safe_http_url(_to_scalar_str(pick("icon", default="")), allow_private=True),
-        "image": image,
-        "images": images,
-        "url": _safe_http_url(_to_scalar_str(pick("url", default="")), allow_private=True),
-        "copy": _to_scalar_str(pick("copy", "copy_text", default=""), "")[:2000],
-        "auto_copy": _to_bool(pick("autoCopy", "auto_copy", default=False), False),
-        "tone": tone,
-        "level": level,
-        "privacy": _to_bool(pick("privacy", default=False), False),
-        "pinned": _to_bool(pick("pinned", default=(kind == "live_card")), kind == "live_card"),
-        "pinned_explicit": pinned_explicit,
-        "is_archive": _to_bool(pick("isArchive", "is_archive", default=True), True),
-        "delete": _to_bool(pick("delete", default=False), False),
-        "ttl": ttl,
-        "badge": badge,
-        "schedule_at": schedule_at,
-        "devices": _to_str_list(pick("devices", "device_keys", "deviceKeys", default=[])),
-        "notify": notify,
-        "footer": footer,
-        "timeline_append": pick("timeline_append", "timelineAppend", default=None),
-        "fallback": _to_bool(pick("fallback", default=(level == "critical")), level == "critical"),
-    }
 
 
 class SSEHub:
@@ -903,8 +538,9 @@ class PosterService:
         *,
         sync_delivery: bool = False,
         channel_scope: str = "",
+        source: str = "api",
     ) -> dict[str, Any]:
-        p = normalize_push_payload(raw_payload)
+        p = normalize_push_payload(raw_payload, default_source=source)
         if channel_scope:
             p["channel"] = channel_scope
         now = time.time()
@@ -916,7 +552,7 @@ class PosterService:
             deleted = self.delete_by_key_or_id(p["card_key"], channel_scope=channel_scope)
             return {"ok": True, "deleted": deleted, "card_key": p["card_key"]}
 
-        # Delayed / Scheduled Push (preserve channel_scope in envelope so delayed tasks cannot escalate)
+        # Delayed / Scheduled Push (preserve channel_scope & source in envelope)
         if p["schedule_at"] > now + 1.0:
             sched_payload = dict(raw_payload)
             sched_payload.pop("delay", None)
@@ -925,7 +561,7 @@ class PosterService:
             if channel_scope:
                 sched_payload["channel"] = channel_scope
             envelope = {
-                "__poster_meta__": {"channel_scope": channel_scope},
+                "__poster_meta__": {"channel_scope": channel_scope, "source": source},
                 "payload": sched_payload,
             }
             with self.db.tx(write=True) as conn:
@@ -942,7 +578,13 @@ class PosterService:
                 raw_payload,
                 sync_delivery=sync_delivery,
                 channel_scope=channel_scope,
+                source=source,
             )
+
+        if p["timeline_append"]:
+            p["blocks"] = _append_timeline_entries(p["blocks"], p["timeline_append"], now_ts=now)
+            if not p["summary"]:
+                p["summary"] = _derive_summary(body=p["body"], blocks=p["blocks"], images=p["images"])
 
         if not (p["title"] or p["body"] or p["blocks"] or p["summary"] or p["image"]):
             raise ValueError("消息内容不能为空（需至少提供 title / body / blocks / image 之一）")
@@ -956,9 +598,9 @@ class PosterService:
                 "card_key": p["card_key"],
                 "channel": p["channel"],
                 "thread": p["thread"],
-                "title": p["title"] or p["channel_display"],
+                "title": p["title"],
                 "subtitle": p["subtitle"],
-                "summary": p["summary"] or _strip_markdown(p["body"])[:140],
+                "summary": p["summary"],
                 "body": p["body"],
                 "icon": p["icon"],
                 "image": p["image"],
@@ -967,8 +609,15 @@ class PosterService:
                 "level": p["level"],
                 "privacy": p["privacy"],
                 "badge": p["badge"],
+                "meta": p["meta"],
             }
-            delivery = self._dispatch_push_async(ephemeral, p["devices"], p["fallback"], sync_delivery=sync_delivery)
+            delivery = self._dispatch_push_async(
+                ephemeral,
+                p["devices"],
+                p["fallback"],
+                sync_delivery=sync_delivery,
+                channel_name=p["channel_display"],
+            )
             return {"ok": True, "archived": False, "delivery": delivery}
 
         with self.db.tx(write=True) as conn:
@@ -984,15 +633,24 @@ class PosterService:
                     raise PermissionError("密钥无权修改其他频道的卡片或消息")
 
             if existing:
+                existing_msg = self.db.row_to_message(existing)
                 new_rev = int(existing["revision"]) + 1
                 pinned_val = int(p["pinned"]) if p["pinned_explicit"] else int(existing["pinned"])
+                blocks_to_save = list(p["blocks"])
+                # Preserve existing timeline history when upserting with timeline_append and no explicit timeline replacement
+                if p["timeline_append"] and "timeline" not in raw_payload and "blocks" not in raw_payload:
+                    prev_tl = next((b for b in (existing_msg["blocks"] or []) if b.get("type") == "timeline"), None)
+                    cur_tl = next((b for b in blocks_to_save if b.get("type") == "timeline"), None)
+                    if prev_tl and cur_tl:
+                        cur_tl["items"] = (list(cur_tl.get("items") or []) + list(prev_tl.get("items") or []))[: LIMITS["max_timeline"]]
+                merged_meta = _normalize_meta(raw_payload, default_source=source, existing_meta=existing_msg.get("meta"))
                 conn.execute(
                     """
                     UPDATE messages SET
                         kind=?, channel_id=?, thread=?, title=?, subtitle=?, summary=?, body=?,
                         blocks_json=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
                         url=?, copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
-                        revision=?, expires_at=?, footer=?, updated_at=?, is_read=?
+                        revision=?, expires_at=?, footer=?, raw_meta_json=?, updated_at=?, is_read=?
                     WHERE id=?
                     """,
                     (
@@ -1003,7 +661,7 @@ class PosterService:
                         p["subtitle"],
                         p["summary"],
                         p["body"],
-                        json.dumps(p["blocks"], ensure_ascii=False),
+                        json.dumps(blocks_to_save, ensure_ascii=False),
                         json.dumps(p["actions"], ensure_ascii=False),
                         json.dumps(p["tags"], ensure_ascii=False),
                         p["icon"] or existing["icon"],
@@ -1019,6 +677,7 @@ class PosterService:
                         new_rev,
                         expires_at,
                         p["footer"],
+                        json.dumps(merged_meta, ensure_ascii=False),
                         now,
                         1 if p["kind"] == "live_card" else 0,
                         existing["id"],
@@ -1027,14 +686,15 @@ class PosterService:
                 msg_id = existing["id"]
                 event_name = "card_patch" if p["kind"] == "live_card" else "message_update"
             else:
+                conn_meta = json.dumps(p["meta"], ensure_ascii=False)
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
                         kind, card_key, channel_id, thread, title, subtitle, summary, body,
                         blocks_json, actions_json, tags_json, icon, image, images_json,
                         url, copy_text, auto_copy, tone, level, privacy, pinned, is_read,
-                        revision, expires_at, footer, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)
+                        revision, expires_at, footer, raw_meta_json, created_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     """,
                     (
                         p["kind"],
@@ -1061,6 +721,7 @@ class PosterService:
                         1 if p["kind"] == "live_card" else 0,
                         expires_at,
                         p["footer"],
+                        conn_meta,
                         now,
                         now,
                     ),
@@ -1084,7 +745,13 @@ class PosterService:
         if should_notify:
             push_msg = dict(msg)
             push_msg["badge"] = p["badge"] if p["badge"] is not None else unread
-            delivery = self._dispatch_push_async(push_msg, p["devices"], p["fallback"], sync_delivery=sync_delivery)
+            delivery = self._dispatch_push_async(
+                push_msg,
+                p["devices"],
+                p["fallback"],
+                sync_delivery=sync_delivery,
+                channel_name=ch.get("name") or p["channel_display"],
+            )
         return {"ok": True, "message": msg, "unread": unread, "notified": should_notify, "delivery": delivery}
 
     def patch_card(
@@ -1094,11 +761,20 @@ class PosterService:
         *,
         sync_delivery: bool = False,
         channel_scope: str = "",
+        source: str = "api",
     ) -> dict[str, Any]:
         """Data-only in-place incremental refresh for a Live Card (no duplicate message, silent by default)."""
-        clean_key = _SAFE_SLUG_RE.sub("-", (card_key or "").strip()).strip("-")[:80]
+        if not isinstance(raw_patch, dict):
+            raise ValueError("更新载荷必须为 JSON 对象")
+        clean_key = _normalize_slug(card_key, LIMITS["card_key"], lower=False)
         if not clean_key:
             raise ValueError("card_key 不能为空")
+
+        def pick_patch(*keys: str) -> tuple[bool, Any]:
+            for k in keys:
+                if k in raw_patch and raw_patch[k] is not None:
+                    return True, raw_patch[k]
+            return False, None
 
         now = time.time()
         notify_flag = _to_bool(raw_patch.get("notify"), False)
@@ -1120,111 +796,165 @@ class PosterService:
 
                 msg = self.db.row_to_message(row)
                 ch = self.ensure_channel(conn, msg["channel"])
+                has_tone, raw_tone = pick_patch("tone", "color")
+                tone = _normalize_tone(raw_tone, default=msg["tone"]) if has_tone else msg["tone"]
                 blocks: list[dict[str, Any]] = list(msg["blocks"] or [])
 
-                # 1. Deep-merge metrics block
-                if "metrics" in raw_patch and raw_patch["metrics"]:
-                    incoming_items = _normalize_metrics_items(raw_patch["metrics"], with_label_flag=True)
-                    m_blk = next((b for b in blocks if b.get("type") == "metrics"), None)
-                    if m_blk is None:
-                        m_blk = {"type": "metrics", "items": []}
-                        blocks.insert(0, m_blk)
-                    existing_items: list[dict[str, Any]] = list(m_blk.get("items") or [])
-                    by_key = {str(it.get("key") or it.get("label")): idx for idx, it in enumerate(existing_items)}
-                    for inc in incoming_items:
-                        has_explicit_label = bool(inc.pop("_explicit_label", False))
-                        k = str(inc.get("key") or inc.get("label"))
-                        changed_metric_keys.append(k)
-                        if k in by_key:
-                            cur_it = dict(existing_items[by_key[k]])
-                            for field in ("label", "value", "unit", "delta", "tone"):
-                                if field == "label":
-                                    if has_explicit_label and inc.get("label"):
-                                        cur_it["label"] = inc["label"]
-                                elif inc.get(field) not in (None, "") or field == "delta":
-                                    if field in inc:
-                                        cur_it[field] = inc[field]
-                            existing_items[by_key[k]] = cur_it
-                        else:
-                            existing_items.append(inc)
-                            by_key[k] = len(existing_items) - 1
-                    m_blk["items"] = existing_items
-
-                # 2. Update or remove progress block
-                if "progress" in raw_patch:
-                    p_val = raw_patch["progress"]
-                    blocks = [b for b in blocks if b.get("type") != "progress"]
-                    if isinstance(p_val, dict):
-                        p_tone = str(p_val.get("tone") or msg["tone"])
-                        blocks.append(
-                            {
-                                "type": "progress",
-                                "label": str(p_val.get("label") or ""),
-                                "percent": max(0, min(100, _to_int(p_val.get("percent"), 0))),
-                                "tone": p_tone if p_tone in VALID_TONES else msg["tone"],
-                            }
-                        )
-                    elif isinstance(p_val, (int, float)):
-                        blocks.append({"type": "progress", "label": "", "percent": max(0, min(100, int(p_val))), "tone": msg["tone"]})
-
-                # 3. Append timeline node
-                tl_append = raw_patch.get("timeline_append") or raw_patch.get("timelineAppend")
-                if isinstance(tl_append, dict):
-                    tl_blk = next((b for b in blocks if b.get("type") == "timeline"), None)
-                    if tl_blk is None:
-                        tl_blk = {"type": "timeline", "items": []}
-                        blocks.append(tl_blk)
-                    entry = dict(tl_append)
-                    entry.setdefault("time", time.strftime("%H:%M:%S", time.localtime(now)))
-                    tl_items = list(tl_blk.get("items") or [])
-                    tl_items.insert(0, entry)
-                    tl_blk["items"] = tl_items[:30]
-
-                # 4. Replace full blocks if explicitly supplied
+                # 1. Replace full blocks first if explicitly supplied, then apply shorthand overlays
                 full_blocks_replaced = False
                 if isinstance(raw_patch.get("blocks"), list):
-                    blocks = _normalize_blocks(raw_patch["blocks"])
+                    blocks = _normalize_blocks(raw_patch["blocks"], default_tone=tone)
                     full_blocks_replaced = True
 
-                title = str(raw_patch["title"]).strip()[:300] if "title" in raw_patch and raw_patch["title"] is not None else msg["title"]
-                subtitle = str(raw_patch["subtitle"]).strip()[:300] if "subtitle" in raw_patch and raw_patch["subtitle"] is not None else msg["subtitle"]
-                body = str(raw_patch["body"])[:_MAX_BODY_CHARS] if "body" in raw_patch and raw_patch["body"] is not None else msg["body"]
-                footer = str(raw_patch["footer"]).strip()[:240] if "footer" in raw_patch and raw_patch["footer"] is not None else msg["footer"]
-                tone = str(raw_patch.get("tone") or msg["tone"])
-                if tone not in VALID_TONES:
-                    tone = msg["tone"]
+                # 2. Deep-merge metrics block
+                if "metrics" in raw_patch and raw_patch["metrics"]:
+                    incoming_items = _normalize_metrics_items(raw_patch["metrics"], with_label_flag=True)
+                    if incoming_items:
+                        m_blk = next((b for b in blocks if b.get("type") == "metrics"), None)
+                        if m_blk is None:
+                            m_blk = {"type": "metrics", "items": []}
+                            blocks.insert(0, m_blk)
+                        existing_items: list[dict[str, Any]] = list(m_blk.get("items") or [])
+                        by_key = {str(it.get("key") or it.get("label")): idx for idx, it in enumerate(existing_items)}
+                        for inc in incoming_items:
+                            has_explicit_label = bool(inc.pop("_explicit_label", False))
+                            k = str(inc.get("key") or inc.get("label"))
+                            changed_metric_keys.append(k)
+                            if k in by_key:
+                                cur_it = dict(existing_items[by_key[k]])
+                                for field in ("label", "value", "unit", "delta", "tone"):
+                                    if field == "label":
+                                        if has_explicit_label and inc.get("label"):
+                                            cur_it["label"] = inc["label"]
+                                    elif inc.get(field) not in (None, "") or field == "delta":
+                                        if field in inc:
+                                            cur_it[field] = inc[field]
+                                existing_items[by_key[k]] = cur_it
+                            elif len(existing_items) < LIMITS["max_metrics"]:
+                                existing_items.append(inc)
+                                by_key[k] = len(existing_items) - 1
+                        m_blk["items"] = existing_items
+
+                def _replace_or_remove_block(btype: str, new_blk: dict[str, Any] | None) -> None:
+                    nonlocal blocks
+                    idx = next((i for i, b in enumerate(blocks) if b.get("type") == btype), -1)
+                    if new_blk is None:
+                        blocks = [b for b in blocks if b.get("type") != btype]
+                    elif idx >= 0:
+                        blocks[idx] = new_blk
+                        blocks = [b for i, b in enumerate(blocks) if i == idx or b.get("type") != btype]
+                    else:
+                        blocks.append(new_blk)
+
+                # 3. Update or remove progress block (preserving visual slot order)
+                if "progress" in raw_patch:
+                    p_blk = _normalize_progress_block(raw_patch["progress"], default_tone=tone)
+                    _replace_or_remove_block("progress", p_blk)
+
+                # 4. Update or remove bilingual block
+                if "bilingual" in raw_patch:
+                    bi_blk = _normalize_bilingual_block(raw_patch["bilingual"])
+                    _replace_or_remove_block("bilingual", bi_blk)
+
+                # 5. Replace full timeline or prepend timeline_append
+                if "timeline" in raw_patch:
+                    tl_items = _normalize_timeline_items(raw_patch["timeline"]) if isinstance(raw_patch["timeline"], list) else []
+                    _replace_or_remove_block("timeline", {"type": "timeline", "items": tl_items} if tl_items else None)
+
+                has_tl_append, tl_append = pick_patch("timeline_append", "timelineAppend")
+                if has_tl_append:
+                    blocks = _append_timeline_entries(blocks, tl_append, now_ts=now)
+
+                has_title, raw_title = pick_patch("title")
+                title = _sanitize_single_line(raw_title, LIMITS["title"]) if has_title else msg["title"]
+                has_sub, raw_sub = pick_patch("subtitle")
+                subtitle = _sanitize_single_line(raw_sub, LIMITS["subtitle"]) if has_sub else msg["subtitle"]
+                new_body, has_body = _resolve_body_field(raw_patch)
+                body = new_body if has_body else msg["body"]
+                has_footer, raw_footer = pick_patch("footer")
+                footer = _sanitize_single_line(raw_footer, LIMITS["footer"]) if has_footer else msg["footer"]
+                has_thread, raw_thread = pick_patch("thread", "topic")
+                thread = _normalize_thread(raw_thread) if has_thread else msg["thread"]
+                tags = _normalize_tags(raw_patch["tags"]) if "tags" in raw_patch and raw_patch["tags"] is not None else msg["tags"]
+                actions = _normalize_actions(raw_patch["actions"]) if "actions" in raw_patch and raw_patch["actions"] is not None else msg["actions"]
+                icon = _safe_http_url(raw_patch["icon"], allow_private=True) if "icon" in raw_patch and raw_patch["icon"] is not None else msg["icon"]
+                url_val = _safe_http_url(raw_patch["url"], allow_private=True) if "url" in raw_patch and raw_patch["url"] is not None else msg["url"]
+
+                images = list(msg["images"] or [])
+                image = msg["image"]
+                if "images" in raw_patch and raw_patch["images"] is not None:
+                    images = _normalize_gallery_images(raw_patch["images"])
+                    image = images[0] if images else ""
+                if "image" in raw_patch and raw_patch["image"] is not None:
+                    image = _safe_http_url(raw_patch["image"], allow_private=True)
+                    if image and image not in images:
+                        images.insert(0, image)
+                        images = images[: LIMITS["max_images"]]
+                    elif not image and "images" not in raw_patch:
+                        images = []
+
+                has_copy, raw_copy = pick_patch("copy", "copy_text")
+                copy_val = _sanitize_multiline(raw_copy, LIMITS["copy"]) if has_copy else msg["copy"]
+                has_autocopy, raw_autocopy = pick_patch("autoCopy", "auto_copy")
+                auto_copy = _to_bool(raw_autocopy, msg["auto_copy"]) if has_autocopy else msg["auto_copy"]
+                privacy = _to_bool(raw_patch["privacy"], msg["privacy"]) if "privacy" in raw_patch and raw_patch["privacy"] is not None else msg["privacy"]
+                pinned = _to_bool(raw_patch["pinned"], msg["pinned"]) if "pinned" in raw_patch and raw_patch["pinned"] is not None else msg["pinned"]
+
+                has_level_field = ("level" in raw_patch and raw_patch["level"] is not None) or ("silent" in raw_patch and raw_patch["silent"] is not None)
+                card_level = (
+                    _normalize_level(
+                        raw_patch.get("level"),
+                        silent=raw_patch.get("silent", False),
+                        call=raw_patch.get("call", False),
+                        default=msg["level"] or "active",
+                    )
+                    if has_level_field
+                    else (msg["level"] or "active")
+                )
+
                 expires_at = msg["expires_at"]
                 if "ttl" in raw_patch and raw_patch["ttl"] is not None:
                     ttl_val = max(0, _to_int(raw_patch["ttl"], 0))
                     expires_at = (now + ttl_val) if ttl_val > 0 else 0.0
 
-                summary = str(raw_patch.get("summary") or "").strip()[:280]
+                has_summary, raw_summary = pick_patch("summary")
+                summary = _sanitize_single_line(raw_summary, LIMITS["summary"]) if has_summary else ""
                 if not summary:
-                    m_blk = next((b for b in blocks if b.get("type") == "metrics"), None)
-                    if m_blk and m_blk.get("items"):
-                        summary = " · ".join(
-                            f"{it.get('label')}: {it.get('value')}{it.get('unit') or ''}" for it in m_blk["items"][:3]
-                        )[:140]
-                    else:
-                        summary = msg["summary"]
+                    summary = _derive_summary(body=body, blocks=blocks, images=images) or msg["summary"]
 
+                merged_meta = _normalize_meta(raw_patch, default_source=source, existing_meta=msg.get("meta"))
                 new_rev = int(msg["revision"]) + 1
                 conn.execute(
                     """
                     UPDATE messages SET
-                        title=?, subtitle=?, summary=?, body=?, blocks_json=?,
-                        tone=?, footer=?, expires_at=?, revision=?, updated_at=?
+                        thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?,
+                        actions_json=?, tags_json=?, icon=?, image=?, images_json=?, url=?,
+                        copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
+                        footer=?, expires_at=?, raw_meta_json=?, revision=?, updated_at=?
                     WHERE id=?
                     """,
                     (
+                        thread,
                         title,
                         subtitle,
                         summary,
                         body,
                         json.dumps(blocks, ensure_ascii=False),
+                        json.dumps(actions, ensure_ascii=False),
+                        json.dumps(tags, ensure_ascii=False),
+                        icon,
+                        image,
+                        json.dumps(images, ensure_ascii=False),
+                        url_val,
+                        copy_val,
+                        int(auto_copy),
                         tone,
+                        card_level,
+                        int(privacy),
+                        int(pinned),
                         footer,
                         expires_at,
+                        json.dumps(merged_meta, ensure_ascii=False),
                         new_rev,
                         now,
                         msg["id"],
@@ -1249,7 +979,7 @@ class PosterService:
             init_payload.setdefault("title", clean_key)
             if channel_scope:
                 init_payload["channel"] = channel_scope
-            return self.push(init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope)
+            return self.push(init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope, source=source)
 
         if expires_at > 0:
             self._wake_bg()
@@ -1258,8 +988,12 @@ class PosterService:
             "card_patch",
             {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread},
         )
-        raw_level = str(raw_patch.get("level") or updated["level"] or "active")
-        effective_level = raw_level if raw_level in VALID_LEVELS else "active"
+        effective_level = _normalize_level(
+            raw_patch.get("level"),
+            silent=raw_patch.get("silent", False),
+            call=raw_patch.get("call", False),
+            default=updated["level"] or "active",
+        )
         if effective_level == "active" and _in_quiet_window(ch["quiet_start"], ch["quiet_end"], now):
             effective_level = "passive"
 
@@ -1267,13 +1001,20 @@ class PosterService:
         delivery = {"dispatched": 0}
         if should_notify:
             push_msg = dict(updated)
-            push_msg["badge"] = unread
+            has_badge, raw_badge = pick_patch("badge")
+            if has_badge and str(raw_badge).strip().lower() not in {"", "auto"}:
+                push_msg["badge"] = max(0, _to_int(raw_badge, 0))
+            else:
+                push_msg["badge"] = unread
             push_msg["level"] = effective_level
+            has_devs, raw_devs = pick_patch("devices", "device_keys", "deviceKeys")
+            allow_fb = _to_bool(raw_patch.get("fallback"), effective_level == "critical")
             delivery = self._dispatch_push_async(
                 push_msg,
-                _to_str_list(raw_patch.get("devices")),
-                effective_level == "critical",
+                _to_str_list(raw_devs) if has_devs else [],
+                allow_fb,
                 sync_delivery=sync_delivery,
+                channel_name=ch.get("name") or updated["channel"],
             )
         return {
             "ok": True,
@@ -1331,8 +1072,10 @@ class PosterService:
             where.append("channel_id = ?")
             params.append(channel)
         if thread:
-            where.append("thread = ?")
-            params.append(thread)
+            clean_thread = _normalize_thread(thread)
+            if clean_thread:
+                where.append("thread = ?")
+                params.append(clean_thread)
         if kind:
             where.append("kind = ?")
             params.append(kind)
@@ -1341,8 +1084,10 @@ class PosterService:
         if starred_only:
             where.append("starred = 1")
         if tag:
-            where.append("tags_json LIKE ? ESCAPE '\\'")
-            params.append(f'%"{_escape_like(tag)}"%')
+            clean_tag = _sanitize_single_line(tag, LIMITS["tag_len"] + 4).lstrip("#").strip()[: LIMITS["tag_len"]]
+            if clean_tag:
+                where.append("tags_json LIKE ? ESCAPE '\\'")
+                params.append(f'%"{_escape_like(clean_tag)}"%')
 
         q = query.strip()
         if q:
@@ -1358,9 +1103,10 @@ class PosterService:
                 like = f"%{escaped_q}%"
                 where.append(
                     "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
-                    "OR body LIKE ? ESCAPE '\\' OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
+                    "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
+                    "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
                 )
-                params.extend([like, like, like, like, like, like])
+                params.extend([like, like, like, like, like, like, like])
 
         where_sql = " AND ".join(where)
         select_cols = (
@@ -1482,10 +1228,11 @@ class PosterService:
         allow_fallback: bool,
         *,
         sync_delivery: bool = False,
+        channel_name: str = "",
     ) -> dict[str, Any]:
         if sync_delivery:
-            return self._deliver_web_push(msg, target_devices, allow_fallback)
-        fut = self._pool.submit(self._deliver_web_push, msg, target_devices, allow_fallback)
+            return self._deliver_web_push(msg, target_devices, allow_fallback, channel_name=channel_name)
+        fut = self._pool.submit(self._deliver_web_push, msg, target_devices, allow_fallback, channel_name=channel_name)
         fut.add_done_callback(self._log_future_error)
         return {"queued": True}
 
@@ -1516,7 +1263,14 @@ class PosterService:
             topic=topic,
         )
 
-    def _deliver_web_push(self, msg: dict[str, Any], target_devices: list[str], allow_fallback: bool) -> dict[str, Any]:
+    def _deliver_web_push(
+        self,
+        msg: dict[str, Any],
+        target_devices: list[str],
+        allow_fallback: bool,
+        *,
+        channel_name: str = "",
+    ) -> dict[str, Any]:
         priv_pem = self.get_setting("vapid_private_pem")
         pub_b64 = self.get_setting("vapid_public_b64")
         subject = self.get_setting("vapid_subject", "mailto:noreply@poster.app")
@@ -1527,6 +1281,10 @@ class PosterService:
         with self.db.tx(write=False) as conn:
             rows = conn.execute("SELECT * FROM devices WHERE active=1 AND muted=0").fetchall()
             devices = [dict(r) for r in rows]
+            if not channel_name:
+                ch_row = conn.execute("SELECT name FROM channels WHERE id=?", (channel_id,)).fetchone()
+                if ch_row:
+                    channel_name = str(ch_row["name"] or "")
 
         matched_devices: list[dict[str, Any]] = []
         for dev in devices:
@@ -1540,23 +1298,7 @@ class PosterService:
         sent = 0
         failed = 0
         pruned = 0
-        privacy = bool(msg.get("privacy"))
-        title = "私密消息" if privacy else (msg.get("title") or "Poster 新消息")
-        body = "点击打开 Poster 查看完整内容" if privacy else (msg.get("summary") or _strip_markdown(str(msg.get("body") or ""))[:140])
-        push_payload = {
-            "id": msg.get("id", 0),
-            "card_key": msg.get("card_key", ""),
-            "title": title,
-            "body": body,
-            "channel": channel_id,
-            "icon": "" if privacy else (msg.get("icon") or "/assets/icon-192.png"),
-            "image": "" if privacy else (msg.get("image") or ""),
-            "tag": msg.get("card_key") or f"poster-{msg.get('id', int(time.time()))}",
-            "badge": msg.get("badge"),
-            "url": f"/#m={msg['id']}" if msg.get("id") else (msg.get("url") or "/"),
-            "level": msg.get("level", "active"),
-            "copy": "" if privacy else (msg.get("copy") or ""),
-        }
+        push_payload = build_web_push_payload(msg, channel_name=channel_name)
         urgency = LEVEL_TO_URGENCY.get(msg.get("level", "active"), "normal")
         topic = msg.get("card_key") or ""
 
@@ -1620,17 +1362,14 @@ class PosterService:
             if raw_bark:
                 try:
                     bark_url = _validate_outbound_url(raw_bark)
-                    data = json.dumps(
-                        {
-                            "title": f"[紧急] {title}",
-                            "body": body,
-                            "group": channel_id,
-                            "level": "timeSensitive",
-                            "sound": "alarm",
-                        },
-                        ensure_ascii=False,
-                    ).encode("utf-8")
-                    req = urllib.request.Request(bark_url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+                    bark_obj = build_bark_fallback_payload(msg, push_payload)
+                    data = json.dumps(bark_obj, ensure_ascii=False).encode("utf-8")
+                    req = urllib.request.Request(
+                        bark_url,
+                        data=data,
+                        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "Poster/1.0"},
+                        method="POST",
+                    )
                     with _SAFE_OUTBOUND_OPENER.open(req, timeout=8):
                         pass
                 except Exception as exc:
@@ -1680,11 +1419,13 @@ class PosterService:
                 if isinstance(raw_obj, dict) and "__poster_meta__" in raw_obj and "payload" in raw_obj:
                     meta = raw_obj.get("__poster_meta__") or {}
                     scope = str(meta.get("channel_scope") or "")
+                    sched_source = str(meta.get("source") or "scheduled")
                     payload = raw_obj["payload"]
                 else:
                     scope = ""
+                    sched_source = "scheduled"
                     payload = raw_obj
-                self.push(payload, channel_scope=scope)
+                self.push(payload, channel_scope=scope, source=sched_source)
                 with self.db.tx(write=True) as conn:
                     conn.execute("UPDATE scheduled_pushes SET status='sent' WHERE id=?", (item["id"],))
                 dispatched += 1

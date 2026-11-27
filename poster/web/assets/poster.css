@@ -822,6 +822,17 @@ html, body {
   background: var(--accent);
 }
 
+.timeline-item.tone-success::before { background: var(--success); }
+.timeline-item.tone-warning::before { background: var(--warning); }
+.timeline-item.tone-danger::before { background: var(--danger); }
+.timeline-item.tone-indigo::before { background: var(--indigo); }
+.timeline-item.tone-purple::before { background: var(--purple); }
+.timeline-item.tone-neutral::before { background: var(--text-sec); }
+
+.timeline-title {
+  font-weight: 650;
+}
+
 .timeline-time {
   font-size: 11px;
   color: var(--text-sec);

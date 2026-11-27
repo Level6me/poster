@@ -399,7 +399,7 @@
       const pct = Math.max(0, Math.min(100, Number(blk.percent) || 0));
       const r = document.createElement('span');
       r.className = 'tabular';
-      r.textContent = `${pct}%`;
+      r.textContent = blk.status ? `${blk.status} · ${pct}%` : `${pct}%`;
       head.append(l, r);
       const track = document.createElement('div');
       track.className = 'progress-track';
@@ -433,16 +433,25 @@
       const list = compact ? blk.items.slice(0, 3) : blk.items;
       list.forEach((it) => {
         const row = document.createElement('div');
-        row.className = 'timeline-item';
+        row.className = 'timeline-item' + (it.tone ? ` tone-${it.tone}` : '');
         if (it.time) {
           const t = document.createElement('span');
           t.className = 'timeline-time';
           t.textContent = it.time;
           row.appendChild(t);
         }
-        const txt = document.createElement('span');
-        txt.textContent = it.text || it.title || '';
-        row.appendChild(txt);
+        if (it.title && it.text) {
+          const st = document.createElement('strong');
+          st.className = 'timeline-title';
+          st.textContent = it.title;
+          const txt = document.createElement('span');
+          txt.textContent = ` · ${it.text}`;
+          row.append(st, txt);
+        } else {
+          const txt = document.createElement('span');
+          txt.textContent = it.text || it.title || '';
+          row.appendChild(txt);
+        }
         wrap.appendChild(row);
       });
       return wrap;
@@ -1194,7 +1203,9 @@
 
     const mdWrap = $('detail-markdown');
     if (mdWrap) {
-      renderMarkdownInto(mdWrap, msg.body || '');
+      const hasRichTextBlock = (msg.blocks || []).some((b) => b.type === 'bilingual' || b.type === 'markdown');
+      const fallbackBody = msg.lite && !msg.body && !hasRichTextBlock ? (msg.summary || '') : '';
+      renderMarkdownInto(mdWrap, msg.body || fallbackBody);
     }
 
     // Gallery (merge msg.images + gallery blocks)
@@ -1407,8 +1418,16 @@
         state.swListenerBound = true;
         navigator.serviceWorker.addEventListener('message', (ev) => {
           const d = ev.data || {};
-          if (d.type === 'OPEN_MESSAGE' && d.id) {
-            openMessageDetail(Number(d.id));
+          if (d.type === 'OPEN_MESSAGE') {
+            if (d.id) {
+              openMessageDetail(Number(d.id));
+            } else {
+              if (d.copy) copyStr(d.copy, '已复制通知内容');
+              const ext = safeUrl(d.url);
+              if (ext && !ext.startsWith(window.location.origin + '/')) {
+                window.open(ext, '_blank', 'noopener,noreferrer');
+              }
+            }
           } else if (d.type === 'PUSH_RECEIVED') {
             loadMessages();
             refreshChannelsQuiet();
