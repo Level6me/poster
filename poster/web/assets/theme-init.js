@@ -1,0 +1,1 @@
+try{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);var c=t==='dark'?'#000000':'#f2f2f7';var m=document.createElement('meta');m.id='aui-dynamic-theme-color';m.name='theme-color';m.content=c;document.head.appendChild(m)}}catch(e){}

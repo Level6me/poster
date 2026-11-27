@@ -1,0 +1,22 @@
+services:
+  poster:
+    build: .
+    container_name: poster-core
+    restart: unless-stopped
+    ports:
+      - "${POSTER_BIND_PORT:-8095}:8095"
+    environment:
+      POSTER_HOST: "0.0.0.0"
+      POSTER_PORT: "8095"
+      POSTER_DB_PATH: "/data/poster.db"
+      POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-mailto:noreply@poster.app}"
+      POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:-}"
+      POSTER_CRITICAL_BARK_URL: "${POSTER_CRITICAL_BARK_URL:-}"
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
