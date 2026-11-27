@@ -1,10 +1,12 @@
-"""SQLite persistence layer (WAL + FTS5) for Poster."""
+"""SQLite persistence layer (WAL + FTS5 trigram + bounded connection pool) for Poster."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import logging
 import os
 from pathlib import Path
+import queue
 import secrets
 import sqlite3
 import threading
@@ -12,6 +14,8 @@ import time
 from typing import Any, Iterator
 
 from .webpush import generate_vapid_keypair
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA_LOCK = threading.Lock()
 
@@ -31,42 +35,206 @@ def default_db_path() -> Path:
 
 
 class PosterDB:
-    def __init__(self, db_path: str | Path | None = None):
+    def __init__(self, db_path: str | Path | None = None, *, pool_size: int = 16):
         self.path = Path(db_path) if db_path is not None else default_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=max(2, pool_size))
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[sqlite3.Connection] = set()
+        self._write_lock = threading.RLock()
+        self._closed = False
         self._init_schema()
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
+    def _new_connection(self) -> sqlite3.Connection:
+        # Use autocommit (isolation_level=None) and manage BEGIN / BEGIN IMMEDIATE explicitly.
+        conn = sqlite3.connect(
+            str(self.path),
+            timeout=15.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
+        with self._conns_lock:
+            self._all_conns.add(conn)
         return conn
 
-    @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
-        conn = self.connect()
+    def _close_conn(self, conn: sqlite3.Connection) -> None:
+        with self._conns_lock:
+            self._all_conns.discard(conn)
         try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:
+            pass
+        try:
             conn.close()
+        except sqlite3.Error:
+            pass
+
+    def _acquire_conn(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("PosterDB is closed")
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                return self._new_connection()
+            try:
+                conn.execute("SELECT 1")
+                return conn
+            except sqlite3.Error:
+                self._close_conn(conn)
+
+    def _release_conn(self, conn: sqlite3.Connection) -> None:
+        if self._closed:
+            self._close_conn(conn)
+            return
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+            self._pool.put_nowait(conn)
+        except (queue.Full, sqlite3.Error):
+            self._close_conn(conn)
+
+    def connect(self) -> sqlite3.Connection:
+        """Return a standalone SQLite connection (caller owns lifecycle if used directly)."""
+        return self._new_connection()
+
+    def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                conn = self._pool.get_nowait()
+                self._close_conn(conn)
+            except queue.Empty:
+                break
+        with self._conns_lock:
+            remaining = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in remaining:
+            try:
+                if conn.in_transaction:
+                    conn.rollback()
+            except sqlite3.Error:
+                pass
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    @contextmanager
+    def tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        active: tuple[sqlite3.Connection, bool, int] | None = getattr(self._local, "active_tx", None)
+        if active is not None:
+            conn, is_write, depth = active
+            if write and not is_write:
+                raise RuntimeError("Cannot start a write transaction inside a read-only transaction")
+            sp_name = f"poster_sp_{depth + 1}"
+            self._local.active_tx = (conn, is_write, depth + 1)
+            conn.execute(f"SAVEPOINT {sp_name}")
+            try:
+                yield conn
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                self._local.active_tx = (conn, is_write, depth)
+            return
+
+        if write:
+            with self._write_lock:
+                conn = self._acquire_conn()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._local.active_tx = (conn, True, 0)
+                    try:
+                        yield conn
+                        if conn.in_transaction:
+                            conn.execute("COMMIT")
+                    except Exception:
+                        if conn.in_transaction:
+                            try:
+                                conn.execute("ROLLBACK")
+                            except sqlite3.Error:
+                                pass
+                        raise
+                    finally:
+                        self._local.active_tx = None
+                finally:
+                    self._release_conn(conn)
+        else:
+            conn = self._acquire_conn()
+            try:
+                conn.execute("BEGIN")
+                self._local.active_tx = (conn, False, 0)
+                try:
+                    yield conn
+                    if conn.in_transaction:
+                        conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                finally:
+                    self._local.active_tx = None
+            finally:
+                self._release_conn(conn)
+
+    def _ensure_fts_trigram(self, conn: sqlite3.Connection) -> None:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'"
+        ).fetchone()
+        if row and "trigram" in str(row["sql"] or "").lower():
+            return
+        if row:
+            conn.execute("DROP TABLE IF EXISTS messages_fts")
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                title, subtitle, summary, body, tags, thread,
+                tokenize='trigram'
+            )
+            """
+        )
+        if row:
+            existing = conn.execute("SELECT * FROM messages").fetchall()
+            for r in existing:
+                self.sync_fts(conn, int(r["id"]), self.row_to_message(r))
 
     def _init_schema(self) -> None:
-        with _SCHEMA_LOCK, self.tx() as conn:
-            conn.executescript(
+        with _SCHEMA_LOCK:
+            conn_pre = self._acquire_conn()
+            try:
+                conn_pre.execute("PRAGMA journal_mode=WAL")
+            finally:
+                self._release_conn(conn_pre)
+            self._init_schema_tx()
+
+    def _init_schema_tx(self) -> None:
+        with self.tx(write=True) as conn:
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     updated_at REAL NOT NULL
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS channels (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -77,8 +245,11 @@ class PosterDB:
                     retention_days INTEGER NOT NULL DEFAULT 0,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS push_keys (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL,
@@ -86,8 +257,11 @@ class PosterDB:
                     channel_scope TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     last_used_at REAL NOT NULL DEFAULT 0
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -101,8 +275,11 @@ class PosterDB:
                     created_at REAL NOT NULL,
                     last_seen_at REAL NOT NULL,
                     last_error TEXT NOT NULL DEFAULT ''
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind TEXT NOT NULL DEFAULT 'message',
@@ -134,28 +311,37 @@ class PosterDB:
                     raw_meta_json TEXT NOT NULL DEFAULT '{}',
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_messages_channel_created
-                    ON messages(channel_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_kind_updated
-                    ON messages(kind, updated_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_messages_expires
-                    ON messages(expires_at);
-                CREATE INDEX IF NOT EXISTS idx_messages_thread
-                    ON messages(channel_id, thread, updated_at DESC);
-
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_kind_updated ON messages(kind, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_expires ON messages(expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(channel_id, thread, updated_at DESC)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS card_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     card_key TEXT NOT NULL,
                     metric_key TEXT NOT NULL,
                     value_num REAL NOT NULL,
                     recorded_at REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_card_history_lookup
-                    ON card_history(card_key, metric_key, recorded_at DESC);
-
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_card_history_lookup ON card_history(card_key, metric_key, recorded_at DESC)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS scheduled_pushes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     payload_json TEXT NOT NULL,
@@ -163,17 +349,15 @@ class PosterDB:
                     status TEXT NOT NULL DEFAULT 'pending',
                     last_error TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_scheduled_due
-                    ON scheduled_pushes(status, run_at);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                    title, subtitle, summary, body, tags, thread,
-                    tokenize='unicode61'
-                );
+                )
                 """
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_pushes(status, run_at)"
+            )
+
+            self._ensure_fts_trigram(conn)
+
             now = time.time()
             # Seed default channels if none exist
             if conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0] == 0:
@@ -182,15 +366,21 @@ class PosterDB:
                         "INSERT OR IGNORE INTO channels(id, name, icon, color, sort_order, created_at) VALUES (?,?,?,?,?,?)",
                         (cid, name, icon, color, order, now),
                     )
+            # Ensure persistent session signing secret exists
+            if not conn.execute("SELECT 1 FROM settings WHERE key='session_secret'").fetchone():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                    ("session_secret", secrets.token_hex(32), now),
+                )
             # Ensure VAPID keypair exists
             if not conn.execute("SELECT 1 FROM settings WHERE key='vapid_private_pem'").fetchone():
                 priv_pem, pub_b64 = generate_vapid_keypair()
                 conn.execute(
-                    "INSERT INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
                     ("vapid_private_pem", priv_pem, now),
                 )
                 conn.execute(
-                    "INSERT INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
                     ("vapid_public_b64", pub_b64, now),
                 )
             # Ensure default push key exists
@@ -198,7 +388,7 @@ class PosterDB:
                 env_token = os.getenv("POSTER_DEFAULT_PUSH_KEY", "").strip()
                 token = env_token or ("pst_" + secrets.token_urlsafe(18))
                 conn.execute(
-                    "INSERT INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
+                    "INSERT OR IGNORE INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
                     ("默认密钥", token, "", now),
                 )
             # Sync optional env settings if not yet persisted
@@ -207,19 +397,19 @@ class PosterDB:
                 ("POSTER_CRITICAL_BARK_URL", "critical_bark_url"),
             ):
                 val = os.getenv(env_name, "").strip()
-                if val and not conn.execute("SELECT 1 FROM settings WHERE key=?", (key_name,)).fetchone():
+                if val:
                     conn.execute(
-                        "INSERT INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                        "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
                         (key_name, val, now),
                     )
 
     def get_setting(self, key: str, default: str = "") -> str:
-        with self.tx() as conn:
+        with self.tx(write=False) as conn:
             row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
             return str(row["value"]) if row else default
 
     def set_setting(self, key: str, value: str) -> None:
-        with self.tx() as conn:
+        with self.tx(write=True) as conn:
             conn.execute(
                 "INSERT INTO settings(key, value, updated_at) VALUES (?,?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -243,10 +433,13 @@ class PosterDB:
         )
 
     def row_to_message(self, row: sqlite3.Row) -> dict[str, Any]:
-        def _loads(raw: str, fallback: Any) -> Any:
+        def _loads(col: str, raw: str, fallback: Any) -> Any:
+            if not raw:
+                return fallback
             try:
-                return json.loads(raw) if raw else fallback
-            except Exception:
+                return json.loads(raw)
+            except Exception as exc:
+                logger.warning("Corrupted JSON in messages.%s (id=%s): %s", col, row["id"], exc)
                 return fallback
 
         return {
@@ -259,12 +452,12 @@ class PosterDB:
             "subtitle": row["subtitle"] or "",
             "summary": row["summary"] or "",
             "body": row["body"] or "",
-            "blocks": _loads(row["blocks_json"], []),
-            "actions": _loads(row["actions_json"], []),
-            "tags": _loads(row["tags_json"], []),
+            "blocks": _loads("blocks_json", row["blocks_json"], []),
+            "actions": _loads("actions_json", row["actions_json"], []),
+            "tags": _loads("tags_json", row["tags_json"], []),
             "icon": row["icon"] or "",
             "image": row["image"] or "",
-            "images": _loads(row["images_json"], []),
+            "images": _loads("images_json", row["images_json"], []),
             "url": row["url"] or "",
             "copy": row["copy_text"] or "",
             "auto_copy": bool(row["auto_copy"]),
@@ -277,7 +470,7 @@ class PosterDB:
             "revision": row["revision"],
             "expires_at": row["expires_at"],
             "footer": row["footer"] or "",
-            "meta": _loads(row["raw_meta_json"], {}),
+            "meta": _loads("raw_meta_json", row["raw_meta_json"], {}),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

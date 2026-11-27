@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png?v={{v:assets/icon-192.png}}">
   <link rel="icon" type="image/svg+xml" href="/assets/app-icon.svg?v={{v:assets/app-icon.svg}}">
   <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v={{v:assets/apple-touch-icon.png}}">
-  <script src="/assets/theme-init.js?v={{v:assets/theme-init.js}}"></script>
+  <script>{{inline:assets/theme-init.js}}</script>
   <link rel="stylesheet" href="/assets/aui.bundle.css?v={{v:assets/aui.bundle.css}}">
   <link rel="stylesheet" href="/assets/poster.css?v={{v:assets/poster.css}}">
 </head>
@@ -474,7 +474,18 @@
     </div>
   </div>
 
-  <script src="/assets/aui.bundle.js?v={{v:assets/aui.bundle.js}}"></script>
-  <script src="/assets/poster.js?v={{v:assets/poster.js}}"></script>
+  <!-- Liquid Glass Optical Refraction Filter (Progressive Enhancement for Chromium; Safari uses pure CSS Liquid Glass) -->
+  <svg aria-hidden="true" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none">
+    <defs>
+      <filter id="poster-liquid-glass" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.014 0.018" numOctaves="2" seed="7" result="noise" />
+        <feGaussianBlur in="noise" stdDeviation="2.2" result="softNoise" />
+        <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="6" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    </defs>
+  </svg>
+
+  <script defer src="/assets/aui.bundle.js?v={{v:assets/aui.bundle.js}}"></script>
+  <script defer src="/assets/poster.js?v={{v:assets/poster.js}}"></script>
 </body>
 </html>

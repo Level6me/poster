@@ -141,9 +141,14 @@ class TestPosterServiceAndLiveCards(unittest.TestCase):
         self.assertTrue(stored["auto_copy"])
         self.assertEqual(len(stored["images"]), 2)
 
-        # FTS5 + Chinese substring search
+        # FTS5 + Chinese substring search + lite list mode omits huge body
         found = self.svc.list_messages(query="富文本测试")
         self.assertEqual(found["total"], 1)
+        found_lite = self.svc.list_messages(channel="social", lite=True)
+        self.assertEqual(found_lite["total"], 1)
+        self.assertTrue(found_lite["items"][0]["lite"])
+        self.assertEqual(found_lite["items"][0]["body"], "")
+        self.assertTrue(found_lite["items"][0]["summary"])
         found_tag = self.svc.list_messages(tag="大模型")
         self.assertEqual(found_tag["total"], 1)
         found_thread = self.svc.list_messages(thread="AI热点追踪")
@@ -287,6 +292,7 @@ class TestPosterHTTPServer(unittest.TestCase):
         self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="secret-pass")
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -299,12 +305,12 @@ class TestPosterHTTPServer(unittest.TestCase):
     def test_static_gzip_etag_sw_and_head(self) -> None:
         # HEAD /health
         req_head = urllib.request.Request(f"{self.base}/health", method="HEAD")
-        with urllib.request.urlopen(req_head, timeout=5) as resp:
+        with self.opener.open(req_head, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
 
         # GET / with gzip & ETag -> 304
         req = urllib.request.Request(f"{self.base}/", headers={"Accept-Encoding": "gzip"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
             etag = resp.headers.get("ETag")
@@ -315,11 +321,11 @@ class TestPosterHTTPServer(unittest.TestCase):
 
         req304 = urllib.request.Request(f"{self.base}/", headers={"If-None-Match": etag})
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(req304, timeout=5)
+            self.opener.open(req304, timeout=5)
         self.assertEqual(ctx.exception.code, 304)
 
         # GET /sw.js must carry Service-Worker-Allowed: /
-        with urllib.request.urlopen(f"{self.base}/sw.js", timeout=5) as resp:
+        with self.opener.open(f"{self.base}/sw.js", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.headers.get("Service-Worker-Allowed"), "/")
 
@@ -330,7 +336,7 @@ class TestPosterHTTPServer(unittest.TestCase):
             f"{urllib.parse.quote('测试标题')}/{urllib.parse.quote('副标题')}/{urllib.parse.quote('正文内容')}"
             f"?group=ops&copy=8888&autoCopy=1"
         )
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with self.opener.open(url, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(data["code"], 200)
             self.assertEqual(data["message"]["channel"], "ops")
@@ -344,7 +350,7 @@ class TestPosterHTTPServer(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "application/json"},
             method="PUT",
         )
-        with urllib.request.urlopen(put_req, timeout=5) as resp:
+        with self.opener.open(put_req, timeout=5) as resp:
             d = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(d["message"]["card_key"], "pi-health")
 
@@ -354,18 +360,21 @@ class TestPosterHTTPServer(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "application/json"},
             method="PATCH",
         )
-        with urllib.request.urlopen(patch_req, timeout=5) as resp:
+        with self.opener.open(patch_req, timeout=5) as resp:
             d = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(d["patched"])
             self.assertEqual(d["revision"], 2)
 
         # 3. Admin Cookie Auth Guard on /api/app/bootstrap
         with self.assertRaises(urllib.error.HTTPError) as ctx:
-            urllib.request.urlopen(f"{self.base}/api/app/bootstrap", timeout=5)
+            self.opener.open(f"{self.base}/api/app/bootstrap", timeout=5)
         self.assertEqual(ctx.exception.code, 401)
 
         cj = CookieJar()
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
         login_req = urllib.request.Request(
             f"{self.base}/api/app/auth/login",
             data=json.dumps({"password": "secret-pass"}).encode("utf-8"),
@@ -375,11 +384,15 @@ class TestPosterHTTPServer(unittest.TestCase):
         with opener.open(login_req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
 
-        with opener.open(f"{self.base}/api/app/bootstrap", timeout=5) as resp:
+        with opener.open(f"{self.base}/api/app/bootstrap?include_feed=1&limit=10", timeout=5) as resp:
             boot = json.loads(resp.read().decode("utf-8"))
             self.assertIn("vapid_public_key", boot)
             self.assertTrue(boot["auth_required"])
             self.assertGreaterEqual(len(boot["channels"]), 4)
+            self.assertIn("messages", boot)
+            self.assertIn("cards", boot)
+            self.assertGreaterEqual(boot["messages"]["total"], 1)
+            self.assertGreaterEqual(boot["cards"]["total"], 1)
 
     def test_integration_plugin_client(self) -> None:
         from integrations.x_bark_notifier_poster_plugin import PosterClient
@@ -407,6 +420,338 @@ class TestPosterHTTPServer(unittest.TestCase):
         self.assertFalse(r3["notified"])
         r4 = client.delete_card("oil-plugin")
         self.assertTrue(r4["deleted"])
+
+
+class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "sec.db"
+        self.db = PosterDB(self.db_path)
+        self.pushed_events: list[dict] = []
+
+        def _fake_sender(**kwargs):
+            self.pushed_events.append(kwargs)
+            return {"ok": True, "status": 201, "gone": False, "error": ""}
+
+        self.svc = PosterService(self.db, start_background=False, web_push_sender=_fake_sender)
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="admin")
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.svc.shutdown()
+        self.tmp.cleanup()
+
+    def test_channel_scope_enforced_across_patch_and_delete(self) -> None:
+        ops_key = self.svc.create_push_key("ops-only", "ops")["token"]
+        self.svc.push(
+            {"card_key": "market-card", "channel": "market", "kind": "live_card", "title": "行情"},
+            sync_delivery=True,
+        )
+
+        # Scoped key cannot PATCH or DELETE another channel's card
+        for method, path, body in (
+            ("PATCH", "/api/v1/cards/market-card", {"title": "篡改"}),
+            ("DELETE", "/api/v1/cards/market-card", None),
+            ("POST", "/api/v1/push", {"id": "market-card", "delete": True}),
+        ):
+            req = urllib.request.Request(
+                f"{self.base}{path}",
+                data=json.dumps(body).encode("utf-8") if body is not None else None,
+                headers={"Authorization": f"Bearer {ops_key}", "Content-Type": "application/json"},
+                method=method,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.opener.open(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+
+    def test_ssrf_blocked_and_http_input_validation(self) -> None:
+        for bad_url in ("http://127.0.0.1:8080/hook", "http://169.254.169.254/latest/meta-data", "http://localhost/x"):
+            with self.assertRaises(ValueError):
+                self.svc.proxy_webhook_action(bad_url)
+
+        # Malformed limit/offset & invalid settings return 400 JSON
+        cj = CookieJar()
+        authed = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cj))
+        authed.open(
+            urllib.request.Request(
+                f"{self.base}/api/app/auth/login",
+                data=json.dumps({"password": "admin"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            ),
+            timeout=5,
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            authed.open(f"{self.base}/api/app/messages?limit=abc", timeout=5)
+        self.assertEqual(ctx.exception.code, 400)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            authed.open(
+                urllib.request.Request(
+                    f"{self.base}/api/app/settings",
+                    data=json.dumps({"vapid_subject": "invalid-subject"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="PUT",
+                ),
+                timeout=5,
+            )
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_retention_days_and_scheduled_crash_recovery(self) -> None:
+        self.svc.upsert_channel({"id": "temp-ch", "name": "临时频道", "retention_days": 1})
+        old_msg = self.svc.push({"channel": "temp-ch", "title": "旧消息", "body": "应该被清理"}, sync_delivery=True)
+        pinned_msg = self.svc.push(
+            {"channel": "temp-ch", "title": "置顶消息", "body": "保留", "pinned": True},
+            sync_delivery=True,
+        )
+        with self.db.tx(write=True) as conn:
+            conn.execute("UPDATE messages SET created_at=? WHERE id=?", (time.time() - 2 * 86400, old_msg["message"]["id"]))
+            conn.execute("UPDATE messages SET created_at=? WHERE id=?", (time.time() - 2 * 86400, pinned_msg["message"]["id"]))
+            # Insert a stuck 'processing' scheduled push simulating prior crash
+            conn.execute(
+                "INSERT INTO scheduled_pushes(payload_json, run_at, status, created_at) VALUES (?,?,'processing',?)",
+                (json.dumps({"title": "崩溃恢复任务", "body": "已恢复"}), time.time() - 5, time.time() - 10),
+            )
+
+        # Re-instantiate service to trigger recovery
+        self.svc.shutdown()
+        self.db = PosterDB(self.db_path)
+        self.svc = PosterService(self.db, start_background=False)
+        self.server.service = self.svc
+
+        res = self.svc.process_due_tasks()
+        self.assertEqual(res["dispatched"], 1)
+        self.assertEqual(res["purged"], 1)
+        self.assertIsNone(self.svc.get_message(old_msg["message"]["id"]))
+        self.assertIsNotNone(self.svc.get_message(pinned_msg["message"]["id"]))
+
+    def test_concurrent_patch_card_and_short_like_search(self) -> None:
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "kind": "live_card",
+                "card_key": "conc-card",
+                "title": "并发测试",
+                "metrics": {"a": {"label": "指标A", "value": "0"}, "b": {"label": "指标B", "value": "0"}},
+            },
+            sync_delivery=True,
+        )
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                key = "a" if idx % 2 == 0 else "b"
+                self.svc.patch_card("conc-card", {"metrics": {key: {"value": str(idx)}}}, sync_delivery=True)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        cards = self.svc.list_messages(kind="live_card")
+        self.assertEqual(cards["items"][0]["revision"], 13)
+
+        # Short 2-char Chinese & wildcard-safe search
+        self.svc.push({"title": "100%_测试", "body": "油价上涨", "tags": ["a_b"]}, sync_delivery=True)
+        self.assertEqual(self.svc.list_messages(query="油价")["total"], 1)
+        self.assertEqual(self.svc.list_messages(query="100%_")["total"], 1)
+        self.assertEqual(self.svc.list_messages(query="100%x")["total"], 0)
+        self.assertEqual(self.svc.list_messages(tag="a_b")["total"], 1)
+        self.assertEqual(self.svc.list_messages(tag="axb")["total"], 0)
+
+    def test_webpush_payload_ceiling_and_device_unsubscribe(self) -> None:
+        from poster.webpush import _encode_bounded_payload
+
+        p256dh, auth, _, _ = _make_fake_subscription()
+        huge = {
+            "id": 99,
+            "title": "A" * 500,
+            "body": "中" * 3000,
+            "url": "https://example.com/" + ("x" * 3800),
+            "icon": "https://example.com/" + ("y" * 3800),
+            "badge": 5,
+        }
+        encoded = _encode_bounded_payload(huge)
+        ct = encrypt_payload_aes128gcm(encoded, p256dh, auth)
+        self.assertLessEqual(len(ct), 4096)
+
+        # Register and unsubscribe by endpoint
+        ep = "https://web.push.apple.com/unsub-test"
+        self.svc.register_device({"name": "Dev", "subscription": {"endpoint": ep, "keys": {"p256dh": p256dh, "auth": auth}}})
+        self.assertEqual(len(self.svc.list_devices()), 1)
+        self.assertTrue(self.svc.unregister_device_by_endpoint(ep))
+        self.assertEqual(len(self.svc.list_devices()), 0)
+
+    def test_bounded_db_pool_and_nested_tx_safety(self) -> None:
+        pool_db = PosterDB(Path(self.tmp.name) / "pool.db", pool_size=4)
+        try:
+            def _short_lived_thread(i: int) -> None:
+                with pool_db.tx(write=False) as conn:
+                    conn.execute("SELECT COUNT(*) FROM channels").fetchone()
+                pool_db.set_setting(f"k_{i}", str(i))
+
+            threads = [threading.Thread(target=_short_lived_thread, args=(i,)) for i in range(30)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            # Bounded pool must never leak connections across ephemeral threads
+            self.assertLessEqual(len(pool_db._all_conns), 4)
+
+            # Nested write inside read must be rejected
+            with pool_db.tx(write=False):
+                with self.assertRaises(RuntimeError):
+                    with pool_db.tx(write=True):
+                        pass
+
+            # Nested savepoint rollback preserves outer transaction
+            with pool_db.tx(write=True) as conn:
+                conn.execute("INSERT INTO settings(key, value, updated_at) VALUES ('outer_ok', '1', 1.0)")
+                try:
+                    with pool_db.tx(write=True) as inner:
+                        inner.execute("INSERT INTO settings(key, value, updated_at) VALUES ('inner_fail', '1', 1.0)")
+                        raise ValueError("abort inner")
+                except ValueError:
+                    pass
+            self.assertEqual(pool_db.get_setting("outer_ok"), "1")
+            self.assertEqual(pool_db.get_setting("inner_fail"), "")
+        finally:
+            pool_db.close()
+
+    def test_delayed_scheduled_push_cannot_bypass_channel_scope(self) -> None:
+        ops_key = self.svc.create_push_key("ops-delayed", "ops")["token"]
+        self.svc.push(
+            {"card_key": "market-secret", "channel": "market", "kind": "live_card", "title": "行情私密"},
+            sync_delivery=True,
+        )
+        # 1. Immediate cross-channel delete with delay still rejected with 403
+        del_req = urllib.request.Request(
+            f"{self.base}/api/v1/push",
+            data=json.dumps({"id": "market-secret", "delete": True, "delay": 5}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {ops_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(del_req, timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+        ctx.exception.close()
+
+        # 2. Delayed cross-channel patch via scheduled_pushes must preserve channel_scope and fail when due
+        req = urllib.request.Request(
+            f"{self.base}/api/v1/push",
+            data=json.dumps({"mode": "patch", "card_key": "market-secret", "title": "延迟篡改", "delay": 5}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {ops_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.opener.open(req, timeout=5) as resp:
+            sched = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(sched["scheduled"])
+
+        with self.db.tx(write=True) as conn:
+            conn.execute("UPDATE scheduled_pushes SET run_at=? WHERE id=?", (time.time() - 1, sched["schedule_id"]))
+        res = self.svc.process_due_tasks()
+        self.assertEqual(res["dispatched"], 0)
+        # Market card must remain untouched and task marked failed
+        cards = self.svc.list_messages(kind="live_card")
+        self.assertEqual(cards["total"], 1)
+        self.assertEqual(cards["items"][0]["title"], "行情私密")
+        with self.db.tx(write=False) as conn:
+            st = conn.execute("SELECT status FROM scheduled_pushes WHERE id=?", (sched["schedule_id"],)).fetchone()["status"]
+        self.assertEqual(st, "failed")
+
+    def test_selective_card_history_and_valid_utf8_payload_truncation(self) -> None:
+        from poster.webpush import _encode_bounded_payload
+
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "kind": "live_card",
+                "card_key": "selective-hist",
+                "title": "选择性采样",
+                "metrics": [
+                    {"key": "a", "label": "A", "value": "10"},
+                    {"key": "b", "label": "B", "value": "20"},
+                ],
+            },
+            sync_delivery=True,
+        )
+        self.svc.patch_card("selective-hist", {"metrics": {"a": {"value": "12"}}}, sync_delivery=True)
+        card = self.svc.list_messages(kind="live_card")["items"][0]
+        self.assertEqual(card["history"]["a"], [10.0, 12.0])
+        self.assertEqual(card["history"]["b"], [20.0])  # untouched metric not duplicated
+
+        # Extreme multibyte Emoji + CJK payload stays valid JSON & valid UTF-8
+        extreme = {
+            "id": 7,
+            "title": "🚀中文标题" * 200,
+            "body": "🔥测试正文" * 2000,
+            "url": "https://example.com/" + ("a" * 4000),
+            "badge": 3,
+        }
+        encoded = _encode_bounded_payload(extreme)
+        parsed = json.loads(encoded.decode("utf-8"))
+        self.assertEqual(parsed["id"], 7)
+        self.assertEqual(parsed["badge"], 3)
+
+    def test_persistent_session_secret_https_cookie_and_login_rate_limit(self) -> None:
+        cj = CookieJar()
+        authed = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(cj))
+        login_req = urllib.request.Request(
+            f"{self.base}/api/app/auth/login",
+            data=json.dumps({"password": "admin"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Forwarded-Proto": "https"},
+            method="POST",
+        )
+        with authed.open(login_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Secure", resp.headers.get("Set-Cookie", ""))
+
+        # Simulate server restart on same DB -> session cookie must remain valid
+        self.server.shutdown()
+        self.server.server_close()
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="admin")
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        # Re-send original cookie to restarted server
+        cookie_val = next(iter(cj)).value
+        check_req = urllib.request.Request(
+            f"{self.base}/api/app/auth/status",
+            headers={"Cookie": f"poster_session={cookie_val}"},
+        )
+        with self.opener.open(check_req, timeout=5) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(st["authenticated"])
+
+        # Brute-force login rate limiting (10 failed attempts -> 11th returns 429)
+        for _ in range(10):
+            bad_req = urllib.request.Request(
+                f"{self.base}/api/app/auth/login",
+                data=json.dumps({"password": "wrong"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.opener.open(bad_req, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+        bad_req_11 = urllib.request.Request(
+            f"{self.base}/api/app/auth/login",
+            data=json.dumps({"password": "wrong"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self.opener.open(bad_req_11, timeout=5)
+        self.assertEqual(ctx.exception.code, 429)
 
 
 if __name__ == "__main__":

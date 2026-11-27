@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import struct
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -23,6 +24,22 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 logger = logging.getLogger(__name__)
 
 _SAFE_TOPIC_RE = re.compile(r"[^A-Za-z0-9-]")
+_MAX_APNS_PAYLOAD_BYTES = 4096
+
+_KEY_CACHE_LOCK = threading.Lock()
+_KEY_CACHE: dict[str, ec.EllipticCurvePrivateKey] = {}
+_JWT_CACHE_LOCK = threading.Lock()
+_JWT_CACHE: dict[tuple[str, str, str], tuple[int, dict[str, str]]] = {}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects on push delivery to prevent SSRF via redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def b64url_encode(data: bytes) -> str:
@@ -33,6 +50,14 @@ def b64url_decode(data: str) -> bytes:
     cleaned = data.strip()
     pad = "=" * ((4 - len(cleaned) % 4) % 4)
     return base64.urlsafe_b64decode(cleaned + pad)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate string cleanly on UTF-8 character boundaries."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def generate_vapid_keypair() -> tuple[str, str]:
@@ -51,10 +76,30 @@ def generate_vapid_keypair() -> tuple[str, str]:
 
 
 def load_private_key(private_pem: str) -> ec.EllipticCurvePrivateKey:
+    pem_hash = hashlib.sha256(private_pem.encode("ascii")).hexdigest()
+    with _KEY_CACHE_LOCK:
+        cached = _KEY_CACHE.get(pem_hash)
+        if cached is not None:
+            return cached
     key = serialization.load_pem_private_key(private_pem.encode("ascii"), password=None)
     if not isinstance(key, ec.EllipticCurvePrivateKey):
         raise ValueError("VAPID private key must be an EC key")
+    with _KEY_CACHE_LOCK:
+        if len(_KEY_CACHE) >= 16:
+            _KEY_CACHE.clear()
+        _KEY_CACHE[pem_hash] = key
     return key
+
+
+def is_valid_vapid_subject(subject: str) -> bool:
+    s = (subject or "").strip()
+    if not s:
+        return False
+    if s.startswith("mailto:"):
+        addr = s[7:]
+        return "@" in addr and "." in addr.split("@", 1)[1] and not s.endswith("@localhost")
+    parsed = urllib.parse.urlsplit(s)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
 
 
 def build_vapid_headers(
@@ -64,18 +109,29 @@ def build_vapid_headers(
     subject: str = "mailto:noreply@poster.app",
     expiration_seconds: int = 43200,
 ) -> dict[str, str]:
-    """Create RFC 8292 VAPID Authorization header for a push endpoint."""
+    """Create RFC 8292 VAPID Authorization header for a push endpoint (with JWT caching)."""
     parsed = urllib.parse.urlsplit(endpoint)
     if not parsed.scheme or not parsed.netloc:
         raise ValueError("Invalid push endpoint URL")
     audience = f"{parsed.scheme}://{parsed.netloc}"
     cleaned_sub = (subject or "").strip()
-    if not cleaned_sub or cleaned_sub.endswith("@localhost"):
+    if not is_valid_vapid_subject(cleaned_sub):
         cleaned_sub = "mailto:noreply@poster.app"
+
+    now = int(time.time())
+    exp_window = max(60, min(86400, expiration_seconds))
+    cache_key = (audience, cleaned_sub, public_b64)
+    if exp_window >= 600:
+        with _JWT_CACHE_LOCK:
+            hit = _JWT_CACHE.get(cache_key)
+            if hit and now < hit[0] - 300:
+                return dict(hit[1])
+
+    exp_ts = now + exp_window
     header = {"typ": "JWT", "alg": "ES256"}
     claims = {
         "aud": audience,
-        "exp": int(time.time()) + max(60, min(86400, expiration_seconds)),
+        "exp": exp_ts,
         "sub": cleaned_sub,
     }
     signing_input = (
@@ -88,7 +144,14 @@ def build_vapid_headers(
     r, s = decode_dss_signature(der_sig)
     raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
     token = signing_input.decode("ascii") + "." + b64url_encode(raw_sig)
-    return {"Authorization": f"vapid t={token}, k={public_b64}"}
+    result = {"Authorization": f"vapid t={token}, k={public_b64}"}
+
+    if exp_window >= 600:
+        with _JWT_CACHE_LOCK:
+            if len(_JWT_CACHE) >= 64:
+                _JWT_CACHE.clear()
+            _JWT_CACHE[cache_key] = (exp_ts, result)
+    return dict(result)
 
 
 def encrypt_payload_aes128gcm(
@@ -203,6 +266,44 @@ def sanitize_topic(raw: str | None) -> str:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
 
 
+def _encode_bounded_payload(payload: dict[str, Any]) -> bytes:
+    """Serialize push payload to valid UTF-8 JSON guaranteed to fit within 4096B after aes128gcm."""
+    # aes128gcm overhead = 86B header + 1B delimiter + 16B GCM tag = 103B -> max plaintext 3993B
+    max_plain = _MAX_APNS_PAYLOAD_BYTES - 103
+    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw_json) <= min(3600, max_plain):
+        return raw_json
+
+    msg_id = payload.get("id") if isinstance(payload.get("id"), int) else 0
+    badge = payload.get("badge") if isinstance(payload.get("badge"), int) else None
+    slim: dict[str, Any] = {
+        "id": msg_id,
+        "title": _truncate_utf8(str(payload.get("title") or ""), 240),
+        "body": _truncate_utf8(str(payload.get("body") or ""), 480),
+        "channel": _truncate_utf8(str(payload.get("channel") or ""), 64),
+        "url": _truncate_utf8(str(payload.get("url") or ""), 256),
+        "tag": _truncate_utf8(str(payload.get("tag") or ""), 64),
+        "badge": badge,
+        "icon": _truncate_utf8(str(payload.get("icon") or ""), 256),
+        "level": str(payload.get("level") or "active")[:24],
+        "delete": bool(payload.get("delete", False)),
+    }
+    raw_json = json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw_json) <= max_plain:
+        return raw_json
+
+    # Guaranteed-valid ultra-compact fallback preserving deep link and badge
+    minimal = {
+        "id": msg_id,
+        "title": _truncate_utf8(str(payload.get("title") or ""), 120),
+        "body": _truncate_utf8(str(payload.get("body") or ""), 180),
+        "url": f"/#m={msg_id}" if msg_id else "/",
+        "tag": _truncate_utf8(str(payload.get("tag") or ""), 48),
+        "badge": badge,
+    }
+    return json.dumps(minimal, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def send_web_push(
     *,
     endpoint: str,
@@ -218,23 +319,15 @@ def send_web_push(
     timeout: float = 12.0,
 ) -> dict[str, Any]:
     """Encrypt and deliver a Web Push notification to a browser/Apple Push endpoint."""
-    raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    # Keep Web Push encrypted payload safely under APNs 4096-byte ceiling
-    if len(raw_json) > 3600:
-        slim = {
-            "id": payload.get("id"),
-            "title": str(payload.get("title") or "")[:120],
-            "body": str(payload.get("body") or "")[:180],
-            "channel": payload.get("channel", ""),
-            "url": payload.get("url", ""),
-            "tag": payload.get("tag", ""),
-            "badge": payload.get("badge"),
-            "icon": payload.get("icon", ""),
-            "delete": payload.get("delete", False),
-        }
-        raw_json = json.dumps(slim, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
+    raw_json = _encode_bounded_payload(payload)
     encrypted = encrypt_payload_aes128gcm(raw_json, p256dh, auth)
+    if len(encrypted) > _MAX_APNS_PAYLOAD_BYTES:
+        return {
+            "ok": False,
+            "status": 0,
+            "gone": False,
+            "error": f"Encrypted payload exceeds {_MAX_APNS_PAYLOAD_BYTES} bytes",
+        }
     headers = build_vapid_headers(endpoint, vapid_private_pem, vapid_public_b64, vapid_subject)
     headers.update(
         {
@@ -250,15 +343,15 @@ def send_web_push(
 
     req = urllib.request.Request(endpoint, data=encrypted, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 201)
             return {"ok": True, "status": status, "gone": False, "error": ""}
     except urllib.error.HTTPError as exc:
         body_snippet = ""
         try:
             body_snippet = exc.read(300).decode("utf-8", errors="ignore").strip()
-        except Exception:
-            pass
+        except Exception as read_exc:
+            logger.debug("Failed to read HTTPError body from %s: %s", endpoint, read_exc)
         return {
             "ok": False,
             "status": exc.code,

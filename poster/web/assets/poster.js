@@ -38,7 +38,17 @@
     // SSE
     sse: null,
     sseRetryMs: 1200,
+    sseTimer: null,
+    sseConnectedOnce: false,
+    swListenerBound: false,
+    builderInitialized: false,
     searchTimer: null,
+
+    // Channel switch instant cache & request dedup
+    msgCache: new Map(),
+    allMessagesCache: [],
+    msgAbort: null,
+    msgReqSeq: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -46,7 +56,7 @@
   // ---------- Utilities ----------
   function toast(msg, type = 'info') {
     if (window.AUI && typeof window.AUI.showToast === 'function') {
-      window.AUI.showToast(msg, type);
+      window.AUI.showToast(msg, { type });
     }
   }
 
@@ -57,7 +67,9 @@
       return;
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => toast(label || '已复制', 'success')).catch(() => {});
+      navigator.clipboard.writeText(text)
+        .then(() => toast(label || '已复制', 'success'))
+        .catch(() => toast('自动复制失败，请手动点击复制按钮', 'warning'));
     }
   }
 
@@ -139,7 +151,7 @@
 
   // ---------- Safe Pure-DOM Markdown Renderer (Zero innerHTML XSS) ----------
   function appendInlineMd(parent, text) {
-    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<]+))/g;
+    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)|(https?:\/\/[^\s<]+))/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -1086,6 +1098,8 @@
         msg = fresh;
         const changed =
           !cached ||
+          Boolean(cached.lite) ||
+          (fresh.body || '') !== (cached.body || '') ||
           fresh.revision !== cached.revision ||
           fresh.updated_at !== cached.updated_at ||
           fresh.is_read !== cached.is_read;
@@ -1208,7 +1222,11 @@
         img.alt = '';
         img.loading = 'lazy';
         img.addEventListener('click', () => {
-          $('lightbox-img').src = u;
+          const lbImg = $('lightbox-img');
+          if (lbImg) {
+            lbImg.removeAttribute('src');
+            lbImg.src = u;
+          }
           window.AUI.openModal('lightbox-modal');
         });
         galWrap.appendChild(img);
@@ -1330,13 +1348,19 @@
   function updateLocalMessage(msg) {
     const idx = state.messages.findIndex((m) => m.id === msg.id);
     if (idx >= 0) {
-      state.messages[idx] = msg;
-      renderInboxList();
+      if ((msg.revision || 0) >= (state.messages[idx].revision || 0)) {
+        state.messages[idx] = msg;
+        renderInboxList();
+      }
     }
     const cidx = state.liveCards.findIndex((c) => c.id === msg.id);
     if (msg.kind === 'live_card') {
-      if (cidx >= 0) state.liveCards[cidx] = msg;
-      else state.liveCards.unshift(msg);
+      if (cidx >= 0) {
+        if ((msg.revision || 0) < (state.liveCards[cidx].revision || 0)) return;
+        state.liveCards[cidx] = msg;
+      } else {
+        state.liveCards.unshift(msg);
+      }
       renderLiveCardsPage(msg.card_key, null);
     }
   }
@@ -1379,15 +1403,18 @@
 
     try {
       state.swReg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-      navigator.serviceWorker.addEventListener('message', (ev) => {
-        const d = ev.data || {};
-        if (d.type === 'OPEN_MESSAGE' && d.id) {
-          openMessageDetail(Number(d.id));
-        } else if (d.type === 'PUSH_RECEIVED') {
-          loadMessages();
-          refreshChannelsQuiet();
-        }
-      });
+      if (!state.swListenerBound) {
+        state.swListenerBound = true;
+        navigator.serviceWorker.addEventListener('message', (ev) => {
+          const d = ev.data || {};
+          if (d.type === 'OPEN_MESSAGE' && d.id) {
+            openMessageDetail(Number(d.id));
+          } else if (d.type === 'PUSH_RECEIVED') {
+            loadMessages();
+            refreshChannelsQuiet();
+          }
+        });
+      }
     } catch (err) {
       setPushStatusUI('Service Worker 注册失败', 'Web Push 需要 HTTPS 或 localhost 安全上下文', 'warning', '需 HTTPS', true);
       return;
@@ -1451,7 +1478,14 @@
         const endpoint = state.pushSub.endpoint;
         await state.pushSub.unsubscribe();
         state.pushSub = null;
-        // Also remove from backend if matched by host or just reload list
+        try {
+          await apiFetch('/api/app/devices/unsubscribe', {
+            method: 'POST',
+            body: { endpoint },
+          });
+        } catch (syncErr) {
+          console.warn('Backend device unsubscribe failed:', syncErr);
+        }
         toast('已取消本机推送订阅', 'info');
         updatePushStatusFromSub();
         await refreshBootstrap();
@@ -1657,7 +1691,7 @@
   }
 
   // ---------- Visual API Builder & Test Bench ----------
-  function buildPayloadFromForm() {
+  function buildPayloadFromForm(strictJson = false) {
     const mode = $('b-mode').value || 'new';
     const payload = {
       mode,
@@ -1690,8 +1724,16 @@
     if (extraRaw) {
       try {
         const extra = JSON.parse(extraRaw);
-        if (extra && typeof extra === 'object') Object.assign(payload, extra);
-      } catch (_) {}
+        if (!extra || typeof extra !== 'object' || Array.isArray(extra)) {
+          throw new Error('扩展结构化 JSON 必须为 JSON 对象');
+        }
+        Object.assign(payload, extra);
+      } catch (err) {
+        if (strictJson) {
+          throw new Error(`扩展结构化 JSON 格式错误：${err.message}`);
+        }
+        payload._invalidExtraJson = true;
+      }
     }
     return payload;
   }
@@ -1699,7 +1741,11 @@
   function refreshBuilderCode() {
     const out = $('builder-code-output');
     if (!out) return;
-    const payload = buildPayloadFromForm();
+    const payload = buildPayloadFromForm(false);
+    if (payload._invalidExtraJson) {
+      out.textContent = '// ⚠️ 扩展结构化 JSON 语法有误，请修正后再发送';
+      return;
+    }
     const origin = window.location.origin;
     const keyToken = (state.keys[0] && state.keys[0].token) || 'YOUR_PUSH_KEY';
     const mode = payload.mode || 'new';
@@ -1874,8 +1920,101 @@
     }
   }
 
+  // ---------- Instant Launch Snapshot Cache (non-sensitive UI data only) ----------
+  const SNAPSHOT_KEY = 'poster_boot_snapshot_v1';
+
+  function clearBootSnapshot() {
+    try {
+      localStorage.removeItem(SNAPSHOT_KEY);
+    } catch (_) {}
+  }
+
+  function saveBootSnapshot() {
+    try {
+      const safeMessages = (state.messages || []).slice(0, 25).map((m) => (
+        m.privacy ? Object.assign({}, m, { body: '', summary: '私密消息', copy: '' }) : m
+      ));
+      const snap = {
+        ts: Date.now(),
+        unread: state.unread,
+        channels: state.channels,
+        messages: safeMessages,
+        totalMessages: state.totalMessages,
+        liveCards: state.liveCards,
+      };
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
+    } catch (_) {}
+  }
+
+  function hydrateFromBootSnapshot() {
+    try {
+      const raw = localStorage.getItem(SNAPSHOT_KEY);
+      if (!raw) return false;
+      const snap = JSON.parse(raw);
+      if (!snap || typeof snap !== 'object') return false;
+      if (Array.isArray(snap.channels)) state.channels = snap.channels;
+      if (Array.isArray(snap.messages)) {
+        state.messages = snap.messages;
+        state.allMessagesCache = snap.messages.slice();
+        setMsgCache('||||0|0|1', { items: snap.messages.slice(), total: snap.totalMessages || snap.messages.length });
+      }
+      if (typeof snap.totalMessages === 'number') state.totalMessages = snap.totalMessages;
+      if (Array.isArray(snap.liveCards)) state.liveCards = snap.liveCards;
+      syncAppBadge(snap.unread || 0);
+      renderChannelCapsules();
+      populateChannelSelects();
+      renderChannelsPage();
+      renderLiveCardsPage(null, null);
+      renderInboxList();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // ---------- Auth Modal ----------
+  function currentMsgCacheKey() {
+    return [
+      state.channel || '',
+      state.thread || '',
+      state.tag || '',
+      state.query || '',
+      state.unreadOnly ? '1' : '0',
+      state.starredOnly ? '1' : '0',
+      String(state.page || 1),
+    ].join('|');
+  }
+
+  function setMsgCache(key, entry) {
+    if (state.msgCache.has(key)) state.msgCache.delete(key);
+    else if (state.msgCache.size >= 24) {
+      const oldest = state.msgCache.keys().next().value;
+      if (oldest !== undefined) state.msgCache.delete(oldest);
+    }
+    state.msgCache.set(key, entry);
+  }
+
+  function invalidateMsgCache() {
+    state.msgCache.clear();
+  }
+
   function openLoginModal() {
+    clearBootSnapshot();
+    invalidateMsgCache();
+    state.allMessagesCache = [];
+    state.messages = [];
+    state.totalMessages = 0;
+    state.liveCards = [];
+    renderInboxList();
+    renderLiveCardsPage(null, null);
+    if (state.sseTimer) {
+      clearTimeout(state.sseTimer);
+      state.sseTimer = null;
+    }
+    if (state.sse) {
+      try { state.sse.close(); } catch (_) {}
+      state.sse = null;
+    }
     const errEl = $('auth-error');
     if (errEl) errEl.hidden = true;
     window.AUI.openModal('auth-modal');
@@ -1899,8 +2038,7 @@
   }
 
   // ---------- Data Loading ----------
-  async function refreshBootstrap() {
-    const data = await apiFetch('/api/app/bootstrap');
+  function applyBootstrapData(data, includeFeed = false) {
     state.vapidPublicKey = data.vapid_public_key || '';
     state.channels = data.channels || [];
     state.devices = data.devices || [];
@@ -1914,6 +2052,28 @@
     renderDevicesList();
     renderKeysAndSystem();
     refreshBuilderCode();
+    if (includeFeed) {
+      if (data.messages) {
+        state.messages = data.messages.items || [];
+        state.totalMessages = data.messages.total || 0;
+        state.allMessagesCache = state.messages.slice();
+        setMsgCache('||||0|0|1', { items: state.messages.slice(), total: state.totalMessages });
+        renderInboxList();
+      }
+      if (data.cards) {
+        state.liveCards = data.cards.items || [];
+        renderLiveCardsPage(null, null);
+      }
+      saveBootSnapshot();
+    }
+  }
+
+  async function refreshBootstrap(includeFeed = false) {
+    const url = includeFeed
+      ? `/api/app/bootstrap?include_feed=1&limit=${state.pageSize}`
+      : '/api/app/bootstrap';
+    const data = await apiFetch(url);
+    applyBootstrapData(data, includeFeed);
   }
 
   async function refreshChannelsQuiet() {
@@ -1927,6 +2087,42 @@
   }
 
   async function loadMessages() {
+    const cacheKey = currentMsgCacheKey();
+    const isDefaultUnfiltered =
+      state.page === 1 &&
+      !state.channel &&
+      !state.thread &&
+      !state.tag &&
+      !state.query &&
+      !state.unreadOnly &&
+      !state.starredOnly;
+
+    // 1. Instant 0ms paint from per-channel LRU cache or optimistic local filter
+    const cached = state.msgCache.get(cacheKey);
+    if (cached) {
+      state.messages = cached.items;
+      state.totalMessages = cached.total;
+      renderInboxList();
+    } else if (state.page === 1 && !state.query && !state.thread && !state.tag && state.allMessagesCache.length) {
+      const pre = state.allMessagesCache.filter((m) => {
+        if (state.channel && m.channel !== state.channel) return false;
+        if (state.unreadOnly && m.is_read) return false;
+        if (state.starredOnly && !m.starred) return false;
+        return true;
+      });
+      state.messages = pre;
+      state.totalMessages = pre.length;
+      renderInboxList();
+    }
+
+    // 2. Abort previous in-flight channel/filter request to avoid race overwrites
+    if (state.msgAbort) {
+      try { state.msgAbort.abort(); } catch (_) {}
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.msgAbort = ctrl;
+    const seq = ++state.msgReqSeq;
+
     const qs = new URLSearchParams();
     if (state.channel) qs.set('channel', state.channel);
     if (state.thread) qs.set('thread', state.thread);
@@ -1934,12 +2130,31 @@
     if (state.query) qs.set('q', state.query);
     if (state.unreadOnly) qs.set('unread', '1');
     if (state.starredOnly) qs.set('starred', '1');
+    qs.set('lite', '1');
     qs.set('limit', String(state.pageSize));
     qs.set('offset', String((state.page - 1) * state.pageSize));
-    const res = await apiFetch(`/api/app/messages?${qs.toString()}`);
-    state.messages = res.items || [];
-    state.totalMessages = res.total || 0;
-    renderInboxList();
+
+    try {
+      const res = await apiFetch(
+        `/api/app/messages?${qs.toString()}`,
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      if (seq !== state.msgReqSeq) return;
+      const items = res.items || [];
+      const total = res.total || 0;
+      setMsgCache(cacheKey, { items, total });
+      if (isDefaultUnfiltered) {
+        state.allMessagesCache = items.slice();
+      }
+      state.messages = items;
+      state.totalMessages = total;
+      renderInboxList();
+      if (isDefaultUnfiltered) saveBootSnapshot();
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (seq !== state.msgReqSeq) return;
+      throw err;
+    }
   }
 
   async function loadLiveCards() {
@@ -1959,7 +2174,36 @@
     if (txt) txt.textContent = label;
   }
 
+  function scheduleSSEReconnect() {
+    if (state.sseTimer) {
+      clearTimeout(state.sseTimer);
+      state.sseTimer = null;
+    }
+    const jitter = Math.floor(Math.random() * 500);
+    const wait = state.sseRetryMs + jitter;
+    state.sseRetryMs = Math.min(15000, Math.floor(state.sseRetryMs * 1.6));
+    state.sseTimer = setTimeout(() => {
+      state.sseTimer = null;
+      connectSSE();
+    }, wait);
+  }
+
+  function matchesInboxFilter(msg) {
+    if (!msg) return false;
+    if (state.channel && msg.channel !== state.channel) return false;
+    if (state.thread && msg.thread !== state.thread) return false;
+    if (state.tag && !(msg.tags || []).includes(state.tag)) return false;
+    if (state.unreadOnly && msg.is_read) return false;
+    if (state.starredOnly && !msg.starred) return false;
+    if (state.query) return false;
+    return true;
+  }
+
   function connectSSE() {
+    if (state.sseTimer) {
+      clearTimeout(state.sseTimer);
+      state.sseTimer = null;
+    }
     if (state.sse) {
       try { state.sse.close(); } catch (_) {}
       state.sse = null;
@@ -1973,88 +2217,148 @@
       try {
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE connected parse error:', err);
+      }
+      if (state.sseConnectedOnce) {
+        loadMessages().catch(() => {});
+        loadLiveCards().catch(() => {});
+        refreshChannelsQuiet();
+      }
+      state.sseConnectedOnce = true;
     });
 
     es.addEventListener('message_new', (ev) => {
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         if (d.message) {
-          if (state.page === 1 && (!state.channel || state.channel === d.message.channel) && !state.query && !state.starredOnly) {
-            state.messages = [d.message, ...state.messages.filter((m) => m.id !== d.message.id)].slice(0, state.pageSize);
-            state.totalMessages += 1;
+          state.allMessagesCache = [d.message, ...state.allMessagesCache.filter((m) => m.id !== d.message.id)].slice(0, state.pageSize);
+          if (state.page === 1 && matchesInboxFilter(d.message)) {
+            const existed = state.messages.some((m) => m.id === d.message.id);
+            const rest = state.messages.filter((m) => m.id !== d.message.id);
+            if (d.message.pinned) {
+              state.messages = [d.message, ...rest].slice(0, state.pageSize);
+            } else {
+              const pinned = rest.filter((m) => m.pinned);
+              const unpinned = rest.filter((m) => !m.pinned);
+              state.messages = [...pinned, d.message, ...unpinned].slice(0, state.pageSize);
+            }
+            if (!existed) state.totalMessages += 1;
             renderInboxList();
           }
           refreshChannelsQuiet();
         }
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE message_new error:', err);
+      }
     });
 
     es.addEventListener('message_update', (ev) => {
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         if (d.message) {
+          const aidx = state.allMessagesCache.findIndex((m) => m.id === d.message.id);
+          if (aidx >= 0) state.allMessagesCache[aidx] = d.message;
           updateLocalMessage(d.message);
           if (state.activeDetailId === d.message.id) renderDetailModal(d.message);
         }
         refreshChannelsQuiet();
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE message_update error:', err);
+      }
     });
 
     es.addEventListener('card_patch', (ev) => {
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         const card = d.message;
         if (!card) return;
+        const aidx = state.allMessagesCache.findIndex((m) => m.id === card.id);
+        if (aidx >= 0) state.allMessagesCache[aidx] = card;
         const idx = state.liveCards.findIndex((c) => c.id === card.id || (card.card_key && c.card_key === card.card_key));
-        if (idx >= 0) state.liveCards[idx] = card;
-        else state.liveCards.unshift(card);
+        if (idx >= 0) {
+          if ((card.revision || 0) < (state.liveCards[idx].revision || 0)) return;
+          state.liveCards[idx] = card;
+        } else {
+          state.liveCards.unshift(card);
+        }
         renderLiveCardsPage(card.card_key, d.changed_metrics || []);
 
         const midx = state.messages.findIndex((m) => m.id === card.id);
-        if (midx >= 0) {
+        if (midx >= 0 && (card.revision || 0) >= (state.messages[midx].revision || 0)) {
           state.messages[midx] = card;
           renderInboxList();
         }
         if (state.activeDetailId === card.id) renderDetailModal(card);
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE card_patch error:', err);
+      }
     });
 
     es.addEventListener('message_delete', (ev) => {
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
+        const prevLen = state.messages.length;
         state.messages = state.messages.filter((m) => m.id !== d.id);
+        state.allMessagesCache = state.allMessagesCache.filter((m) => m.id !== d.id);
+        if (state.messages.length < prevLen && state.totalMessages > 0) {
+          state.totalMessages -= 1;
+        }
         state.liveCards = state.liveCards.filter((c) => c.id !== d.id);
         renderInboxList();
         renderLiveCardsPage(null, null);
         refreshChannelsQuiet();
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE message_delete error:', err);
+      }
     });
 
     es.addEventListener('badge_sync', (ev) => {
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         loadMessages();
         refreshChannelsQuiet();
-      } catch (_) {}
+      } catch (err) {
+        console.warn('SSE badge_sync error:', err);
+      }
     });
 
-    es.addEventListener('channel_update', () => {
+    es.addEventListener('channel_update', (ev) => {
+      try {
+        const d = JSON.parse(ev.data || '{}');
+        if (d.deleted && state.channel === d.deleted) {
+          state.channel = '';
+          state.page = 1;
+        }
+        if (d.deleted) {
+          loadMessages().catch(() => {});
+        }
+      } catch (_) {}
       refreshChannelsQuiet();
+    });
+
+    es.addEventListener('close', () => {
+      setSseUi('offline', '重连中');
+      try { es.close(); } catch (_) {}
+      state.sse = null;
+      scheduleSSEReconnect();
     });
 
     es.onerror = () => {
       setSseUi('offline', '重连中');
       try { es.close(); } catch (_) {}
       state.sse = null;
-      const wait = state.sseRetryMs;
-      state.sseRetryMs = Math.min(15000, Math.floor(state.sseRetryMs * 1.6));
-      setTimeout(connectSSE, wait);
+      scheduleSSEReconnect();
     };
   }
 
@@ -2125,7 +2429,8 @@
       openMessageDetail(Number(mMatch[1]));
       return;
     }
-    if (hash.includes('tab=cards')) window.AUI.switchPage('p-cards', '实时卡');
+    if (hash.includes('tab=inbox')) window.AUI.switchPage('p-inbox', '收件箱');
+    else if (hash.includes('tab=cards')) window.AUI.switchPage('p-cards', '实时卡');
     else if (hash.includes('tab=channels')) window.AUI.switchPage('p-channels', '频道');
     else if (hash.includes('tab=settings')) window.AUI.switchPage('p-settings', '设置');
   }
@@ -2304,7 +2609,7 @@
       const btn = $('btn-builder-send');
       btn.disabled = true;
       try {
-        const payload = buildPayloadFromForm();
+        const payload = buildPayloadFromForm(true);
         const res = await apiFetch('/api/app/push-test', { method: 'POST', body: payload });
         const msg = res.patched
           ? `实时卡已静默刷新至 v${res.revision}`
@@ -2356,8 +2661,16 @@
     });
 
     $('btn-logout')?.addEventListener('click', async () => {
-      await apiFetch('/api/app/auth/logout', { method: 'POST', body: {} });
-      openLoginModal();
+      try {
+        await apiFetch('/api/app/auth/logout', { method: 'POST', body: {} });
+        if (state.sse) {
+          try { state.sse.close(); } catch (_) {}
+          state.sse = null;
+        }
+        openLoginModal();
+      } catch (err) {
+        toast(`退出登录失败：${err.message}`, 'error');
+      }
     });
 
     // Auth Login
@@ -2375,25 +2688,33 @@
 
   // ---------- Boot ----------
   async function bootAuthenticated() {
-    await refreshBootstrap();
-    await Promise.all([loadMessages(), loadLiveCards()]);
+    await refreshBootstrap(true);
+    state.sseConnectedOnce = false;
     connectSSE();
     initServiceWorkerAndPush();
-    applyBuilderPreset('rich');
+    if (!state.builderInitialized) {
+      state.builderInitialized = true;
+      applyBuilderPreset('rich');
+    }
     checkHashRoute();
   }
 
   async function boot() {
+    if (
+      typeof CSS !== 'undefined' &&
+      CSS.supports('backdrop-filter', 'url(#poster-liquid-glass)') &&
+      /Chrome|Chromium|Edg/i.test(navigator.userAgent || '')
+    ) {
+      document.documentElement.classList.add('lg-refract');
+    }
     bindEvents();
+    // Instant paint from last cached snapshot before network completes
+    hydrateFromBootSnapshot();
     try {
-      const auth = await fetch('/api/app/auth/status', { credentials: 'same-origin' }).then((r) => r.json());
-      state.authRequired = Boolean(auth.auth_required);
-      if (auth.auth_required && !auth.authenticated) {
-        openLoginModal();
-        return;
-      }
+      // Single-roundtrip boot (replaces /auth/status -> /bootstrap -> /messages + /cards waterfall)
       await bootAuthenticated();
     } catch (err) {
+      if (err && err.message === '请先登录') return;
       toast(`初始化失败：${err.message}`, 'error');
     }
   }

@@ -4,19 +4,37 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 from typing import Any
 import urllib.parse
 import urllib.request
 
 
+def _is_local_target(base_url: str) -> bool:
+    host = (urllib.parse.urlsplit(base_url).hostname or "").strip().lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return ip_obj.is_loopback or ip_obj.is_private
+    except ValueError:
+        return False
+
+
 class PosterClient:
     """轻量级 Poster API 客户端，支持富文本推送、双语推文卡与实时数据卡原地刷新。"""
 
-    def __init__(self, base_url: str, push_key: str, *, timeout: float = 10.0):
+    def __init__(self, base_url: str, push_key: str, *, timeout: float = 10.0, bypass_proxy: bool | None = None):
         self.base_url = base_url.rstrip("/")
         self.push_key = push_key.strip()
         self.timeout = timeout
+        use_direct = _is_local_target(self.base_url) if bypass_proxy is None else bypass_proxy
+        self._opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            if use_direct
+            else urllib.request.build_opener()
+        )
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
@@ -25,7 +43,7 @@ class PosterClient:
         req.add_header("Authorization", f"Bearer {self.push_key}")
         req.add_header("Content-Type", "application/json; charset=utf-8")
         req.add_header("User-Agent", "PosterClient/1.0")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with self._opener.open(req, timeout=self.timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {"ok": True}
 

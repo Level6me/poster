@@ -1,23 +1,12 @@
-/* Poster Service Worker — Offline App Shell + Native Web Push + Deep Link + Badge Sync */
-const CACHE_NAME = 'poster-shell-v4';
-const SHELL_URLS = [
-  '/',
-  '/manifest.webmanifest',
-  '/assets/apple-touch-icon.png',
-  '/assets/icon-192.png',
-  '/assets/app-icon.svg',
-  '/assets/aui.bundle.css',
-  '/assets/aui.bundle.js',
-  '/assets/theme-init.js',
-  '/assets/poster.css',
-  '/assets/poster.js',
-];
+/* Poster Service Worker — Instant Stale-While-Revalidate App Shell + Native Web Push + Deep Link + Badge Sync */
+const CACHE_NAME = 'poster-shell-v6';
+const SHELL_URLS = ['/'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_URLS).catch(() => {}))
+      .then((cache) => cache.addAll(SHELL_URLS).catch((err) => console.warn('SW precache partial fail:', err)))
       .then(() => self.skipWaiting())
   );
 });
@@ -33,6 +22,44 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+async function putAndPruneVersionedAsset(cache, req, resp) {
+  await cache.put(req, resp);
+  try {
+    const targetUrl = new URL(req.url);
+    const keys = await cache.keys();
+    await Promise.all(
+      keys
+        .filter((k) => {
+          const ku = new URL(k.url);
+          return ku.origin === targetUrl.origin && ku.pathname === targetUrl.pathname && ku.search !== targetUrl.search;
+        })
+        .map((k) => cache.delete(k))
+    );
+  } catch (err) {
+    console.warn('SW prune old asset versions failed:', err);
+  }
+}
+
+async function warmVersionedAssetsFromHtml(cache, htmlResp) {
+  try {
+    const html = await htmlResp.text();
+    const matches = html.match(/\/assets\/[a-zA-Z0-9._-]+\?v=[a-f0-9]+/g) || [];
+    const unique = Array.from(new Set(matches));
+    await Promise.all(
+      unique.map(async (assetUrl) => {
+        const existing = await cache.match(assetUrl);
+        if (existing) return;
+        const resp = await fetch(assetUrl);
+        if (resp && resp.ok) {
+          await putAndPruneVersionedAsset(cache, new Request(assetUrl), resp.clone());
+        }
+      })
+    );
+  } catch (err) {
+    console.warn('SW warm versioned assets failed:', err);
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -40,17 +67,32 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname === '/health') return;
 
+  // Instant launch: Stale-While-Revalidate for App Shell navigation ('/')
   if (req.mode === 'navigate' || url.pathname === '/') {
     event.respondWith(
-      fetch(req)
-        .then((resp) => {
-          if (resp && resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put('/', copy)).catch(() => {});
-          }
-          return resp;
-        })
-        .catch(() => caches.match('/'))
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match('/');
+        const netPromise = fetch(req)
+          .then((resp) => {
+            if (resp && resp.ok) {
+              const forCache = resp.clone();
+              const forWarm = resp.clone();
+              cache
+                .put('/', forCache)
+                .then(() => warmVersionedAssetsFromHtml(cache, forWarm))
+                .catch(() => {});
+            }
+            return resp;
+          })
+          .catch(() => null);
+
+        if (cached) {
+          event.waitUntil(netPromise);
+          return cached;
+        }
+        const fresh = await netPromise;
+        return fresh || new Response('离线中，请检查网络连接', { status: 503, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+      })
     );
     return;
   }
@@ -62,7 +104,10 @@ self.addEventListener('fetch', (event) => {
         return fetch(req).then((resp) => {
           if (resp && resp.ok) {
             const copy = resp.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
+            caches
+              .open(CACHE_NAME)
+              .then((c) => putAndPruneVersionedAsset(c, req, copy))
+              .catch(() => {});
           }
           return resp;
         });

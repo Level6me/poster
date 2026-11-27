@@ -1464,3 +1464,233 @@ html, body {
     min-height: 36px;
   }
 }
+
+/* ==========================================================================
+   iOS 26 Dual-Track Liquid Glass Upgrade (Zero-Dependency, 60fps iOS PWA)
+   - iOS Safari / WebKit: Crystal-clear high-saturation blur + specular rims
+   - Chromium Desktop: Progressive SVG feDisplacementMap optical refraction
+   ========================================================================== */
+:root {
+  --lg-surface: rgba(255, 255, 255, 0.34);
+  --lg-surface-strong: rgba(255, 255, 255, 0.62);
+  --lg-sheen: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.44) 0%,
+    rgba(255, 255, 255, 0.08) 42%,
+    rgba(255, 255, 255, 0.00) 70%,
+    rgba(255, 255, 255, 0.16) 100%
+  );
+  --lg-border: rgba(255, 255, 255, 0.72);
+  --lg-rim:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.92),
+    inset 0 -1px 1px rgba(15, 23, 42, 0.08),
+    inset 1px 0 1px rgba(255, 255, 255, 0.55),
+    inset -1px 0 1px rgba(255, 255, 255, 0.42);
+  --lg-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.14),
+    0 2px 8px rgba(15, 23, 42, 0.06);
+  --lg-active-bg: rgba(0, 122, 255, 0.14);
+  --lg-active-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.86),
+    inset 0 -0.5px 0.5px rgba(0, 122, 255, 0.18),
+    0 1px 6px rgba(0, 122, 255, 0.12);
+  --lg-blur: blur(18px) saturate(195%) brightness(1.03);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --lg-surface: rgba(28, 28, 34, 0.42);
+    --lg-surface-strong: rgba(44, 44, 52, 0.68);
+    --lg-sheen: linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.03) 42%,
+      rgba(255, 255, 255, 0.00) 70%,
+      rgba(255, 255, 255, 0.07) 100%
+    );
+    --lg-border: rgba(255, 255, 255, 0.22);
+    --lg-rim:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.36),
+      inset 0 -1px 1px rgba(0, 0, 0, 0.48),
+      inset 1px 0 0.5px rgba(255, 255, 255, 0.14),
+      inset -1px 0 0.5px rgba(255, 255, 255, 0.10);
+    --lg-shadow:
+      0 18px 44px rgba(0, 0, 0, 0.56),
+      0 4px 12px rgba(0, 0, 0, 0.34);
+    --lg-active-bg: rgba(10, 132, 255, 0.26);
+    --lg-active-rim:
+      inset 0 1px 0.5px rgba(255, 255, 255, 0.34),
+      0 2px 10px rgba(0, 0, 0, 0.36);
+    --lg-blur: blur(20px) saturate(200%) brightness(1.05);
+  }
+}
+
+:root[data-theme="dark"] {
+  --lg-surface: rgba(28, 28, 34, 0.42);
+  --lg-surface-strong: rgba(44, 44, 52, 0.68);
+  --lg-sheen: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0.03) 42%,
+    rgba(255, 255, 255, 0.00) 70%,
+    rgba(255, 255, 255, 0.07) 100%
+  );
+  --lg-border: rgba(255, 255, 255, 0.22);
+  --lg-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.36),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.48),
+    inset 1px 0 0.5px rgba(255, 255, 255, 0.14),
+    inset -1px 0 0.5px rgba(255, 255, 255, 0.10);
+  --lg-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.56),
+    0 4px 12px rgba(0, 0, 0, 0.34);
+  --lg-active-bg: rgba(10, 132, 255, 0.26);
+  --lg-active-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.34),
+    0 2px 10px rgba(0, 0, 0, 0.36);
+  --lg-blur: blur(20px) saturate(200%) brightness(1.05);
+}
+
+/* 0. iOS Status Bar Translucent Safe-Area Veil (prevents scrolled content overlapping clock/signal) */
+body::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: env(safe-area-inset-top, 0px);
+  background: var(--lg-surface);
+  backdrop-filter: blur(16px) saturate(180%);
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  pointer-events: none;
+  z-index: 950;
+}
+
+/* 1. Floating Bottom Liquid Glass Dock */
+.dock {
+  background: var(--lg-surface);
+  backdrop-filter: var(--lg-blur);
+  -webkit-backdrop-filter: var(--lg-blur);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow), var(--lg-rim);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.dock::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--lg-sheen);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dock > .dock-btn {
+  position: relative;
+  z-index: 1;
+  transition: transform 0.22s var(--ease-spring), background 0.22s ease, box-shadow 0.22s ease, color 0.18s ease;
+}
+
+/* Fix AUI .dock-btn svg { fill: currentColor } overriding line icons (e.g. Inbox icon) */
+.dock > .dock-btn svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  width: 20px;
+  height: 20px;
+}
+
+.dock > .dock-btn.active {
+  background: var(--lg-active-bg);
+  box-shadow: var(--lg-active-rim);
+  color: var(--accent);
+}
+
+.dock > .dock-btn:active {
+  transform: scale(0.90);
+}
+
+/* Progressive SVG optical refraction on Chromium desktop */
+html.lg-refract .dock {
+  backdrop-filter: url(#poster-liquid-glass) blur(16px) saturate(195%);
+}
+
+/* 2. Top Bar Liquid Glass Capsules & Action Buttons */
+.sse-pill {
+  background: var(--lg-surface);
+  backdrop-filter: var(--lg-blur);
+  -webkit-backdrop-filter: var(--lg-blur);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-rim), var(--shadow-sm);
+}
+
+.topbar-actions .pill-btn {
+  background: var(--lg-surface);
+  backdrop-filter: var(--lg-blur);
+  -webkit-backdrop-filter: var(--lg-blur);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-rim), var(--shadow-sm);
+  transition: transform 0.2s var(--ease-spring), box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.topbar-actions .pill-btn:active {
+  transform: scale(0.93);
+}
+
+/* 3. Settings Liquid Glass Segmented Control */
+.settings-seg.segmented-control {
+  background: var(--lg-surface);
+  backdrop-filter: var(--lg-blur);
+  -webkit-backdrop-filter: var(--lg-blur);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-rim);
+}
+
+.settings-seg .segment-indicator {
+  background: var(--lg-surface-strong);
+  box-shadow: var(--lg-active-rim);
+  border: 0.5px solid var(--lg-border);
+}
+
+/* 4. Mobile 3-metric Live Card: let last odd metric span full width cleanly */
+@media (max-width: 640px) {
+  .metrics-grid .metric-tile:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}
+
+/* 5. Liquid Glass Toast Pill (+ .error semantic color fix) */
+.toast-pill,
+.toast {
+  background: var(--lg-surface-strong);
+  backdrop-filter: var(--lg-blur);
+  -webkit-backdrop-filter: var(--lg-blur);
+  border: 1px solid var(--lg-border);
+  box-shadow: var(--lg-shadow), var(--lg-rim);
+}
+
+.toast-pill.error {
+  border-color: rgba(255, 59, 48, 0.42);
+}
+
+.toast-pill.error .toast-dot {
+  background: var(--danger);
+}
+
+/* 6. Accessibility: Respect iOS "Reduce Transparency" */
+@media (prefers-reduced-transparency: reduce) {
+  body::before,
+  .dock,
+  .sse-pill,
+  .topbar-actions .pill-btn,
+  .settings-seg.segmented-control,
+  .toast-pill,
+  .toast {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--card) !important;
+    border-color: var(--border) !important;
+  }
+}

@@ -1,6 +1,8 @@
-"""HTTP / SSE / Static PWA server for Poster (with Gzip, ETag 304, HEAD & Bark compat)."""
+"""HTTP / SSE / Static PWA server for Poster (with Gzip, ETag 304, cached index, rate-limiting & Bark compat)."""
 from __future__ import annotations
 
+import base64
+from collections import deque
 import gzip
 import hashlib
 import hmac
@@ -17,7 +19,7 @@ import signal
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .db import PosterDB
@@ -26,7 +28,62 @@ from .service import PosterService
 logger = logging.getLogger("poster.server")
 WEB_ROOT = Path(__file__).parent / "web"
 
-_SESSION_SECRET = secrets.token_bytes(32)
+_FALLBACK_SESSION_SECRET = secrets.token_bytes(32)
+_INDEX_DEPS = (
+    "assets/theme-init.js",
+    "assets/aui.bundle.css",
+    "assets/aui.bundle.js",
+    "assets/poster.css",
+    "assets/poster.js",
+    "assets/app-icon.svg",
+    "assets/apple-touch-icon.png",
+    "assets/icon-192.png",
+    "manifest.webmanifest",
+)
+
+
+class _RateLimiter:
+    """Thread-safe sliding-window rate limiter with bounded key memory."""
+
+    def __init__(self, max_attempts: int, window_seconds: float, max_keys: int = 2048):
+        self._max = max_attempts
+        self._window = window_seconds
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def is_limited(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            dq = self._hits.get(key)
+            if not dq:
+                return False
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._hits.pop(key, None)
+                return False
+            return len(dq) >= self._max
+
+    def record(self, key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            if len(self._hits) >= self._max_keys and key not in self._hits:
+                stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+                for k in stale:
+                    self._hits.pop(k, None)
+                if len(self._hits) >= self._max_keys:
+                    self._hits.clear()
+            dq = self._hits.setdefault(key, deque())
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+
+    def clear(self, key: str) -> None:
+        with self._lock:
+            self._hits.pop(key, None)
 
 
 def _asset_version(rel_path: str) -> str:
@@ -36,30 +93,23 @@ def _asset_version(rel_path: str) -> str:
         return "0"
 
 
-def _render_index_html() -> bytes:
+def _render_index_html() -> tuple[bytes, str]:
     html = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
-    for rel in (
-        "assets/theme-init.js",
-        "assets/aui.bundle.css",
-        "assets/aui.bundle.js",
-        "assets/poster.css",
-        "assets/poster.js",
-        "assets/app-icon.svg",
-        "assets/apple-touch-icon.png",
-        "assets/icon-192.png",
-        "manifest.webmanifest",
-    ):
+    inline_script = (WEB_ROOT / "assets/theme-init.js").read_text(encoding="utf-8").strip()
+    script_hash = base64.b64encode(hashlib.sha256(inline_script.encode("utf-8")).digest()).decode("ascii")
+    html = html.replace("{{inline:assets/theme-init.js}}", inline_script)
+    for rel in _INDEX_DEPS:
         html = html.replace(f"{{{{v:{rel}}}}}", _asset_version(rel))
-    return html.encode("utf-8")
+    return html.encode("utf-8"), f"'sha256-{script_hash}'"
 
 
-def _sign_session(exp: int) -> str:
+def _sign_session(exp: int, secret: bytes) -> str:
     msg = f"poster:{exp}".encode("ascii")
-    sig = hmac.new(_SESSION_SECRET, msg, hashlib.sha256).hexdigest()[:32]
+    sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
     return f"{exp}.{sig}"
 
 
-def _verify_session(cookie_val: str) -> bool:
+def _verify_session(cookie_val: str, secret: bytes) -> bool:
     if not cookie_val or "." not in cookie_val:
         return False
     exp_s, sig = cookie_val.split(".", 1)
@@ -68,18 +118,56 @@ def _verify_session(cookie_val: str) -> bool:
     exp = int(exp_s)
     if exp < int(time.time()):
         return False
-    expected = _sign_session(exp).split(".", 1)[1]
+    expected = _sign_session(exp, secret).split(".", 1)[1]
     return hmac.compare_digest(sig, expected)
 
 
 class PosterHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 32
 
-    def __init__(self, server_address: tuple[str, int], service: PosterService, admin_password: str = ""):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        service: PosterService,
+        admin_password: str = "",
+        *,
+        max_concurrent_requests: int = 64,
+    ):
         self.service = service
         self.admin_password = admin_password.strip()
+        raw_secret = service.get_setting("session_secret", "")
+        self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
+        self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
+        self._req_sem = threading.BoundedSemaphore(max(8, max_concurrent_requests))
         super().__init__(server_address, PosterHandler)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._req_sem.release()
+
+    def process_request(self, request, client_address) -> None:
+        if not self._req_sem.acquire(timeout=5.0):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"error":"server_busy","message":"Server busy"}'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._req_sem.release()
+            raise
 
 
 class PosterHandler(BaseHTTPRequestHandler):
@@ -104,7 +192,16 @@ class PosterHandler(BaseHTTPRequestHandler):
         "/sw.js": ("sw.js", "text/javascript; charset=utf-8", False),
     }
     _CACHE: dict[str, tuple[int, int, str, bytes, bytes]] = {}
+    _INDEX_CACHE: tuple[tuple[tuple[int, int], ...], str, bytes, bytes, str] | None = None
     _CACHE_LOCK = threading.Lock()
+
+    def setup(self) -> None:
+        super().setup()
+        self._response_started = False
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_started = True
+        super().send_response(code, message)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         logger.info("%s - %s", self.client_address[0], fmt % args)
@@ -113,8 +210,30 @@ class PosterHandler(BaseHTTPRequestHandler):
     def svc(self) -> PosterService:
         return self.server.service  # type: ignore[attr-defined]
 
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return str(self.client_address[0])
+
+    def _is_https_request(self) -> bool:
+        proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
+        return proto == "https"
+
     def _accepts_gzip(self) -> bool:
         return "gzip" in self.headers.get("Accept-Encoding", "").lower()
+
+    def _safe_dispatch(self, fn: Callable[[], None]) -> None:
+        self._response_started = False
+        try:
+            fn()
+        except Exception:
+            logger.exception("Unhandled error while processing %s %s", self.command, self.path)
+            if not self._response_started:
+                try:
+                    self._respond_json(500, {"error": "internal_error", "message": "服务器内部错误"})
+                except OSError:
+                    pass
 
     def _respond_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -135,20 +254,42 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(wire)))
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(wire)
+        if self.command != "HEAD":
+            self.wfile.write(wire)
 
     def _read_json_body(self, max_bytes: int = 1_500_000) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            raise ValueError("暂不支持 chunked 传输编码")
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("无效的 Content-Length 请求头") from exc
+        if length < 0:
+            raise ValueError("无效的 Content-Length 请求头")
+        if length == 0:
             return {}
         if length > max_bytes:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("请求体不完整")
         ctype = self.headers.get("Content-Type", "").lower()
         if "application/x-www-form-urlencoded" in ctype:
-            parsed = parse_qs(raw.decode("utf-8", errors="ignore"), keep_blank_values=True)
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("表单请求体须为 UTF-8 编码") from exc
+            parsed = parse_qs(text, keep_blank_values=True)
             return {k: v[-1] if len(v) == 1 else v for k, v in parsed.items()}
-        data = json.loads(raw.decode("utf-8"))
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("请求体须为 UTF-8 编码") from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError("无效的 JSON 请求体") from exc
         if not isinstance(data, dict):
             raise ValueError("请求体必须为 JSON 对象")
         return data
@@ -156,6 +297,9 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _query_dict(self, query_str: str) -> dict[str, Any]:
         parsed = parse_qs(query_str, keep_blank_values=True)
         return {k: v[-1] if len(v) == 1 else v for k, v in parsed.items()}
+
+    def _session_secret(self) -> bytes:
+        return getattr(self.server, "session_secret", _FALLBACK_SESSION_SECRET)
 
     def _is_app_authed(self) -> bool:
         pwd = getattr(self.server, "admin_password", "")
@@ -169,10 +313,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             c = SimpleCookie()
             try:
                 c.load(cookie_hdr)
-                if "poster_session" in c and _verify_session(c["poster_session"].value):
+                if "poster_session" in c and _verify_session(c["poster_session"].value, self._session_secret()):
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Malformed cookie ignored: %s", exc)
         return False
 
     def _extract_push_key(self, path_key: str = "") -> str:
@@ -183,6 +327,18 @@ class PosterHandler(BaseHTTPRequestHandler):
             return auth[7:].strip()
         return self.headers.get("X-Poster-Key", "").strip()
 
+    def _verify_push_key_with_limit(self, token: str) -> tuple[dict[str, Any] | None, bool]:
+        """Returns (key_rec, rate_limited)."""
+        limiter: _RateLimiter = self.server.push_key_limiter  # type: ignore[attr-defined]
+        ip = self._client_ip()
+        if limiter.is_limited(ip):
+            return None, True
+        rec = self.svc.verify_push_key(token)
+        if not rec:
+            limiter.record(ip)
+            return None, False
+        return rec, False
+
     def _get_cached_static(self, rel_path: str) -> tuple[str, bytes, bytes]:
         fp = WEB_ROOT / rel_path
         st = fp.stat()
@@ -190,12 +346,30 @@ class PosterHandler(BaseHTTPRequestHandler):
             hit = self._CACHE.get(rel_path)
             if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
                 return hit[2], hit[3], hit[4]
-        raw = fp.read_bytes()
-        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-        gz = gzip.compress(raw, compresslevel=6)
-        with self._CACHE_LOCK:
+            raw = fp.read_bytes()
+            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+            gz = gzip.compress(raw, compresslevel=6)
             self._CACHE[rel_path] = (st.st_mtime_ns, st.st_size, etag, raw, gz)
-        return etag, raw, gz
+            return etag, raw, gz
+
+    def _get_cached_index(self) -> tuple[str, bytes, bytes, str]:
+        sig_parts: list[tuple[int, int]] = []
+        for rel in ("index.html", *_INDEX_DEPS):
+            try:
+                st = (WEB_ROOT / rel).stat()
+                sig_parts.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig_parts.append((0, 0))
+        sig = tuple(sig_parts)
+        with self._CACHE_LOCK:
+            hit = PosterHandler._INDEX_CACHE
+            if hit and hit[0] == sig:
+                return hit[1], hit[2], hit[3], hit[4]
+            raw, inline_hash = _render_index_html()
+            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+            gz = gzip.compress(raw, compresslevel=6)
+            PosterHandler._INDEX_CACHE = (sig, etag, raw, gz, inline_hash)
+            return etag, raw, gz, inline_hash
 
     def _serve_static_or_index(self, path: str, *, head_only: bool = False) -> bool:
         if path in self._STATIC_MAP:
@@ -235,28 +409,27 @@ class PosterHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             try:
-                raw = _render_index_html()
-                etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                etag, raw, gz, inline_hash = self._get_cached_index()
                 inm = self.headers.get("If-None-Match", "").strip()
                 if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
                     self.send_response(304)
                     self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Cache-Control", "no-cache")
                     self.send_header("Vary", "Accept-Encoding")
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return True
                 use_gz = self._accepts_gzip()
-                wire = gzip.compress(raw, compresslevel=6) if use_gz else raw
+                wire = gz if use_gz else raw
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Cache-Control", "no-cache")
                 self.send_header(
                     "Content-Security-Policy",
-                    "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
-                    "form-action 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    "script-src 'self'; connect-src 'self'; img-src 'self' data: https:",
+                    f"default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+                    f"form-action 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    f"script-src 'self' {inline_hash}; connect-src 'self'; img-src 'self' data: https: http:",
                 )
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
@@ -302,6 +475,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     continue
                 if ev == "close":
+                    self.wfile.write(b"event: close\ndata: {}\n\n")
+                    self.wfile.flush()
                     break
                 wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 self.wfile.write(f"event: {ev}\ndata: {wire}\n\n".encode("utf-8"))
@@ -318,7 +493,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             return False
         token = unquote(m.group(1))
         rest = m.group(2) or ""
-        key_rec = self.svc.verify_push_key(token)
+        key_rec, limited = self._verify_push_key_with_limit(token)
+        if limited:
+            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            return True
         if not key_rec:
             self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
             return True
@@ -329,7 +507,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             try:
                 body_data = self._read_json_body()
                 payload.update(body_data)
-            except Exception as exc:
+            except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return True
 
@@ -344,18 +522,24 @@ class PosterHandler(BaseHTTPRequestHandler):
             payload.setdefault("subtitle", segments[1])
             payload.setdefault("body", "/".join(segments[2:]))
 
-        if key_rec.get("channel_scope"):
-            payload["channel"] = key_rec["channel_scope"]
+        scope = key_rec.get("channel_scope") or ""
+        if scope:
+            payload["channel"] = scope
 
         try:
-            res = self.svc.push(payload)
+            res = self.svc.push(payload, channel_scope=scope)
             self._respond_json(200, {"code": 200, "message": "success", **res})
+        except PermissionError as exc:
+            self._respond_json(403, {"code": 403, "error": "forbidden", "message": str(exc)})
         except ValueError as exc:
             self._respond_json(400, {"code": 400, "error": "validation_error", "message": str(exc)})
         return True
 
     # ---------- HTTP Methods ----------
     def do_HEAD(self) -> None:
+        self._safe_dispatch(self._do_head_impl)
+
+    def _do_head_impl(self) -> None:
         path = urlsplit(self.path).path
         if self._serve_static_or_index(path, head_only=True):
             return
@@ -371,6 +555,9 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        self._safe_dispatch(self._do_get_impl)
+
+    def _do_get_impl(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
         if self._serve_static_or_index(path, head_only=False):
@@ -413,23 +600,34 @@ class PosterHandler(BaseHTTPRequestHandler):
             q = self._query_dict(parsed.query)
             if path == "/api/app/bootstrap":
                 keys = self.svc.list_push_keys()
-                self._respond_json(
-                    200,
-                    {
-                        "vapid_public_key": self.svc.db.get_setting("vapid_public_b64"),
-                        "channels": self.svc.list_channels(),
-                        "devices": self.svc.list_devices(),
-                        "keys": keys,
-                        "unread": self.svc.unread_count(),
-                        "settings": {
-                            "vapid_subject": self.svc.db.get_setting("vapid_subject", "mailto:noreply@poster.app"),
-                            "critical_bark_url": self.svc.db.get_setting("critical_bark_url", ""),
-                        },
-                        "auth_required": bool(getattr(self.server, "admin_password", "")),
+                payload_out: dict[str, Any] = {
+                    "vapid_public_key": self.svc.get_setting("vapid_public_b64"),
+                    "channels": self.svc.list_channels(),
+                    "devices": self.svc.list_devices(),
+                    "keys": keys,
+                    "unread": self.svc.unread_count(),
+                    "settings": {
+                        "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
+                        "critical_bark_url": self.svc.get_setting("critical_bark_url", ""),
                     },
-                )
+                    "auth_required": bool(getattr(self.server, "admin_password", "")),
+                }
+                if str(q.get("include_feed") or "") in {"1", "true"}:
+                    try:
+                        feed_limit = max(1, min(100, int(q.get("limit") or 25)))
+                    except (ValueError, TypeError):
+                        feed_limit = 25
+                    payload_out["messages"] = self.svc.list_messages(limit=feed_limit, offset=0, lite=True)
+                    payload_out["cards"] = self.svc.list_messages(kind="live_card", limit=100, lite=True)
+                self._respond_json(200, payload_out)
                 return
             if path == "/api/app/messages":
+                try:
+                    limit_val = int(q.get("limit") or 30)
+                    offset_val = int(q.get("offset") or 0)
+                except (ValueError, TypeError):
+                    self._respond_json(400, {"error": "validation_error", "message": "limit/offset 须为整数"})
+                    return
                 res = self.svc.list_messages(
                     channel=str(q.get("channel") or ""),
                     thread=str(q.get("thread") or ""),
@@ -438,8 +636,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                     unread_only=str(q.get("unread") or "") in {"1", "true"},
                     starred_only=str(q.get("starred") or "") in {"1", "true"},
                     query=str(q.get("q") or ""),
-                    limit=int(q.get("limit") or 30),
-                    offset=int(q.get("offset") or 0),
+                    limit=limit_val,
+                    offset=offset_val,
+                    lite=str(q.get("lite") or "") in {"1", "true"},
                 )
                 self._respond_json(200, res)
                 return
@@ -468,6 +667,9 @@ class PosterHandler(BaseHTTPRequestHandler):
         self._respond_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
+        self._safe_dispatch(self._do_post_impl)
+
+    def _do_post_impl(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
 
@@ -475,17 +677,23 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/push":
-            key_rec = self.svc.verify_push_key(self._extract_push_key())
+            key_rec, limited = self._verify_push_key_with_limit(self._extract_push_key())
+            if limited:
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
                 return
             try:
                 payload = self._query_dict(parsed.query)
                 payload.update(self._read_json_body())
-                if key_rec.get("channel_scope"):
-                    payload["channel"] = key_rec["channel_scope"]
-                res = self.svc.push(payload)
+                scope = key_rec.get("channel_scope") or ""
+                if scope:
+                    payload["channel"] = scope
+                res = self.svc.push(payload, channel_scope=scope)
                 self._respond_json(200, res)
+            except PermissionError as exc:
+                self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
@@ -495,24 +703,36 @@ class PosterHandler(BaseHTTPRequestHandler):
             if not expected:
                 self._respond_json(200, {"ok": True})
                 return
+            limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "登录尝试过于频繁，请 1 分钟后再试"})
+                return
             try:
                 body = self._read_json_body()
-            except Exception as exc:
+            except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return
             if hmac.compare_digest(str(body.get("password") or ""), expected):
+                limiter.clear(ip)
                 exp = int(time.time()) + 86400 * 30
-                cookie = f"poster_session={_sign_session(exp)}; Path=/; HttpOnly; SameSite=Strict; Max-Age={86400 * 30}"
+                secure_flag = "; Secure" if self._is_https_request() else ""
+                cookie = (
+                    f"poster_session={_sign_session(exp, self._session_secret())}; "
+                    f"Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={86400 * 30}"
+                )
                 self._respond_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
             else:
+                limiter.record(ip)
                 self._respond_json(401, {"error": "invalid_password", "message": "密码错误"})
             return
 
         if path == "/api/app/auth/logout":
+            secure_flag = "; Secure" if self._is_https_request() else ""
             self._respond_json(
                 200,
                 {"ok": True},
-                extra_headers={"Set-Cookie": "poster_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"},
+                extra_headers={"Set-Cookie": f"poster_session=; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"},
             )
             return
 
@@ -522,7 +742,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body()
-            except Exception as exc:
+            except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return
 
@@ -556,6 +776,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
+            if path == "/api/app/devices/unsubscribe":
+                deleted = self.svc.unregister_device_by_endpoint(str(body.get("endpoint") or ""))
+                self._respond_json(200, {"ok": True, "deleted": deleted})
+                return
             m_dev_test = re.fullmatch(r"/api/app/devices/([^/]+)/test", path)
             if m_dev_test:
                 self._respond_json(200, self.svc.send_device_test(unquote(m_dev_test.group(1))))
@@ -570,19 +794,27 @@ class PosterHandler(BaseHTTPRequestHandler):
                 try:
                     res = self.svc.proxy_webhook_action(str(body.get("url") or ""), str(body.get("method") or "POST"))
                     self._respond_json(200, res)
-                except Exception as exc:
-                    self._respond_json(400, {"error": "webhook_failed", "message": str(exc)})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                except RuntimeError as exc:
+                    self._respond_json(502, {"error": "webhook_failed", "message": str(exc)})
                 return
 
         self._respond_json(404, {"error": "not_found"})
 
     def do_PUT(self) -> None:
+        self._safe_dispatch(self._do_put_impl)
+
+    def _do_put_impl(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
 
         m_card = re.fullmatch(r"/api/v1/cards/([^/]+)", path)
         if m_card:
-            key_rec = self.svc.verify_push_key(self._extract_push_key())
+            key_rec, limited = self._verify_push_key_with_limit(self._extract_push_key())
+            if limited:
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
                 return
@@ -592,9 +824,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                 payload["card_key"] = unquote(m_card.group(1))
                 payload["mode"] = "upsert"
                 payload["kind"] = "live_card"
-                if key_rec.get("channel_scope"):
-                    payload["channel"] = key_rec["channel_scope"]
-                self._respond_json(200, self.svc.push(payload))
+                scope = key_rec.get("channel_scope") or ""
+                if scope:
+                    payload["channel"] = scope
+                self._respond_json(200, self.svc.push(payload, channel_scope=scope))
+            except PermissionError as exc:
+                self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
@@ -605,7 +840,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body()
-            except Exception as exc:
+            except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return
             m_dev = re.fullmatch(r"/api/app/devices/([^/]+)", path)
@@ -616,31 +851,46 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self._respond_json(404, {"error": "not_found", "message": str(exc)})
                 return
             if path == "/api/app/settings":
-                if "vapid_subject" in body:
-                    self.svc.db.set_setting("vapid_subject", str(body["vapid_subject"] or "mailto:noreply@poster.app").strip())
-                if "critical_bark_url" in body:
-                    self.svc.db.set_setting("critical_bark_url", str(body["critical_bark_url"] or "").strip())
-                self._respond_json(200, {"ok": True})
+                try:
+                    if "vapid_subject" in body:
+                        self.svc.set_setting(
+                            "vapid_subject",
+                            str(body["vapid_subject"] or "mailto:noreply@poster.app").strip(),
+                        )
+                    if "critical_bark_url" in body:
+                        self.svc.set_setting("critical_bark_url", str(body["critical_bark_url"] or "").strip())
+                    self._respond_json(200, {"ok": True})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
 
         self._respond_json(404, {"error": "not_found"})
 
     def do_PATCH(self) -> None:
+        self._safe_dispatch(self._do_patch_impl)
+
+    def _do_patch_impl(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
 
         m_card = re.fullmatch(r"/api/v1/cards/([^/]+)", path)
         if m_card:
-            key_rec = self.svc.verify_push_key(self._extract_push_key())
+            key_rec, limited = self._verify_push_key_with_limit(self._extract_push_key())
+            if limited:
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
                 return
             try:
                 patch = self._query_dict(parsed.query)
                 patch.update(self._read_json_body())
-                if key_rec.get("channel_scope"):
-                    patch["channel"] = key_rec["channel_scope"]
-                self._respond_json(200, self.svc.patch_card(unquote(m_card.group(1)), patch))
+                scope = key_rec.get("channel_scope") or ""
+                if scope:
+                    patch["channel"] = scope
+                self._respond_json(200, self.svc.patch_card(unquote(m_card.group(1)), patch, channel_scope=scope))
+            except PermissionError as exc:
+                self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
@@ -648,16 +898,26 @@ class PosterHandler(BaseHTTPRequestHandler):
         self._respond_json(404, {"error": "not_found"})
 
     def do_DELETE(self) -> None:
+        self._safe_dispatch(self._do_delete_impl)
+
+    def _do_delete_impl(self) -> None:
         path = urlsplit(self.path).path
 
         m_v1 = re.fullmatch(r"/api/v1/(?:cards|messages)/([^/]+)", path)
         if m_v1:
-            key_rec = self.svc.verify_push_key(self._extract_push_key())
+            key_rec, limited = self._verify_push_key_with_limit(self._extract_push_key())
+            if limited:
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
                 return
-            deleted = self.svc.delete_by_key_or_id(unquote(m_v1.group(1)))
-            self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
+            scope = key_rec.get("channel_scope") or ""
+            try:
+                deleted = self.svc.delete_by_key_or_id(unquote(m_v1.group(1)), channel_scope=scope)
+                self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
+            except PermissionError as exc:
+                self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             return
 
         if path.startswith("/api/app/"):

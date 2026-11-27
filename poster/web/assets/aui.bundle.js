@@ -262,6 +262,7 @@
         const el = document.getElementById(id);
         if (!el) return;
         closePopovers();
+        const alreadyActive = el.classList.contains('active');
 
         const sheet = el.querySelector('.modal-sheet, .modal-card');
         if (sheet) {
@@ -275,8 +276,10 @@
             }
         }
 
-        const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        modalFocusStack.push({ id, opener });
+        if (!alreadyActive) {
+            const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            modalFocusStack.push({ id, opener });
+        }
 
         el.classList.add('active');
         syncModalScrollLock();
@@ -934,6 +937,7 @@
             if (e.isComposing) return;
 
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+                if (document.querySelector('.modal-overlay.forced-login.active')) return;
                 e.preventDefault();
                 const cmdOverlay = document.getElementById('aui-cmd-overlay');
                 if (cmdOverlay && cmdOverlay.classList.contains('active')) {
