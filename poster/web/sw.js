@@ -1,5 +1,5 @@
 /* Poster Service Worker — Instant Stale-While-Revalidate App Shell + Native Web Push + Deep Link + Badge Sync */
-const CACHE_NAME = 'poster-shell-v7';
+const CACHE_NAME = 'poster-shell-v8';
 const SHELL_URLS = ['/'];
 
 self.addEventListener('install', (event) => {

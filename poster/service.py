@@ -37,6 +37,7 @@ from .schema import (
     normalize_bilingual_block as _normalize_bilingual_block,
     normalize_blocks as _normalize_blocks,
     normalize_gallery_images as _normalize_gallery_images,
+    normalize_html_block as _normalize_html_block,
     normalize_level as _normalize_level,
     normalize_meta as _normalize_meta,
     normalize_metrics_items as _normalize_metrics_items,
@@ -49,6 +50,7 @@ from .schema import (
     normalize_tone as _normalize_tone,
     resolve_body_field as _resolve_body_field,
     safe_http_url as _safe_http_url,
+    safe_media_url as _safe_media_url,
     sanitize_multiline as _sanitize_multiline,
     sanitize_single_line as _sanitize_single_line,
     strip_markdown as _strip_markdown,
@@ -865,6 +867,12 @@ class PosterService:
                 if has_tl_append:
                     blocks = _append_timeline_entries(blocks, tl_append, now_ts=now)
 
+                # 6. Update or remove html block
+                if "html" in raw_patch:
+                    h_mode = _sanitize_single_line(raw_patch.get("html_mode") or raw_patch.get("htmlMode") or "inline", 16).lower() or "inline"
+                    h_blk = _normalize_html_block(raw_patch["html"], default_mode=h_mode) if raw_patch["html"] else None
+                    _replace_or_remove_block("html", h_blk)
+
                 has_title, raw_title = pick_patch("title")
                 title = _sanitize_single_line(raw_title, LIMITS["title"]) if has_title else msg["title"]
                 has_sub, raw_sub = pick_patch("subtitle")
@@ -877,7 +885,7 @@ class PosterService:
                 thread = _normalize_thread(raw_thread) if has_thread else msg["thread"]
                 tags = _normalize_tags(raw_patch["tags"]) if "tags" in raw_patch and raw_patch["tags"] is not None else msg["tags"]
                 actions = _normalize_actions(raw_patch["actions"]) if "actions" in raw_patch and raw_patch["actions"] is not None else msg["actions"]
-                icon = _safe_http_url(raw_patch["icon"], allow_private=True) if "icon" in raw_patch and raw_patch["icon"] is not None else msg["icon"]
+                icon = _safe_media_url(raw_patch["icon"]) if "icon" in raw_patch and raw_patch["icon"] is not None else msg["icon"]
                 url_val = _safe_http_url(raw_patch["url"], allow_private=True) if "url" in raw_patch and raw_patch["url"] is not None else msg["url"]
 
                 images = list(msg["images"] or [])
@@ -886,7 +894,7 @@ class PosterService:
                     images = _normalize_gallery_images(raw_patch["images"])
                     image = images[0] if images else ""
                 if "image" in raw_patch and raw_patch["image"] is not None:
-                    image = _safe_http_url(raw_patch["image"], allow_private=True)
+                    image = _safe_media_url(raw_patch["image"])
                     if image and image not in images:
                         images.insert(0, image)
                         images = images[: LIMITS["max_images"]]

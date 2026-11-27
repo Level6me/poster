@@ -109,6 +109,19 @@
     return '';
   }
 
+  function openImageLightbox(url) {
+    const su = safeUrl(url);
+    if (!su) return;
+    const lbImg = $('lightbox-img');
+    if (lbImg) {
+      lbImg.removeAttribute('src');
+      lbImg.src = su;
+    }
+    if (window.AUI && typeof window.AUI.openModal === 'function') {
+      window.AUI.openModal('lightbox-modal');
+    }
+  }
+
   async function apiFetch(url, opts = {}) {
     const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
     if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
@@ -149,9 +162,9 @@
     } catch (_) {}
   }
 
-  // ---------- Safe Pure-DOM Markdown Renderer (Zero innerHTML XSS) ----------
+  // ---------- Safe Pure-DOM Markdown & Rich HTML Renderer (Zero XSS) ----------
   function appendInlineMd(parent, text) {
-    const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)|(https?:\/\/[^\s<]+))/g;
+    const tokenRe = /(!\[([^\]]*)\]\(((?:https?:\/\/|\/media\/)[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)|`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)|(https?:\/\/[^\s<]+))/g;
     let last = 0;
     let m;
     while ((m = tokenRe.exec(text)) !== null) {
@@ -159,7 +172,18 @@
         parent.appendChild(document.createTextNode(text.slice(last, m.index)));
       }
       const tok = m[0];
-      if (tok.startsWith('`') && tok.endsWith('`')) {
+      if (m[3]) {
+        const imgUrl = safeUrl(m[3]);
+        if (imgUrl) {
+          const img = document.createElement('img');
+          img.className = 'md-inline-img';
+          img.src = imgUrl;
+          img.alt = m[2] || '';
+          img.loading = 'lazy';
+          img.addEventListener('click', () => openImageLightbox(imgUrl));
+          parent.appendChild(img);
+        }
+      } else if (tok.startsWith('`') && tok.endsWith('`')) {
         const code = document.createElement('code');
         code.textContent = tok.slice(1, -1);
         parent.appendChild(code);
@@ -167,23 +191,27 @@
         const strong = document.createElement('strong');
         strong.textContent = tok.slice(2, -2);
         parent.appendChild(strong);
+      } else if (tok.startsWith('~~') && tok.endsWith('~~')) {
+        const del = document.createElement('del');
+        del.textContent = tok.slice(2, -2);
+        parent.appendChild(del);
       } else if (tok.startsWith('*') && tok.endsWith('*')) {
         const em = document.createElement('em');
         em.textContent = tok.slice(1, -1);
         parent.appendChild(em);
-      } else if (m[2] && m[3]) {
+      } else if (m[4] && m[5]) {
         const a = document.createElement('a');
-        a.href = m[3];
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.textContent = m[2];
-        parent.appendChild(a);
-      } else if (m[4]) {
-        const a = document.createElement('a');
-        a.href = m[4];
+        a.href = m[5];
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
         a.textContent = m[4];
+        parent.appendChild(a);
+      } else if (m[6]) {
+        const a = document.createElement('a');
+        a.href = m[6];
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = m[6];
         parent.appendChild(a);
       }
       last = tokenRe.lastIndex;
@@ -193,6 +221,13 @@
     }
   }
 
+  function _splitTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    return s.split('|').map((c) => c.trim());
+  }
+
   function renderMarkdownInto(container, markdown) {
     container.textContent = '';
     const src = String(markdown || '').replace(/\r\n/g, '\n');
@@ -200,6 +235,9 @@
 
     const lines = src.split('\n');
     let i = 0;
+    const isTableSep = (ln) => /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(ln || '');
+    const isStandaloneImg = (ln) => /^\s*!\[([^\]]*)\]\(((?:https?:\/\/|\/media\/)[^\s()]+)\)\s*$/.exec(ln || '');
+
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) {
@@ -222,8 +260,73 @@
         container.appendChild(pre);
         continue;
       }
+      // Horizontal rule
+      if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+        const hr = document.createElement('hr');
+        hr.className = 'md-hr';
+        container.appendChild(hr);
+        i++;
+        continue;
+      }
+      // Standalone figure image: ![caption](url)
+      const figMatch = isStandaloneImg(line);
+      if (figMatch) {
+        const imgUrl = safeUrl(figMatch[2]);
+        if (imgUrl) {
+          const fig = document.createElement('figure');
+          fig.className = 'md-figure';
+          const img = document.createElement('img');
+          img.src = imgUrl;
+          img.alt = figMatch[1] || '';
+          img.loading = 'lazy';
+          img.addEventListener('click', () => openImageLightbox(imgUrl));
+          fig.appendChild(img);
+          if (figMatch[1] && figMatch[1].trim()) {
+            const cap = document.createElement('figcaption');
+            cap.textContent = figMatch[1].trim();
+            fig.appendChild(cap);
+          }
+          container.appendChild(fig);
+        }
+        i++;
+        continue;
+      }
+      // GFM Table
+      if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+        const headers = _splitTableRow(line);
+        i += 2;
+        const wrap = document.createElement('div');
+        wrap.className = 'md-table-wrap';
+        const tbl = document.createElement('table');
+        tbl.className = 'md-table';
+        const thead = document.createElement('thead');
+        const hrTr = document.createElement('tr');
+        headers.forEach((hTxt) => {
+          const th = document.createElement('th');
+          appendInlineMd(th, hTxt);
+          hrTr.appendChild(th);
+        });
+        thead.appendChild(hrTr);
+        tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+          const cells = _splitTableRow(lines[i]);
+          const tr = document.createElement('tr');
+          for (let ci = 0; ci < headers.length; ci++) {
+            const td = document.createElement('td');
+            appendInlineMd(td, cells[ci] || '');
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          i++;
+        }
+        tbl.appendChild(tbody);
+        wrap.appendChild(tbl);
+        container.appendChild(wrap);
+        continue;
+      }
       // Headings
-      const hm = line.match(/^(#{1,3})\s+(.+)$/);
+      const hm = line.match(/^(#{1,4})\s+(.+)$/);
       if (hm) {
         const h = document.createElement(`h${hm[1].length}`);
         appendInlineMd(h, hm[2]);
@@ -239,16 +342,32 @@
           qLines.push(lines[i].trim().replace(/^>\s?/, ''));
           i++;
         }
-        appendInlineMd(bq, qLines.join('\n'));
+        qLines.forEach((ql, idx) => {
+          if (idx > 0) bq.appendChild(document.createElement('br'));
+          appendInlineMd(bq, ql);
+        });
         container.appendChild(bq);
         continue;
       }
-      // Unordered list
+      // Unordered list (incl. task checkboxes)
       if (/^\s*[-*•]\s+/.test(line)) {
         const ul = document.createElement('ul');
         while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
           const li = document.createElement('li');
-          appendInlineMd(li, lines[i].replace(/^\s*[-*•]\s+/, ''));
+          const rawItem = lines[i].replace(/^\s*[-*•]\s+/, '');
+          const chk = rawItem.match(/^\[(x|X| )\]\s+(.*)$/);
+          if (chk) {
+            li.className = 'md-task-item';
+            const mark = document.createElement('span');
+            mark.className = 'md-task-box' + (chk[1] !== ' ' ? ' checked' : '');
+            mark.textContent = chk[1] !== ' ' ? '✓' : '';
+            li.appendChild(mark);
+            const span = document.createElement('span');
+            appendInlineMd(span, chk[2]);
+            li.appendChild(span);
+          } else {
+            appendInlineMd(li, rawItem);
+          }
           ul.appendChild(li);
           i++;
         }
@@ -274,7 +393,10 @@
         lines[i].trim() &&
         !lines[i].trim().startsWith('```') &&
         !lines[i].trim().startsWith('>') &&
-        !/^#{1,3}\s+/.test(lines[i]) &&
+        !/^\s*(?:[-*_]\s*){3,}$/.test(lines[i]) &&
+        !isStandaloneImg(lines[i]) &&
+        !(lines[i].includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) &&
+        !/^#{1,4}\s+/.test(lines[i]) &&
         !/^\s*[-*•]\s+/.test(lines[i]) &&
         !/^\s*\d+\.\s+/.test(lines[i])
       ) {
@@ -288,6 +410,170 @@
       });
       container.appendChild(p);
     }
+  }
+
+  const SAFE_HTML_TAGS = new Set([
+    'section', 'article', 'div', 'header', 'footer', 'main', 'aside', 'nav',
+    'figure', 'figcaption', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'p', 'span', 'strong', 'b', 'em', 'i', 'u', 's', 'del', 'ins', 'mark',
+    'small', 'sub', 'sup', 'br', 'hr', 'wbr', 'blockquote', 'q', 'cite',
+    'ul', 'ol', 'li', 'dl', 'dt', 'dd',
+    'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'colgroup', 'col',
+    'a', 'img', 'code', 'pre', 'kbd', 'samp', 'details', 'summary', 'time',
+  ]);
+  const SAFE_HTML_CSS_PROPS = new Set([
+    'display', 'flex', 'flex-direction', 'flex-wrap', 'flex-grow', 'flex-shrink', 'flex-basis',
+    'grid-template-columns', 'grid-template-rows', 'grid-column', 'grid-row', 'grid-auto-flow',
+    'gap', 'row-gap', 'column-gap', 'align-items', 'align-self', 'align-content',
+    'justify-content', 'justify-items', 'justify-self', 'place-items', 'place-content',
+    'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
+    'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+    'border', 'border-top', 'border-right', 'border-bottom', 'border-left',
+    'border-width', 'border-style', 'border-color', 'border-radius',
+    'border-collapse', 'border-spacing', 'outline',
+    'color', 'background', 'background-color', 'background-image',
+    'font-size', 'font-weight', 'font-style', 'font-family', 'line-height', 'letter-spacing',
+    'text-align', 'text-decoration', 'text-transform', 'text-indent', 'text-overflow',
+    'white-space', 'word-break', 'overflow-wrap', 'overflow', 'overflow-x', 'overflow-y',
+    'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height',
+    'aspect-ratio', 'object-fit', 'object-position', 'opacity', 'box-shadow',
+    'vertical-align', 'list-style', 'list-style-type', 'box-sizing',
+  ]);
+  const DANGEROUS_STYLE_RE = /(?:url\s*\(|expression\s*\(|javascript\s*:|vbscript\s*:|@import|behavior\s*:)/i;
+
+  function sanitizeClientStyle(styleStr) {
+    if (!styleStr) return '';
+    const out = [];
+    String(styleStr).split(';').forEach((part) => {
+      const idx = part.indexOf(':');
+      if (idx === -1) return;
+      const prop = part.slice(0, idx).trim().toLowerCase();
+      const val = part.slice(idx + 1).trim();
+      if (!prop || !val || !SAFE_HTML_CSS_PROPS.has(prop)) return;
+      if (val.length > 200 || DANGEROUS_STYLE_RE.test(val)) return;
+      out.push(`${prop}:${val}`);
+    });
+    return out.slice(0, 32).join(';');
+  }
+
+  function cloneSafeHtmlNode(node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return document.createTextNode(node.nodeValue || '');
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return null;
+    const tag = node.tagName.toLowerCase();
+    if (!SAFE_HTML_TAGS.has(tag)) {
+      if (tag === 'script' || tag === 'style' || tag === 'iframe' || tag === 'object' || tag === 'embed' || tag === 'svg') {
+        return null;
+      }
+      const frag = document.createDocumentFragment();
+      Array.from(node.childNodes).forEach((ch) => {
+        const c = cloneSafeHtmlNode(ch);
+        if (c) frag.appendChild(c);
+      });
+      return frag;
+    }
+    const el = document.createElement(tag);
+    for (const attr of Array.from(node.attributes)) {
+      const k = attr.name.toLowerCase();
+      const v = attr.value || '';
+      if (k.startsWith('on')) continue;
+      if (k === 'style') {
+        const st = sanitizeClientStyle(v);
+        if (st) el.setAttribute('style', st);
+      } else if (k === 'href' && tag === 'a') {
+        if (v.trim().toLowerCase().startsWith('mailto:')) {
+          el.setAttribute('href', v.trim());
+        } else {
+          const su = safeUrl(v);
+          if (su) el.setAttribute('href', su);
+        }
+      } else if (k === 'src' && tag === 'img') {
+        const su = safeUrl(v);
+        if (su) el.setAttribute('src', su);
+      } else if (['alt', 'title', 'dir', 'lang', 'align'].includes(k)) {
+        el.setAttribute(k, v.slice(0, 300));
+      } else if (['width', 'height', 'colspan', 'rowspan'].includes(k) && /^\d{1,4}%?$/.test(v.trim())) {
+        el.setAttribute(k, v.trim());
+      } else if (k === 'open' && tag === 'details') {
+        el.setAttribute('open', '');
+      }
+    }
+    if (tag === 'a') {
+      el.setAttribute('target', '_blank');
+      el.setAttribute('rel', 'noopener noreferrer');
+    } else if (tag === 'img') {
+      el.loading = 'lazy';
+      const srcVal = el.getAttribute('src');
+      if (srcVal) {
+        el.style.cursor = 'zoom-in';
+        el.addEventListener('click', () => openImageLightbox(srcVal));
+      }
+    }
+    Array.from(node.childNodes).forEach((ch) => {
+      const c = cloneSafeHtmlNode(ch);
+      if (c) el.appendChild(c);
+    });
+    return el;
+  }
+
+  function renderSafeInlineHtmlInto(container, htmlStr) {
+    container.textContent = '';
+    if (!htmlStr) return;
+    try {
+      const doc = new DOMParser().parseFromString(String(htmlStr), 'text/html');
+      Array.from(doc.body.childNodes).forEach((ch) => {
+        const safeNode = cloneSafeHtmlNode(ch);
+        if (safeNode) container.appendChild(safeNode);
+      });
+    } catch (_) {
+      container.textContent = String(htmlStr);
+    }
+  }
+
+  function buildSandboxHtmlNode(htmlStr) {
+    const wrap = document.createElement('div');
+    wrap.className = 'rich-html-sandbox-wrap';
+    const iframe = document.createElement('iframe');
+    iframe.className = 'rich-html-frame';
+    // No allow-scripts: script execution is strictly blocked by both sandbox & inner CSP
+    iframe.setAttribute('sandbox', 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.setAttribute('loading', 'lazy');
+
+    const rootStyle = getComputedStyle(document.documentElement);
+    const textCol = rootStyle.getPropertyValue('--text').trim() || '#111827';
+    const secCol = rootStyle.getPropertyValue('--text-sec').trim() || '#6b7280';
+    const accentCol = rootStyle.getPropertyValue('--accent').trim() || '#007aff';
+    const borderCol = rootStyle.getPropertyValue('--border-subtle').trim() || 'rgba(128,128,128,0.2)';
+    const bgCol = rootStyle.getPropertyValue('--card').trim() || 'transparent';
+
+    const docHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src https: http: data: 'self'; style-src 'unsafe-inline';"><base target="_blank"><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:${textCol};font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;font-size:14.5px;line-height:1.65;word-break:break-word}img{max-width:100%;height:auto;border-radius:10px;display:block}a{color:${accentCol};text-decoration:none}table{width:100%;border-collapse:collapse}th,td{border:1px solid ${borderCol};padding:6px 8px;text-align:left}blockquote{margin:8px 0;padding:6px 12px;border-left:3px solid ${accentCol};color:${secCol}}hr{border:none;border-top:1px solid ${borderCol};margin:12px 0}:root{--text:${textCol};--text-sec:${secCol};--accent:${accentCol};--border:${borderCol};--card:${bgCol}}</style></head><body>${String(htmlStr || '')}</body></html>`;
+    iframe.srcdoc = docHtml;
+    const syncHeight = () => {
+      try {
+        const doc = iframe.contentDocument;
+        if (!doc || !doc.body) return;
+        const h = Math.max(doc.body.scrollHeight, doc.documentElement ? doc.documentElement.scrollHeight : 0);
+        if (h > 0) iframe.style.height = `${Math.min(h + 12, 4800)}px`;
+        doc.querySelectorAll('img').forEach((im) => {
+          if (im.dataset.lbBound) return;
+          im.dataset.lbBound = '1';
+          im.style.cursor = 'zoom-in';
+          im.addEventListener('load', syncHeight, { once: true });
+          im.addEventListener('click', () => {
+            const s = im.getAttribute('src');
+            if (s) openImageLightbox(s);
+          });
+        });
+      } catch (_) {}
+    };
+    iframe.addEventListener('load', () => {
+      syncHeight();
+      setTimeout(syncHeight, 180);
+    });
+    wrap.appendChild(iframe);
+    return wrap;
   }
 
   // ---------- Zero-Dependency SVG Sparkline Builder ----------
@@ -460,6 +746,46 @@
       const box = document.createElement('div');
       box.className = 'md-body';
       renderMarkdownInto(box, blk.text);
+      return box;
+    }
+    if (blk.type === 'gallery') {
+      const rawItems = Array.isArray(blk.items) && blk.items.length
+        ? blk.items
+        : (Array.isArray(blk.images) ? blk.images.map((u) => (typeof u === 'string' ? { url: u } : u)) : []);
+      const valid = rawItems
+        .map((it) => ({ url: safeUrl(it && (it.url || it.src)), caption: (it && it.caption) || '' }))
+        .filter((it) => it.url);
+      if (!valid.length) return null;
+      const layout = blk.layout || (valid.length === 1 ? 'hero' : 'grid');
+      const wrap = document.createElement('div');
+      wrap.className = `gallery-block layout-${layout}`;
+      valid.forEach((it) => {
+        const fig = document.createElement('figure');
+        fig.className = 'gallery-figure';
+        const img = document.createElement('img');
+        img.className = 'gallery-block-img';
+        img.src = it.url;
+        img.alt = it.caption || '';
+        img.loading = 'lazy';
+        img.addEventListener('click', () => openImageLightbox(it.url));
+        fig.appendChild(img);
+        if (it.caption) {
+          const cap = document.createElement('figcaption');
+          cap.className = 'gallery-caption';
+          cap.textContent = it.caption;
+          fig.appendChild(cap);
+        }
+        wrap.appendChild(fig);
+      });
+      return wrap;
+    }
+    if (blk.type === 'html' && blk.html) {
+      if (blk.mode === 'sandbox') {
+        return buildSandboxHtmlNode(blk.html);
+      }
+      const box = document.createElement('div');
+      box.className = 'rich-html-scope';
+      renderSafeInlineHtmlInto(box, blk.html);
       return box;
     }
     return null;
@@ -1203,43 +1529,38 @@
 
     const mdWrap = $('detail-markdown');
     if (mdWrap) {
-      const hasRichTextBlock = (msg.blocks || []).some((b) => b.type === 'bilingual' || b.type === 'markdown');
+      const hasRichTextBlock = (msg.blocks || []).some((b) => b.type === 'bilingual' || b.type === 'markdown' || b.type === 'html');
       const fallbackBody = msg.lite && !msg.body && !hasRichTextBlock ? (msg.summary || '') : '';
       renderMarkdownInto(mdWrap, msg.body || fallbackBody);
     }
 
-    // Gallery (merge msg.images + gallery blocks)
-    const allImages = [];
-    (msg.images || []).forEach((u) => {
-      const su = safeUrl(u);
-      if (su && !allImages.includes(su)) allImages.push(su);
-    });
+    // Bottom gallery: only render top-level images not already rendered inline by gallery blocks
+    const renderedGalleryUrls = new Set();
     (msg.blocks || []).forEach((blk) => {
-      if (blk.type === 'gallery' && Array.isArray(blk.images)) {
-        blk.images.forEach((u) => {
-          const su = safeUrl(typeof u === 'string' ? u : u.url);
-          if (su && !allImages.includes(su)) allImages.push(su);
+      if (blk.type === 'gallery') {
+        const srcList = Array.isArray(blk.items) && blk.items.length ? blk.items : (blk.images || []);
+        srcList.forEach((u) => {
+          const su = safeUrl(typeof u === 'string' ? u : (u && (u.url || u.src)));
+          if (su) renderedGalleryUrls.add(su);
         });
       }
+    });
+    const extraImages = [];
+    (msg.images || []).forEach((u) => {
+      const su = safeUrl(u);
+      if (su && !renderedGalleryUrls.has(su) && !extraImages.includes(su)) extraImages.push(su);
     });
     const galWrap = $('detail-gallery');
     if (galWrap) {
       galWrap.textContent = '';
-      galWrap.hidden = allImages.length === 0;
-      allImages.forEach((u) => {
+      galWrap.hidden = extraImages.length === 0;
+      extraImages.forEach((u) => {
         const img = document.createElement('img');
         img.className = 'gallery-img';
         img.src = u;
         img.alt = '';
         img.loading = 'lazy';
-        img.addEventListener('click', () => {
-          const lbImg = $('lightbox-img');
-          if (lbImg) {
-            lbImg.removeAttribute('src');
-            lbImg.src = u;
-          }
-          window.AUI.openModal('lightbox-modal');
-        });
+        img.addEventListener('click', () => openImageLightbox(u));
         galWrap.appendChild(img);
       });
     }

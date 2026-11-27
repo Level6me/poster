@@ -428,7 +428,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self.send_header(
                     "Content-Security-Policy",
                     f"default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
-                    f"form-action 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    f"frame-src 'self'; form-action 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; "
                     f"script-src 'self' {inline_hash}; connect-src 'self'; img-src 'self' data: https: http:",
                 )
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -446,6 +446,163 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(503, {"error": "ui_unavailable"})
             return True
         return False
+
+    # ---------- Built-in Media Upload & Serving (/api/v1/media, /media/<file>) ----------
+    _MEDIA_FILE_RE = re.compile(r"^/media/([a-f0-9]{16,64}\.(?:png|jpg|webp|gif))$")
+    _MEDIA_MIME_BY_EXT = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+
+    def _media_dir(self) -> Path:
+        d = Path(self.svc.db.path).parent / "media"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @staticmethod
+    def _detect_image_format(data: bytes) -> tuple[str, str] | None:
+        if len(data) < 12:
+            return None
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return ".png", "image/png"
+        if data.startswith(b"\xff\xd8\xff"):
+            return ".jpg", "image/jpeg"
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return ".gif", "image/gif"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return ".webp", "image/webp"
+        return None
+
+    def _serve_media(self, path: str, *, head_only: bool = False) -> bool:
+        m = self._MEDIA_FILE_RE.fullmatch(path)
+        if not m:
+            return False
+        fname = m.group(1)
+        ext = os.path.splitext(fname)[1].lower()
+        ctype = self._MEDIA_MIME_BY_EXT.get(ext, "application/octet-stream")
+        fpath = self._media_dir() / fname
+        if not fpath.is_file():
+            self._respond_json(404, {"error": "not_found", "message": "媒体文件不存在"})
+            return True
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            self._respond_json(503, {"error": "media_unavailable"})
+            return True
+        etag = f'"{fname.split(".")[0][:16]}"'
+        inm = self.headers.get("If-None-Match", "").strip()
+        if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return True
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(raw)
+        return True
+
+    def _handle_media_upload(self) -> None:
+        from .schema import LIMITS
+
+        authed = False
+        token = self._extract_push_key()
+        if token:
+            key_rec, limited = self._verify_push_key_with_limit(token)
+            if limited:
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
+            authed = bool(key_rec)
+        if not authed and self._is_app_authed():
+            authed = True
+        if not authed:
+            self._respond_json(401, {"error": "unauthorized", "message": "需要有效的推送密钥或已登录会话"})
+            return
+
+        max_bytes = int(LIMITS["max_media_bytes"])
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._respond_json(400, {"error": "invalid_length", "message": "无效的 Content-Length"})
+            return
+        if length <= 0:
+            self._respond_json(400, {"error": "empty_body", "message": "上传内容为空"})
+            return
+        if length > max_bytes + 512 * 1024:
+            self._respond_json(413, {"error": "payload_too_large", "message": "图片体积超过 5MB 上限"})
+            return
+
+        raw_body = self.rfile.read(length)
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        img_bytes: bytes = b""
+
+        if "application/json" in ctype:
+            try:
+                obj = json.loads(raw_body.decode("utf-8"))
+                b64_val = str(obj.get("data") or obj.get("base64") or "").strip()
+                if "," in b64_val and b64_val.lower().startswith("data:"):
+                    b64_val = b64_val.split(",", 1)[1]
+                img_bytes = base64.b64decode(b64_val, validate=True)
+            except Exception:
+                self._respond_json(400, {"error": "invalid_base64", "message": "无效的 JSON Base64 图片数据"})
+                return
+        elif "multipart/form-data" in ctype:
+            m_b = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', self.headers.get("Content-Type") or "", re.IGNORECASE)
+            if not m_b:
+                self._respond_json(400, {"error": "invalid_multipart", "message": "缺少 multipart boundary"})
+                return
+            boundary = (m_b.group(1) or m_b.group(2)).encode("latin-1", errors="ignore")
+            parts = raw_body.split(b"--" + boundary)
+            for part in parts[1:]:
+                if part.startswith(b"--"):
+                    break
+                sep = part.find(b"\r\n\r\n")
+                if sep == -1:
+                    continue
+                body_part = part[sep + 4 :]
+                if body_part.endswith(b"\r\n"):
+                    body_part = body_part[:-2]
+                if self._detect_image_format(body_part):
+                    img_bytes = body_part
+                    break
+        else:
+            img_bytes = raw_body
+
+        if len(img_bytes) > max_bytes:
+            self._respond_json(413, {"error": "payload_too_large", "message": "图片体积超过 5MB 上限"})
+            return
+        detected = self._detect_image_format(img_bytes)
+        if not detected:
+            self._respond_json(400, {"error": "unsupported_format", "message": "仅支持 PNG / JPEG / WebP / GIF 图片"})
+            return
+        ext, mime = detected
+        digest = hashlib.sha256(img_bytes).hexdigest()[:32]
+        fname = f"{digest}{ext}"
+        fpath = self._media_dir() / fname
+        if not fpath.exists():
+            tmp_path = fpath.with_suffix(ext + f".tmp.{secrets.token_hex(4)}")
+            tmp_path.write_bytes(img_bytes)
+            tmp_path.replace(fpath)
+        self._respond_json(
+            200,
+            {
+                "ok": True,
+                "id": fname,
+                "url": f"/media/{fname}",
+                "content_type": mime,
+                "size": len(img_bytes),
+            },
+        )
 
     # ---------- SSE Stream ----------
     def _handle_sse(self) -> None:
@@ -544,6 +701,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if self._serve_static_or_index(path, head_only=True):
             return
+        if self._serve_media(path, head_only=True):
+            return
         if path in {"/health", "/api/v1/schema"}:
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -562,6 +721,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         path = parsed.path
         if self._serve_static_or_index(path, head_only=False):
+            return
+        if self._serve_media(path, head_only=False):
             return
 
         if path == "/health":
@@ -682,6 +843,10 @@ class PosterHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if self._handle_shorthand_push(path, parsed.query, allow_body=True):
+            return
+
+        if path == "/api/v1/media":
+            self._handle_media_upload()
             return
 
         if path == "/api/v1/push":

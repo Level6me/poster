@@ -1,6 +1,8 @@
 """Canonical Message Push Content Specification (v1) & Normalization Engine for Poster."""
 from __future__ import annotations
 
+import html as _html_mod
+from html.parser import HTMLParser
 import ipaddress
 import json
 import os
@@ -32,7 +34,10 @@ VALID_BLOCK_TYPES: tuple[str, ...] = (
     "timeline",
     "markdown",
     "gallery",
+    "html",
 )
+VALID_HTML_MODES: set[str] = {"inline", "sandbox"}
+VALID_GALLERY_LAYOUTS: set[str] = {"grid", "hero", "stack"}
 VALID_ACTION_TYPES: tuple[str, ...] = ("open_url", "copy", "webhook")
 
 LEVEL_TO_URGENCY: dict[str, str] = {
@@ -90,6 +95,9 @@ LIMITS: dict[str, int] = {
     "timeline_title": 120,
     "timeline_text": 1_000,
     "max_images": 16,
+    "image_caption": 160,
+    "html": 200_000,
+    "max_media_bytes": 5 * 1024 * 1024,
     "meta_bytes": 4_096,
 }
 
@@ -101,8 +109,64 @@ _CTRL_MULTI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _WS_COLLAPSE_RE = re.compile(r"\s+")
 _TAG_SPLIT_RE = re.compile(r"[,，;；]+")
 _ATX_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*#*\s*$")
+_LOCAL_MEDIA_PATH_RE = re.compile(r"^/media/[a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif)$")
 _PRIVATE_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
 _BOOL_LITERALS = {"0", "1", "true", "false", "yes", "no", "on", "off"}
+
+_HTML_VOID_TAGS: set[str] = {"br", "hr", "img", "wbr"}
+_HTML_DROP_CONTENT_TAGS: set[str] = {
+    "script",
+    "noscript",
+    "iframe",
+    "object",
+    "embed",
+    "applet",
+    "svg",
+    "math",
+    "template",
+    "textarea",
+    "title",
+    "head",
+}
+_HTML_INLINE_ALLOWED_TAGS: set[str] = {
+    "section", "article", "div", "header", "footer", "main", "aside", "nav",
+    "figure", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "span", "strong", "b", "em", "i", "u", "s", "del", "ins", "mark",
+    "small", "sub", "sup", "br", "hr", "wbr", "blockquote", "q", "cite",
+    "ul", "ol", "li", "dl", "dt", "dd",
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "colgroup", "col",
+    "a", "img", "code", "pre", "kbd", "samp", "details", "summary", "time",
+}
+_HTML_SANDBOX_FORBIDDEN_TAGS: set[str] = {
+    "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "base", "meta", "link", "form", "input", "button", "select", "textarea",
+}
+_SAFE_CSS_PROPS: set[str] = {
+    "display", "flex", "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis",
+    "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "grid-auto-flow",
+    "gap", "row-gap", "column-gap", "align-items", "align-self", "align-content",
+    "justify-content", "justify-items", "justify-self", "place-items", "place-content",
+    "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "border", "border-top", "border-right", "border-bottom", "border-left",
+    "border-width", "border-style", "border-color", "border-radius",
+    "border-collapse", "border-spacing", "outline",
+    "color", "background", "background-color", "background-image",
+    "font-size", "font-weight", "font-style", "font-family", "line-height", "letter-spacing",
+    "text-align", "text-decoration", "text-transform", "text-indent", "text-overflow",
+    "white-space", "word-break", "overflow-wrap", "overflow", "overflow-x", "overflow-y",
+    "width", "min-width", "max-width", "height", "min-height", "max-height",
+    "aspect-ratio", "object-fit", "object-position", "opacity", "box-shadow",
+    "vertical-align", "list-style", "list-style-type", "box-sizing",
+}
+_SAFE_DISPLAY_VALUES: set[str] = {
+    "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+    "table", "table-row", "table-cell", "list-item", "none", "contents",
+}
+_DANGEROUS_CSS_RE = re.compile(
+    r"(?:url\s*\(|expression\s*\(|javascript\s*:|vbscript\s*:|@import|behavior\s*:|-moz-binding)",
+    re.IGNORECASE,
+)
 
 PUSH_SCHEMA_V1: dict[str, Any] = {
     "schema_version": PUSH_SCHEMA_VERSION,
@@ -150,7 +214,19 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
         },
         "gallery": {
             "required": ["type", "images"],
+            "optional": ["items", "layout"],
+            "layouts": ["grid", "hero", "stack"],
         },
+        "html": {
+            "required": ["type", "html"],
+            "optional": ["mode"],
+            "modes": ["inline", "sandbox"],
+        },
+    },
+    "media_upload": {
+        "endpoint": "/api/v1/media",
+        "max_bytes": LIMITS["max_media_bytes"],
+        "formats": ["png", "jpeg", "webp", "gif"],
     },
 }
 
@@ -199,6 +275,211 @@ def safe_http_url(url: Any, *, allow_private: bool | None = None) -> str:
         except ValueError:
             pass
     return raw
+
+
+def safe_media_url(url: Any) -> str:
+    """Allow safe http(s) URLs or local uploaded /media/<hash>.<ext> paths."""
+    if isinstance(url, dict):
+        url = url.get("url") or url.get("src") or ""
+    raw = _CTRL_SINGLE_RE.sub("", to_scalar_str(url, "")).strip()
+    if not raw or len(raw) > 4096:
+        return ""
+    if _LOCAL_MEDIA_PATH_RE.fullmatch(raw):
+        return raw
+    return safe_http_url(raw, allow_private=True)
+
+
+def _sanitize_inline_style(style_raw: str) -> str:
+    if not style_raw:
+        return ""
+    safe_decls: list[str] = []
+    for part in style_raw.split(";"):
+        if ":" not in part:
+            continue
+        prop, val = part.split(":", 1)
+        p = prop.strip().lower()
+        v = _WS_COLLAPSE_RE.sub(" ", val).strip()
+        if not p or not v or p not in _SAFE_CSS_PROPS:
+            continue
+        if len(v) > 200 or _DANGEROUS_CSS_RE.search(v):
+            continue
+        if p == "display" and v.lower() not in _SAFE_DISPLAY_VALUES:
+            continue
+        safe_decls.append(f"{p}:{v}")
+        if len(safe_decls) >= 32:
+            break
+    return ";".join(safe_decls)
+
+
+def _sanitize_sandbox_css(css_raw: str) -> str:
+    if not css_raw:
+        return ""
+    cleaned = re.sub(r"@import[^;]*;?", "", css_raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"expression\s*\([^)]*\)", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"javascript\s*:", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"vbscript\s*:", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"behavior\s*:[^;]*;?", "", cleaned, flags=re.IGNORECASE)
+    return cleaned[:50_000]
+
+
+class _SafeHTMLSanitizer(HTMLParser):
+    def __init__(self, *, mode: str = "inline") -> None:
+        super().__init__(convert_charrefs=True)
+        self.mode = mode if mode in VALID_HTML_MODES else "inline"
+        self.out: list[str] = []
+        self._skip_depth = 0
+        self._in_style = False
+        self._style_buf: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._skip_depth > 0:
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth += 1
+            return
+        if self.mode == "sandbox" and t == "style":
+            self._in_style = True
+            self._style_buf = []
+            return
+        if t in _HTML_DROP_CONTENT_TAGS or (self.mode == "inline" and t == "style"):
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth = 1
+            return
+        if self.mode == "inline":
+            if t not in _HTML_INLINE_ALLOWED_TAGS:
+                return
+        else:
+            if t in _HTML_SANDBOX_FORBIDDEN_TAGS or not re.fullmatch(r"[a-z][a-z0-9-]{0,24}", t):
+                return
+
+        clean_attrs: list[str] = []
+        has_target = False
+        has_rel = False
+        for k_raw, v_raw in attrs:
+            if not k_raw:
+                continue
+            k = k_raw.lower().strip()
+            if k.startswith("on") or k in {"srcdoc", "formaction", "xmlns"}:
+                continue
+            v = "" if v_raw is None else _CTRL_SINGLE_RE.sub("", v_raw).strip()
+            if k == "style":
+                st = _sanitize_inline_style(v)
+                if st:
+                    clean_attrs.append(f'style="{_html_mod.escape(st, quote=True)}"')
+            elif k == "href" and t == "a":
+                if v.lower().startswith("mailto:"):
+                    clean_attrs.append(f'href="{_html_mod.escape(v[:320], quote=True)}"')
+                else:
+                    u = safe_http_url(v, allow_private=True)
+                    if u:
+                        clean_attrs.append(f'href="{_html_mod.escape(u, quote=True)}"')
+            elif k == "src" and t == "img":
+                u = safe_media_url(v)
+                if u:
+                    clean_attrs.append(f'src="{_html_mod.escape(u, quote=True)}"')
+            elif k in {"alt", "title", "dir", "lang", "align"}:
+                if v:
+                    clean_attrs.append(f'{k}="{_html_mod.escape(v[:300], quote=True)}"')
+            elif k in {"width", "height", "colspan", "rowspan"} and t in {"img", "td", "th", "table", "col"}:
+                if re.fullmatch(r"\d{1,4}%?", v):
+                    clean_attrs.append(f'{k}="{v}"')
+            elif k == "open" and t == "details":
+                clean_attrs.append("open")
+            elif self.mode == "sandbox" and k in {"class", "id"}:
+                if re.fullmatch(r"[a-zA-Z0-9_\-\s]{1,120}", v):
+                    clean_attrs.append(f'{k}="{_html_mod.escape(v, quote=True)}"')
+            elif k == "target" and t == "a":
+                has_target = True
+            elif k == "rel" and t == "a":
+                has_rel = True
+
+        if t == "a":
+            if not has_target:
+                clean_attrs.append('target="_blank"')
+            if not has_rel:
+                clean_attrs.append('rel="noopener noreferrer"')
+        elif t == "img":
+            clean_attrs.append('loading="lazy"')
+
+        attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
+        self.out.append(f"<{t}{attr_str}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._in_style:
+            if t == "style":
+                css = _sanitize_sandbox_css("".join(self._style_buf))
+                if css.strip():
+                    self.out.append(f"<style>{css}</style>")
+                self._in_style = False
+                self._style_buf = []
+            return
+        if self._skip_depth > 0:
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if t in _HTML_VOID_TAGS:
+            return
+        if self.mode == "inline":
+            if t not in _HTML_INLINE_ALLOWED_TAGS:
+                return
+        else:
+            if t in _HTML_SANDBOX_FORBIDDEN_TAGS or not re.fullmatch(r"[a-z][a-z0-9-]{0,24}", t):
+                return
+        self.out.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_style:
+            self._style_buf.append(data)
+            return
+        if self._skip_depth > 0:
+            return
+        self.out.append(_html_mod.escape(data, quote=False))
+
+
+class _HTMLTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.chunks: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style", "noscript"}:
+            self._skip += 1
+        elif t in {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "figcaption"}:
+            self.chunks.append(" ")
+        elif t == "img":
+            for k, v in attrs:
+                if k.lower() == "alt" and v and v.strip():
+                    self.chunks.append(f" {v.strip()} ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style", "noscript"} and self._skip > 0:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip == 0 and data:
+            self.chunks.append(data)
+
+
+def sanitize_html(raw_html: Any, *, mode: str = "inline", max_len: int = LIMITS["html"]) -> str:
+    src = sanitize_multiline(raw_html, max_len, strip_edges=True)
+    if not src:
+        return ""
+    parser = _SafeHTMLSanitizer(mode=mode)
+    parser.feed(src)
+    parser.close()
+    return "".join(parser.out).strip()[:max_len]
+
+
+def strip_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    ext = _HTMLTextExtractor()
+    ext.feed(raw_html)
+    ext.close()
+    return _WS_COLLAPSE_RE.sub(" ", "".join(ext.chunks)).strip()
 
 
 def to_bool(val: Any, default: bool = False) -> bool:
@@ -556,12 +837,70 @@ def normalize_gallery_images(raw_images: Any) -> list[str]:
         return out
 
     for u in candidates:
-        su = safe_http_url(u, allow_private=True)
+        su = safe_media_url(u)
         if su and su not in out:
             out.append(su)
             if len(out) >= LIMITS["max_images"]:
                 break
     return out
+
+
+def normalize_gallery_block(blk: dict[str, Any]) -> dict[str, Any] | None:
+    raw_src = blk.get("items") if "items" in blk else (blk.get("images") if "images" in blk else blk.get("urls"))
+    if isinstance(raw_src, str) and raw_src.strip():
+        candidates: list[Any] = [u.strip() for u in raw_src.split(",") if u.strip()]
+    elif isinstance(raw_src, list):
+        candidates = raw_src
+    else:
+        return None
+
+    urls: list[str] = []
+    items: list[dict[str, str]] = []
+    has_caption = False
+    for entry in candidates:
+        if isinstance(entry, dict):
+            su = safe_media_url(entry.get("url") or entry.get("src") or "")
+            cap = sanitize_single_line(entry.get("caption") or entry.get("alt") or "", LIMITS["image_caption"])
+        else:
+            su = safe_media_url(entry)
+            cap = ""
+        if not su or su in urls:
+            continue
+        urls.append(su)
+        item_obj: dict[str, str] = {"url": su}
+        if cap:
+            item_obj["caption"] = cap
+            has_caption = True
+        items.append(item_obj)
+        if len(urls) >= LIMITS["max_images"]:
+            break
+
+    if not urls:
+        return None
+    out: dict[str, Any] = {"type": "gallery", "images": urls}
+    layout = sanitize_single_line(blk.get("layout") or "", 16).lower()
+    if layout in VALID_GALLERY_LAYOUTS:
+        out["layout"] = layout
+    if has_caption or "items" in blk:
+        out["items"] = items
+    return out
+
+
+def normalize_html_block(blk: Any, *, default_mode: str = "inline") -> dict[str, Any] | None:
+    if isinstance(blk, str):
+        mode = default_mode if default_mode in VALID_HTML_MODES else "inline"
+        clean = sanitize_html(blk, mode=mode)
+        return {"type": "html", "mode": mode, "html": clean} if clean else None
+    if not isinstance(blk, dict):
+        return None
+    mode = sanitize_single_line(blk.get("mode") or default_mode, 16).lower()
+    if mode not in VALID_HTML_MODES:
+        mode = "inline"
+    raw_h = blk.get("html") if blk.get("html") is not None else blk.get("content")
+    clean = sanitize_html(raw_h, mode=mode)
+    if not clean:
+        return None
+    return {"type": "html", "mode": mode, "html": clean}
 
 
 def normalize_blocks(raw_blocks: Any, *, default_tone: str = "accent") -> list[dict[str, Any]]:
@@ -603,11 +942,13 @@ def normalize_blocks(raw_blocks: Any, *, default_tone: str = "accent") -> list[d
             if md_txt:
                 blocks.append({"type": "markdown", "text": md_txt})
         elif btype == "gallery":
-            imgs = normalize_gallery_images(
-                blk.get("images") if "images" in blk else (blk.get("items") or blk.get("urls"))
-            )
-            if imgs:
-                blocks.append({"type": "gallery", "images": imgs})
+            g_blk = normalize_gallery_block(blk)
+            if g_blk:
+                blocks.append(g_blk)
+        elif btype == "html":
+            h_blk = normalize_html_block(blk)
+            if h_blk:
+                blocks.append(h_blk)
         # Unknown/unsupported block types are intentionally dropped to enforce strict schema hygiene.
     return blocks
 
@@ -734,6 +1075,10 @@ def derive_summary(
         s = strip_markdown(str(by_type["markdown"]["text"]))[: LIMITS["auto_summary"]]
         if s:
             return s
+    if "html" in by_type and by_type["html"].get("html"):
+        s = strip_html(str(by_type["html"]["html"]))[: LIMITS["auto_summary"]]
+        if s:
+            return s
     if "progress" in by_type:
         pb = by_type["progress"]
         lbl = str(pb.get("label") or "进度")
@@ -775,6 +1120,12 @@ def extract_blocks_search_text(blocks: list[dict[str, Any]] | None) -> str:
                 chunks.append(str(blk["original"]))
         elif btype == "markdown" and blk.get("text"):
             chunks.append(strip_markdown(str(blk["text"])))
+        elif btype == "html" and blk.get("html"):
+            chunks.append(strip_html(str(blk["html"])))
+        elif btype == "gallery":
+            for it in blk.get("items") or []:
+                if isinstance(it, dict) and it.get("caption"):
+                    chunks.append(str(it["caption"]))
         elif btype == "progress":
             chunks.append(f"{blk.get('label') or ''} {blk.get('status') or ''} {blk.get('percent', '')}%")
         elif btype == "timeline":
@@ -904,8 +1255,19 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
             blocks = [b for b in blocks if b.get("type") != "timeline"]
             blocks.append({"type": "timeline", "items": tl_items})
 
+    # Top-level HTML shorthand or format="html"
+    html_mode = sanitize_single_line(pick("html_mode", "htmlMode", default="inline"), 16).lower() or "inline"
+    raw_html_shorthand = pick("html", default=None)
+    if raw_html_shorthand is None and sanitize_single_line(pick("format", default=""), 16).lower() == "html" and body:
+        raw_html_shorthand = body
+        body = ""
+    if raw_html_shorthand:
+        h_blk = normalize_html_block(raw_html_shorthand, default_mode=html_mode)
+        if h_blk is not None:
+            blocks.append(h_blk)
+
     # Canonical images consolidation (image + images + gallery blocks)
-    image = safe_http_url(pick("image", default=""), allow_private=True)
+    image = safe_media_url(pick("image", default=""))
     images = normalize_gallery_images(pick("images", default=None))
     if image and image not in images:
         images.insert(0, image)
@@ -981,7 +1343,7 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         "blocks": blocks,
         "actions": actions,
         "tags": normalize_tags(pick("tags", default=[])),
-        "icon": safe_http_url(pick("icon", default=""), allow_private=True),
+        "icon": safe_media_url(pick("icon", default="")),
         "image": image,
         "images": images,
         "url": safe_http_url(pick("url", default=""), allow_private=True),

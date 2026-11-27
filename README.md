@@ -76,9 +76,9 @@ python3 -m poster
 | `ttl` / `delay` | `int` | 秒 | `schedule_at`, `scheduleAt` | `ttl` 到期自动焚毁；`delay` / `schedule_at` 持久化定时投递 |
 | `source` / `meta` | `string` / `object` | `<= 4KB` | `sender`, `sound`, `call` | 写入标准 `meta`（含 `schema_version: 1`、`source` 及扩展字段） |
 
-### 2. 六种标准结构化数据块 (`blocks`)
+### 2. 七种标准结构化数据块 (`blocks`)
 
-顶层可直接传简写键（`metrics`、`progress`、`bilingual`、`timeline`），也可放入 `blocks` 数组；空块或未知 `type` 会被自动过滤：
+顶层可直接传简写键（`metrics`、`progress`、`bilingual`、`timeline`、`html`），也可按任意顺序放入 `blocks` 数组实现「文-图-卡」自由混排；空块或未知 `type` 会被自动过滤：
 
 1. **`metrics`（指标卡，兼容 `type: "kv"` 别名，最多 24 项）**：
    ```json
@@ -96,16 +96,35 @@ python3 -m poster
    ```json
    {"type": "timeline", "items": [{"time": "16:30:00", "title": "灰度发布", "text": "节点 1/3 已就绪", "tone": "success"}]}
    ```
-5. **`markdown`（独立富文本块）**：
+5. **`markdown`（独立富文本块，支持 `![图注](url)`、GFM 表格、`---` 分割线、任务清单与代码块）**：
    ```json
-   {"type": "markdown", "text": "### 检查结果\n全部指标正常"}
+   {"type": "markdown", "text": "### 检查结果\n![趋势图](/media/xxx.png)\n| 项目 | 状态 |\n| --- | --- |\n| API | 正常 |"}
    ```
-6. **`gallery`（多图画廊，最多 16 张，自动安全校验 URL）**：
+6. **`gallery`（原地混排画廊，最多 16 张，支持 `layout: "grid" | "hero" | "stack"` 与单图 `caption`）**：
    ```json
-   {"type": "gallery", "images": ["https://example.com/1.jpg", "https://example.com/2.jpg"]}
+   {"type": "gallery", "layout": "hero", "items": [{"url": "https://example.com/1.jpg", "caption": "架构示意"}]}
+   ```
+7. **`html`（双模式安全 HTML 排版块，`mode: "inline" | "sandbox"`，支持顶层 `html` 或 `format: "html"` 简写）**：
+   - `inline`（默认）：双端白名单净化 + 安全内联样式（Flex/Grid/卡片配色），原生融合暗黑模式与图片灯箱，自动提取摘要与 FTS5 索引。
+   - `sandbox`：支持带 `<style>` 的完整静态 HTML 卡片，运行于无脚本沙箱 `iframe` + 内部严格 CSP，自动撑开高度。
+   ```json
+   {"type": "html", "mode": "inline", "html": "<section style='display:grid;gap:10px'><h3>日报</h3><p>全量通过</p></section>"}
    ```
 
-### 3. 三种标准交互动作 (`actions`，最多 8 项)
+### 3. 内置轻量图片上传 (`POST /api/v1/media`)
+
+支持推送密钥（`Authorization: Bearer <PUSH_KEY>`）或已登录 WebUI 会话上传 PNG / JPEG / WebP / GIF（单图 `<= 5MB`，按 SHA-256 自动去重，支持二进制流、`multipart/form-data` 与 JSON Base64）：
+
+```bash
+curl -X POST "https://your-domain/api/v1/media" \
+  -H "Authorization: Bearer <PUSH_KEY>" \
+  -F "file=@./screenshot.png"
+# 返回: {"ok":true,"id":"<sha256>.png","url":"/media/<sha256>.png","content_type":"image/png","size":12345}
+```
+
+返回的 `/media/<id>` 可直接用于 `image`、`gallery`、Markdown `![图注](/media/...)` 或 HTML `<img src="/media/...">`。
+
+### 4. 三种标准交互动作 (`actions`，最多 8 项)
 
 - **外链跳转**：`{"type": "open_url", "label": "查看原文 ↗", "url": "https://example.com", "tone": "accent"}`
 - **一键复制**：`{"type": "copy", "label": "复制验证码", "value": "839201", "tone": "neutral"}`

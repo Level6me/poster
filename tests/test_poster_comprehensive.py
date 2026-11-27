@@ -944,5 +944,224 @@ class TestMessagePushStandardizationV1(unittest.TestCase):
         self.assertEqual(self.pushed_events[-1]["urgency"], "high")
 
 
+class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "rich.db"
+        self.db = PosterDB(self.db_path)
+        self.svc = PosterService(self.db, start_background=False)
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="secret-pass")
+        self.port = self.server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.push_key = self.svc.list_push_keys()[0]["token"]
+        # Valid minimal 1x1 PNG bytes
+        self.png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.svc.shutdown()
+        self.tmp.cleanup()
+
+    def _raw_req(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(f"{self.base}{path}", data=body, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+    def test_html_block_inline_and_sandbox_sanitization_summary_and_fts(self) -> None:
+        # 1. Inline HTML block: strips XSS/script/style/position/url(), keeps safe flex/grid layout
+        dirty_inline = (
+            '<section style="display:grid;gap:12px;position:fixed;background:url(http://evil.com/x.png);padding:10px">'
+            '<script>alert(1)</script><style>body{display:none}</style>'
+            '<h2 onclick="evil()">每日复盘卡片</h2>'
+            '<p>营收增长 <strong>+28%</strong>，详情见'
+            '<a href="javascript:alert(2)">危险链接</a> 与 '
+            '<a href="https://example.com/report">正式报告</a></p>'
+            '<img src="https://example.com/chart.png" onerror="alert(3)" alt="季度曲线">'
+            '</section>'
+        )
+        res = self.svc.push(
+            {
+                "channel": "reports",
+                "title": "HTML 排版测试",
+                "html": dirty_inline,
+            },
+            sync_delivery=True,
+        )
+        msg = res["message"]
+        h_blk = next(b for b in msg["blocks"] if b["type"] == "html")
+        self.assertEqual(h_blk["mode"], "inline")
+        clean = h_blk["html"]
+        self.assertIn("display:grid", clean)
+        self.assertIn("gap:12px", clean)
+        self.assertIn("padding:10px", clean)
+        self.assertIn("每日复盘卡片", clean)
+        self.assertIn('href="https://example.com/report"', clean)
+        self.assertIn('target="_blank"', clean)
+        self.assertIn('src="https://example.com/chart.png"', clean)
+        self.assertNotIn("<script", clean.lower())
+        self.assertNotIn("<style", clean.lower())
+        self.assertNotIn("alert(", clean.lower())
+        self.assertNotIn("onclick", clean.lower())
+        self.assertNotIn("onerror", clean.lower())
+        self.assertNotIn("javascript:", clean.lower())
+        self.assertNotIn("position:fixed", clean.lower())
+        self.assertNotIn("url(", clean.lower())
+        # Auto summary & FTS5 search extract plain text from HTML
+        self.assertIn("每日复盘卡片", msg["summary"])
+        found = self.svc.list_messages(query="营收增长")
+        self.assertEqual(found["total"], 1)
+        self.assertEqual(found["items"][0]["id"], msg["id"])
+
+        # 2. Sandbox HTML mode via format="html" preserves safe <style> while blocking <script> & @import
+        sandbox_html = (
+            '<style>@import url("https://evil/a.css"); .card{border-radius:12px;padding:14px;}</style>'
+            '<script>fetch("/steal")</script>'
+            '<div class="card">沙箱报表内容</div>'
+        )
+        res2 = self.svc.push(
+            {
+                "channel": "reports",
+                "title": "沙箱 HTML 测试",
+                "format": "html",
+                "html_mode": "sandbox",
+                "body": sandbox_html,
+            },
+            sync_delivery=True,
+        )
+        msg2 = res2["message"]
+        self.assertEqual(msg2["body"], "")
+        h2 = next(b for b in msg2["blocks"] if b["type"] == "html")
+        self.assertEqual(h2["mode"], "sandbox")
+        self.assertIn("<style>", h2["html"])
+        self.assertIn(".card{border-radius:12px;padding:14px;}", h2["html"])
+        self.assertNotIn("@import", h2["html"].lower())
+        self.assertNotIn("<script", h2["html"].lower())
+        self.assertIn("沙箱报表内容", msg2["summary"])
+
+    def test_gallery_layout_captions_and_media_upload_end_to_end(self) -> None:
+        # 1. Unauthorized upload rejected
+        st, _, _ = self._raw_req("POST", "/api/v1/media", body=self.png_bytes, headers={"Content-Type": "image/png"})
+        self.assertEqual(st, 401)
+
+        # 2. Invalid image magic rejected
+        st, _, _ = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=b"<html>not-an-image</html>",
+            headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "image/png"},
+        )
+        self.assertEqual(st, 400)
+
+        # 3. Binary PNG upload succeeds and returns immutable /media/<hash>.png
+        st, _, raw = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=self.png_bytes,
+            headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "image/png"},
+        )
+        self.assertEqual(st, 200)
+        up1 = json.loads(raw.decode("utf-8"))
+        self.assertTrue(up1["ok"])
+        self.assertTrue(up1["url"].startswith("/media/"))
+        self.assertTrue(up1["url"].endswith(".png"))
+
+        # 4. JSON Base64 upload deduplicates to identical hash URL
+        import base64 as _b64
+
+        b64_payload = json.dumps(
+            {"data": "data:image/png;base64," + _b64.b64encode(self.png_bytes).decode("ascii")}
+        ).encode("utf-8")
+        st, _, raw2 = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=b64_payload,
+            headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        up2 = json.loads(raw2.decode("utf-8"))
+        self.assertEqual(up2["url"], up1["url"])
+
+        # 5. Multipart upload succeeds
+        boundary = "----PosterTestBoundary7MA4YWxkTrZu0gW"
+        mp_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="shot.png"\r\n'
+            f"Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8") + self.png_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        st, _, raw3 = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=mp_body,
+            headers={
+                "Authorization": f"Bearer {self.push_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(raw3.decode("utf-8"))["url"], up1["url"])
+
+        # 6. GET / HEAD /media/<file> works with ETag 304 and rejects path traversal
+        st, hdrs, fetched = self._raw_req("GET", up1["url"])
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-type"), "image/png")
+        self.assertEqual(fetched, self.png_bytes)
+        etag = hdrs.get("etag", "")
+        self.assertTrue(etag)
+        st304, _, _ = self._raw_req("GET", up1["url"], headers={"If-None-Match": etag})
+        self.assertEqual(st304, 304)
+        st_bad, _, _ = self._raw_req("GET", "/media/../../etc/passwd")
+        self.assertEqual(st_bad, 404)
+
+        # 7. Push mixed markdown + inline gallery with layout/caption + HTML referencing /media/<hash>.png
+        push_payload = json.dumps(
+            {
+                "channel": "articles",
+                "title": "图文混排实战",
+                "blocks": [
+                    {"type": "markdown", "text": "第一段说明文字"},
+                    {
+                        "type": "gallery",
+                        "layout": "hero",
+                        "items": [{"url": up1["url"], "caption": "核心架构总览图"}],
+                    },
+                    {"type": "html", "html": f'<figure><img src="{up1["url"]}" alt="内联配图"></figure>'},
+                ],
+            }
+        ).encode("utf-8")
+        st, _, push_raw = self._raw_req(
+            "POST",
+            "/api/v1/push",
+            body=push_payload,
+            headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st, 200)
+        pushed_msg = json.loads(push_raw.decode("utf-8"))["message"]
+        self.assertEqual(pushed_msg["image"], up1["url"])
+        g_blk = next(b for b in pushed_msg["blocks"] if b["type"] == "gallery")
+        self.assertEqual(g_blk["layout"], "hero")
+        self.assertEqual(g_blk["items"][0]["caption"], "核心架构总览图")
+        h_blk = next(b for b in pushed_msg["blocks"] if b["type"] == "html")
+        self.assertIn(f'src="{up1["url"]}"', h_blk["html"])
+        # Caption is indexed by FTS5
+        cap_search = self.svc.list_messages(query="架构总览图")
+        self.assertEqual(cap_search["total"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
