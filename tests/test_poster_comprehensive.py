@@ -1264,6 +1264,73 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertFalse(orphan_file.exists())
         self.assertTrue(ref_file.exists())
 
+    def test_short_term_media_burn_after_read_ttl_quota_and_sw_precache(self) -> None:
+        from poster.schema import build_web_push_payload
+
+        media_dir = self.db_path.parent / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+
+        # 1. Push payload includes local /media/ paths in media_urls for SW push precache
+        f_read = media_dir / ("1" * 32 + ".png")
+        f_read.write_bytes(self.png_bytes)
+        u_read = f"/media/{f_read.name}"
+        r_read = self.svc.push(
+            {"title": "已读即焚", "images": [u_read], "blocks": [{"type": "gallery", "images": [u_read]}]},
+            sync_delivery=True,
+        )
+        msg_read_id = r_read["message"]["id"]
+        msg_read = self.svc.get_message(msg_read_id)
+        push_pl = build_web_push_payload(msg_read, channel_name="综合")
+        self.assertEqual(push_pl.get("media_urls"), [u_read])
+
+        # Mark read: within grace window -> protected; once grace & burn age pass -> burned
+        self.svc.mutate_message(msg_read_id, "read")
+        os.utime(f_read, (now - 700, now - 700))
+        removed_grace = self.svc.gc_orphan_media(min_age_seconds=300.0, ttl_seconds=86400.0, burn_after_read_seconds=600.0, max_mb=200.0)
+        self.assertEqual(removed_grace, 0)
+        self.assertTrue(f_read.exists())
+        self.svc._read_grace[msg_read_id] = now - 700
+
+        # 2. Pinned message protects its media even when read and past TTL
+        f_pin = media_dir / ("2" * 32 + ".png")
+        f_pin.write_bytes(self.png_bytes)
+        u_pin = f"/media/{f_pin.name}"
+        r_pin = self.svc.push({"title": "置顶保护", "image": u_pin, "pinned": True}, sync_delivery=True)
+        msg_pin_id = r_pin["message"]["id"]
+        self.svc.mutate_message(msg_pin_id, "read")
+        self.svc._read_grace[msg_pin_id] = now - 90000
+        os.utime(f_pin, (now - 90000, now - 90000))
+
+        # 3. Unread message past TTL -> burned
+        f_ttl = media_dir / ("3" * 32 + ".png")
+        f_ttl.write_bytes(self.png_bytes)
+        u_ttl = f"/media/{f_ttl.name}"
+        self.svc.push({"title": "超时中转清理", "image": u_ttl}, sync_delivery=True)
+        os.utime(f_ttl, (now - 90000, now - 90000))
+
+        removed = self.svc.gc_orphan_media(min_age_seconds=300.0, ttl_seconds=86400.0, burn_after_read_seconds=600.0, max_mb=200.0)
+        self.assertEqual(removed, 2)
+        self.assertFalse(f_read.exists())
+        self.assertFalse(f_ttl.exists())
+        self.assertTrue(f_pin.exists())
+
+        # 4. Quota eviction deletes oldest unpinned media when media dir exceeds max_mb
+        f_q1 = media_dir / ("4" * 32 + ".png")
+        f_q2 = media_dir / ("5" * 32 + ".png")
+        f_q1.write_bytes(b"\x89PNG\r\n\x1a\n" + b"a" * 2048)
+        f_q2.write_bytes(b"\x89PNG\r\n\x1a\n" + b"b" * 2048)
+        self.svc.push({"title": "配额旧图", "image": f"/media/{f_q1.name}"}, sync_delivery=True)
+        self.svc.push({"title": "配额新图", "image": f"/media/{f_q2.name}"}, sync_delivery=True)
+        os.utime(f_q1, (now - 500, now - 500))
+        os.utime(f_q2, (now - 350, now - 350))
+
+        removed_q = self.svc.gc_orphan_media(min_age_seconds=300.0, ttl_seconds=86400.0, burn_after_read_seconds=600.0, max_mb=0.0025)
+        self.assertGreaterEqual(removed_q, 1)
+        self.assertFalse(f_q1.exists())
+        self.assertTrue(f_q2.exists())
+        self.assertTrue(f_pin.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

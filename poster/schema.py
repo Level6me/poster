@@ -1409,7 +1409,25 @@ def build_web_push_payload(msg: dict[str, Any], *, channel_name: str = "") -> di
         else:
             body = summary_text or subtitle
 
-    return {
+    media_urls: list[str] = []
+    if not privacy:
+        candidates: list[Any] = [msg.get("image")]
+        if isinstance(msg.get("images"), list):
+            candidates.extend(msg["images"])
+        for blk in msg.get("blocks") or []:
+            if isinstance(blk, dict) and blk.get("type") == "gallery":
+                for it in blk.get("items") or blk.get("images") or []:
+                    candidates.append(it.get("url") or it.get("src") if isinstance(it, dict) else it)
+        seen_m: set[str] = set()
+        for item in candidates:
+            u = safe_media_url(item)
+            if u.startswith("/media/") and u not in seen_m:
+                seen_m.add(u)
+                media_urls.append(u)
+                if len(media_urls) >= 8:
+                    break
+
+    payload: dict[str, Any] = {
         "schema_version": PUSH_SCHEMA_VERSION,
         "id": msg.get("id", 0),
         "card_key": msg.get("card_key", ""),
@@ -1425,6 +1443,9 @@ def build_web_push_payload(msg: dict[str, Any], *, channel_name: str = "") -> di
         "level": msg.get("level", "active"),
         "copy": "" if privacy else (msg.get("copy") or ""),
     }
+    if media_urls:
+        payload["media_urls"] = media_urls
+    return payload
 
 
 def build_bark_fallback_payload(msg: dict[str, Any], push_payload: dict[str, Any]) -> dict[str, Any]:

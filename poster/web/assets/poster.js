@@ -116,6 +116,71 @@
     return '';
   }
 
+  const _precachedMedia = new Set();
+
+  function setImgSrc(img, url) {
+    if (!img || !url) return;
+    try {
+      const u = new URL(url, window.location.origin);
+      if (u.origin !== window.location.origin) {
+        img.referrerPolicy = 'no-referrer';
+      }
+      if (u.pathname.startsWith('/media/')) {
+        img.addEventListener(
+          'error',
+          () => {
+            img.hidden = true;
+          },
+          { once: true }
+        );
+      }
+    } catch (_) {}
+    img.src = url;
+  }
+
+  function precacheLocalMedia(msgs) {
+    const list = Array.isArray(msgs) ? msgs : [msgs];
+    const urls = [];
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue;
+      const candidates = [m.image, ...(Array.isArray(m.images) ? m.images : [])];
+      for (const blk of m.blocks || []) {
+        if (blk && blk.type === 'gallery') {
+          for (const it of blk.items || blk.images || []) {
+            candidates.push(typeof it === 'string' ? it : (it && (it.url || it.src)));
+          }
+        }
+      }
+      for (const raw of candidates) {
+        if (typeof raw === 'string' && raw.startsWith('/media/') && !_precachedMedia.has(raw)) {
+          _precachedMedia.add(raw);
+          urls.push(raw);
+        }
+      }
+    }
+    if (!urls.length) return;
+    const swCtrl = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (swCtrl) {
+      swCtrl.postMessage({ type: 'CACHE_MEDIA', urls });
+    } else if (typeof window.caches !== 'undefined') {
+      window.caches
+        .open('poster-media-v1')
+        .then((cache) =>
+          Promise.all(
+            urls.map((u) =>
+              cache.match(u).then((hit) => {
+                if (hit) return null;
+                return fetch(u, { credentials: 'same-origin' })
+                  .then((r) => (r && r.ok && r.status === 200 ? cache.put(u, r) : null))
+                  .catch(() => null);
+              })
+            )
+          )
+        )
+        .catch(() => {});
+    }
+  }
+
   function applyLightboxTransform() {
     const lbImg = $('lightbox-img');
     if (!lbImg) return;
@@ -268,7 +333,7 @@
         if (imgUrl) {
           const img = document.createElement('img');
           img.className = 'md-inline-img';
-          img.src = imgUrl;
+          setImgSrc(img, imgUrl);
           img.alt = m[2] || '';
           img.loading = 'lazy';
           img.addEventListener('click', () => openImageLightbox(imgUrl));
@@ -367,7 +432,7 @@
           const fig = document.createElement('figure');
           fig.className = 'md-figure';
           const img = document.createElement('img');
-          img.src = imgUrl;
+          setImgSrc(img, imgUrl);
           img.alt = figMatch[1] || '';
           img.loading = 'lazy';
           img.addEventListener('click', () => openImageLightbox(imgUrl));
@@ -857,7 +922,7 @@
         fig.className = 'gallery-figure';
         const img = document.createElement('img');
         img.className = 'gallery-block-img';
-        img.src = it.url;
+        setImgSrc(img, it.url);
         img.alt = it.caption || '';
         img.loading = 'lazy';
         img.addEventListener('click', () => openImageLightbox(it.url));
@@ -1415,6 +1480,7 @@
   }
 
   function buildMessageCard(msg) {
+    precacheLocalMedia(msg);
     const wrap = document.createElement('div');
     wrap.className = 'msg-swipe-wrap';
     wrap.dataset.msgId = String(msg.id);
@@ -1443,7 +1509,7 @@
     if (iconUrl) {
       const img = document.createElement('img');
       img.className = 'msg-avatar';
-      img.src = iconUrl;
+      setImgSrc(img, iconUrl);
       img.alt = '';
       img.loading = 'lazy';
       left.appendChild(img);
@@ -1531,7 +1597,7 @@
     if (imgUrl) {
       const thumb = document.createElement('img');
       thumb.className = 'msg-thumb';
-      thumb.src = imgUrl;
+      setImgSrc(thumb, imgUrl);
       thumb.alt = '';
       thumb.loading = 'lazy';
       card.appendChild(thumb);
@@ -1870,7 +1936,7 @@
       extraImages.forEach((u) => {
         const img = document.createElement('img');
         img.className = 'gallery-img';
-        img.src = u;
+        setImgSrc(img, u);
         img.alt = '';
         img.loading = 'lazy';
         img.addEventListener('click', () => openImageLightbox(u));
@@ -3737,6 +3803,9 @@
     state.sseConnectedOnce = false;
     connectSSE();
     initServiceWorkerAndPush();
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
     if (!state.builderInitialized) {
       state.builderInitialized = true;
       applyBuilderPreset('rich');

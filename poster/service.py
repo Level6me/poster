@@ -238,6 +238,7 @@ class PosterService:
         self._bg_cond = threading.Condition()
         self._bg_gen = 0
         self._last_media_gc = 0.0
+        self._read_grace: dict[int, float] = {}
         self._bg_thread: threading.Thread | None = None
 
         self._recover_stuck_scheduled_pushes()
@@ -1367,6 +1368,8 @@ class PosterService:
                 return None
             if action == "read":
                 conn.execute("UPDATE messages SET is_read=1 WHERE id=?", (msg_id,))
+                if hasattr(self, "_read_grace"):
+                    self._read_grace[msg_id] = now
             elif action == "unread":
                 conn.execute("UPDATE messages SET is_read=0 WHERE id=?", (msg_id,))
             elif action == "star":
@@ -1598,46 +1601,131 @@ class PosterService:
         return self._deliver_web_push(test_msg, [dev_id], False)
 
     # ---------- Background Scheduler, TTL, Retention & Orphan Media GC ----------
-    def gc_orphan_media(self, *, min_age_seconds: float = 300.0) -> int:
-        """Delete unreferenced local /media/<hash>.<ext> files older than min_age_seconds."""
+    def gc_orphan_media(
+        self,
+        *,
+        min_age_seconds: float = 300.0,
+        ttl_seconds: float | None = None,
+        burn_after_read_seconds: float | None = None,
+        max_mb: float | None = None,
+    ) -> int:
+        """Delete orphan, read-burned, TTL-expired, or over-quota /media/<hash>.<ext> files."""
         media_dir = self.db.path.parent / "media"
         if not media_dir.is_dir():
             return 0
         now = time.time()
-        candidates: list[os.DirEntry[str]] = []
+        if ttl_seconds is None:
+            try:
+                ttl_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_TTL_SECONDS", "86400")))
+            except ValueError:
+                ttl_seconds = 86400.0
+        if burn_after_read_seconds is None:
+            try:
+                burn_after_read_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_BURN_AFTER_READ_SECONDS", "600")))
+            except ValueError:
+                burn_after_read_seconds = 600.0
+        if max_mb is None:
+            try:
+                max_mb = max(0.0, float(os.getenv("POSTER_MEDIA_MAX_MB", "200")))
+            except ValueError:
+                max_mb = 200.0
+
+        entries: list[tuple[os.DirEntry[str], float, int]] = []
         try:
             with os.scandir(media_dir) as it:
                 for entry in it:
                     if not entry.is_file() or ".tmp." in entry.name:
                         continue
                     try:
-                        if now - entry.stat().st_mtime >= min_age_seconds:
-                            candidates.append(entry)
+                        st = entry.stat()
+                        entries.append((entry, float(st.st_mtime), int(st.st_size)))
                     except OSError:
                         continue
         except OSError:
             return 0
-        if not candidates:
+        if not entries:
             return 0
 
         referenced: set[str] = set()
+        protected: set[str] = set()
+        read_burn_ready: set[str] = set()
+        read_blocked: set[str] = set()
         with self.db.tx(write=False) as conn:
-            for r in conn.execute("SELECT icon, image, images_json, body, blocks_json FROM messages"):
-                for col_val in r:
+            for r in conn.execute("SELECT id, is_read, pinned, starred, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
+                mid = int(r["id"])
+                is_prot = bool(r["pinned"]) or bool(r["starred"])
+                is_unread = not bool(r["is_read"])
+                grace_start = self._read_grace.get(mid)
+                in_read_grace = (grace_start is not None) and ((now - grace_start) < burn_after_read_seconds)
+                found: set[str] = set()
+                for col_val in (r["icon"], r["image"], r["images_json"], r["body"], r["blocks_json"]):
                     if col_val:
-                        referenced.update(_MEDIA_REF_RE.findall(str(col_val)))
+                        found.update(_MEDIA_REF_RE.findall(str(col_val)))
+                for fname in found:
+                    referenced.add(fname)
+                    if is_prot:
+                        protected.add(fname)
+                    if is_unread or in_read_grace:
+                        read_blocked.add(fname)
+                    else:
+                        read_burn_ready.add(fname)
             for sr in conn.execute("SELECT payload_json FROM scheduled_pushes WHERE status IN ('pending', 'processing')"):
                 if sr[0]:
-                    referenced.update(_MEDIA_REF_RE.findall(str(sr[0])))
+                    for fname in _MEDIA_REF_RE.findall(str(sr[0])):
+                        referenced.add(fname)
+                        protected.add(fname)
+
+        if len(self._read_grace) > 512:
+            self._read_grace = {k: v for k, v in self._read_grace.items() if (now - v) < 3600}
 
         removed = 0
-        for entry in candidates:
-            if entry.name not in referenced:
+        survivors: list[tuple[os.DirEntry[str], float, int]] = []
+        for entry, mtime, fsize in entries:
+            age = now - mtime
+            if age < min_age_seconds:
+                survivors.append((entry, mtime, fsize))
+                continue
+            fname = entry.name
+            should_delete = False
+            if fname not in referenced:
+                should_delete = True
+            elif fname not in protected:
+                if ttl_seconds > 0 and age >= ttl_seconds:
+                    should_delete = True
+                elif (
+                    burn_after_read_seconds > 0
+                    and fname in read_burn_ready
+                    and fname not in read_blocked
+                    and age >= burn_after_read_seconds
+                ):
+                    should_delete = True
+
+            if should_delete:
                 try:
                     os.unlink(entry.path)
                     removed += 1
+                    continue
                 except OSError:
                     pass
+            survivors.append((entry, mtime, fsize))
+
+        if max_mb > 0 and survivors:
+            max_bytes = int(max_mb * 1024 * 1024)
+            total_bytes = sum(sz for _, _, sz in survivors)
+            if total_bytes > max_bytes:
+                evictable = sorted(
+                    [(e, mt, sz) for (e, mt, sz) in survivors if e.name not in protected and (now - mt) >= min_age_seconds],
+                    key=lambda x: x[1],
+                )
+                for entry, _, fsize in evictable:
+                    if total_bytes <= max_bytes:
+                        break
+                    try:
+                        os.unlink(entry.path)
+                        total_bytes -= fsize
+                        removed += 1
+                    except OSError:
+                        pass
         return removed
 
     def _delete_message_rows(self, conn, rows) -> int:

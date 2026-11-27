@@ -1,7 +1,7 @@
 /* Poster Service Worker — Instant Stale-While-Revalidate App Shell + Native Web Push + Deep Link + Badge Sync */
-const CACHE_NAME = 'poster-shell-v9';
+const CACHE_NAME = 'poster-shell-v10';
 const MEDIA_CACHE_NAME = 'poster-media-v1';
-const MAX_MEDIA_CACHE_ITEMS = 60;
+const MAX_MEDIA_CACHE_ITEMS = 500;
 const SHELL_URLS = ['/'];
 
 self.addEventListener('install', (event) => {
@@ -37,6 +37,28 @@ async function putAndTrimMediaCache(req, resp) {
       const drop = keys.slice(0, keys.length - MAX_MEDIA_CACHE_ITEMS);
       await Promise.all(drop.map((k) => cache.delete(k)));
     }
+  } catch (_) {}
+}
+
+async function precacheMediaUrls(urls) {
+  if (!Array.isArray(urls) || !urls.length) return;
+  try {
+    const cache = await caches.open(MEDIA_CACHE_NAME);
+    const localUrls = Array.from(
+      new Set(urls.filter((u) => typeof u === 'string' && u.startsWith('/media/')))
+    ).slice(0, 16);
+    await Promise.all(
+      localUrls.map(async (path) => {
+        try {
+          const hit = await cache.match(path);
+          if (hit) return;
+          const resp = await fetch(path, { credentials: 'same-origin' });
+          if (resp && resp.ok && resp.status === 200) {
+            await putAndTrimMediaCache(new Request(path), resp.clone());
+          }
+        } catch (_) {}
+      })
+    );
   } catch (_) {}
 }
 
@@ -118,11 +140,12 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/media/')) {
     event.respondWith(
       caches.open(MEDIA_CACHE_NAME).then(async (cache) => {
-        const hit = await cache.match(req);
+        const cacheKey = new Request(url.pathname);
+        const hit = (await cache.match(cacheKey)) || (await cache.match(req));
         if (hit) return hit;
         const resp = await fetch(req);
-        if (resp && resp.ok) {
-          putAndTrimMediaCache(req, resp.clone());
+        if (resp && resp.ok && resp.status === 200) {
+          putAndTrimMediaCache(cacheKey, resp.clone());
         }
         return resp;
       })
@@ -211,6 +234,16 @@ self.addEventListener('push', (event) => {
 
   const tasks = [self.registration.showNotification(title, options)];
 
+  if (!data.privacy) {
+    const pushMedia = [
+      ...(Array.isArray(data.media_urls) ? data.media_urls : []),
+      ...(data.image ? [data.image] : []),
+    ];
+    if (pushMedia.length) {
+      tasks.push(precacheMediaUrls(pushMedia));
+    }
+  }
+
   if (typeof data.badge === 'number') {
     const badgeApi = self.navigator && typeof self.navigator.setAppBadge === 'function'
       ? self.navigator
@@ -269,5 +302,7 @@ self.addEventListener('message', (event) => {
     if (badgeApi) {
       (msg.count > 0 ? badgeApi.setAppBadge(msg.count) : badgeApi.clearAppBadge()).catch(() => {});
     }
+  } else if (msg.type === 'CACHE_MEDIA' && Array.isArray(msg.urls)) {
+    event.waitUntil(precacheMediaUrls(msg.urls));
   }
 });
