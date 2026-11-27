@@ -168,6 +168,7 @@
             </div>
             <div class="preset-row" id="builder-presets">
               <button type="button" class="pill-btn sm" data-preset="rich">富文本 Markdown</button>
+              <button type="button" class="pill-btn sm" data-preset="html_card">HTML 图文卡</button>
               <button type="button" class="pill-btn sm" data-preset="bilingual">双语推文卡</button>
               <button type="button" class="pill-btn sm" data-preset="live_init">实时指标卡</button>
               <button type="button" class="pill-btn sm" data-preset="live_patch">原地静默刷新</button>
@@ -229,8 +230,12 @@
                 <input type="url" id="b-icon" class="poster-input" placeholder="https://.../icon.png">
               </div>
               <div class="field">
-                <label class="field-label" for="b-image">大图预览 URL (image)</label>
-                <input type="url" id="b-image" class="poster-input" placeholder="https://.../cover.jpg">
+                <label class="field-label" for="b-image">配图 URL (image · 支持粘贴截图)</label>
+                <div class="form-row-inline">
+                  <input type="text" id="b-image" class="poster-input" placeholder="https://... 或 /media/...（可直接粘贴图片）">
+                  <button type="button" class="pill-btn sm" id="btn-upload-image" title="上传本地图片到内置图床">上传</button>
+                  <input type="file" id="b-image-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+                </div>
               </div>
               <div class="field">
                 <label class="field-label" for="b-ttl">阅后即焚 TTL（秒，0=永久）</label>
@@ -356,7 +361,11 @@
           <span id="detail-live-pill" class="tag success" hidden>LIVE</span>
           <span id="detail-time" class="muted-hint tabular"></span>
         </div>
-        <button type="button" class="modal-close" data-close-modal="msg-detail-modal" aria-label="关闭">×</button>
+        <div class="detail-head-nav">
+          <button type="button" class="pill-btn sm icon-nav-btn" id="btn-detail-prev" title="上一条 (K)" aria-label="上一条">‹</button>
+          <button type="button" class="pill-btn sm icon-nav-btn" id="btn-detail-next" title="下一条 (J)" aria-label="下一条">›</button>
+          <button type="button" class="modal-close" data-close-modal="msg-detail-modal" aria-label="关闭">×</button>
+        </div>
       </div>
       <div class="modal-body" id="detail-body">
         <h2 id="detail-title" class="detail-title"></h2>
@@ -447,11 +456,14 @@
     </div>
   </div>
 
-  <!-- Modal 3: Image Lightbox -->
+  <!-- Modal 3: Multi-Image Zoomable Lightbox -->
   <div id="lightbox-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-label="图片预览">
-    <div class="lightbox-inner">
+    <div class="lightbox-inner" id="lightbox-stage">
+      <button type="button" class="lightbox-nav prev" id="lightbox-prev" hidden aria-label="上一张">‹</button>
+      <img id="lightbox-img" class="lightbox-img" alt="大图预览" draggable="false">
+      <button type="button" class="lightbox-nav next" id="lightbox-next" hidden aria-label="下一张">›</button>
       <button type="button" class="lightbox-close" data-close-modal="lightbox-modal" aria-label="关闭预览">×</button>
-      <img id="lightbox-img" class="lightbox-img" alt="大图预览">
+      <div id="lightbox-caption" class="lightbox-caption" hidden></div>
     </div>
   </div>
 

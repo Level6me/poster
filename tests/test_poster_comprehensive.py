@@ -1162,6 +1162,108 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         cap_search = self.svc.list_messages(query="架构总览图")
         self.assertEqual(cap_search["total"], 1)
 
+    def test_lite_block_slimming_server_threads_keepalive_retract_push_and_media_gc(self) -> None:
+        captured_pushes: list[dict] = []
+
+        def fake_sender(**kwargs):
+            captured_pushes.append(kwargs)
+            return {"ok": True, "status": 201, "gone": False, "error": ""}
+
+        self.svc._send_web_push = fake_sender
+        self.svc.register_device(
+            {
+                "name": "TestPhone",
+                "endpoint": "https://fcm.googleapis.com/fcm/send/dev-1",
+                "p256dh": "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U",
+                "auth": "UUQM146f1860-2_139481A",
+            }
+        )
+
+        # 1. lite=1 strips heavy html/markdown blocks while keeping up to 3 metrics + progress
+        m_heavy = self.svc.push(
+            {
+                "channel": "ops",
+                "card_key": "alert-99",
+                "thread": "DB集群",
+                "title": "节点告警 #1",
+                "metrics": [{"key": f"k{i}", "label": f"L{i}", "value": str(i)} for i in range(5)],
+                "progress": {"label": "恢复进度", "percent": 40},
+                "html": "<section><p>" + ("重型HTML内容" * 500) + "</p></section>",
+            },
+            sync_delivery=True,
+        )["message"]
+        self.svc.push(
+            {"channel": "ops", "thread": "DB集群", "title": "节点告警 #2", "body": "主从延迟恢复"},
+            sync_delivery=True,
+        )
+
+        lite_list = self.svc.list_messages(channel="ops", lite=True)
+        self.assertEqual(lite_list["total"], 2)
+        heavy_lite = next(x for x in lite_list["items"] if x["id"] == m_heavy["id"])
+        self.assertTrue(heavy_lite["lite"])
+        self.assertEqual([b["type"] for b in heavy_lite["blocks"]], ["metrics", "progress"])
+        self.assertEqual(len(heavy_lite["blocks"][0]["items"]), 3)
+        full_msg = self.svc.get_message(m_heavy["id"])
+        self.assertTrue(any(b["type"] == "html" for b in full_msg["blocks"]))
+
+        # 2. Server-side cross-page thread aggregation (/api/app/threads & list_threads)
+        threads_res = self.svc.list_threads(channel="ops")
+        self.assertEqual(threads_res["total"], 1)
+        grp = threads_res["items"][0]
+        self.assertTrue(grp["is_thread"])
+        self.assertEqual(grp["thread"], "DB集群")
+        self.assertEqual(grp["count"], 2)
+        self.assertEqual(grp["unread"], 2)
+
+        # 3. Retract push sends silent lockscreen notification close payload (delete=True, tag=card_key)
+        captured_pushes.clear()
+        self.svc.push({"delete": True, "id": "alert-99"}, sync_delivery=True)
+        self.assertEqual(len(captured_pushes), 1)
+        self.assertTrue(captured_pushes[0]["payload"]["delete"])
+        self.assertEqual(captured_pushes[0]["payload"]["tag"], "alert-99")
+
+        # 4. HTTP/1.1 Keep-Alive reuses single TCP socket across multiple requests
+        import http.client
+
+        hc = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        hc.request("GET", "/health")
+        r1 = hc.getresponse()
+        r1.read()
+        sock1_fd = hc.sock.fileno() if hc.sock else -1
+        self.assertEqual(r1.status, 200)
+        self.assertIn("keep-alive", (r1.getheader("Connection") or "").lower())
+        hc.request("GET", "/api/v1/schema")
+        r2 = hc.getresponse()
+        r2.read()
+        sock2_fd = hc.sock.fileno() if hc.sock else -2
+        self.assertEqual(r2.status, 200)
+        self.assertEqual(sock1_fd, sock2_fd)
+        hc.close()
+
+        # 5. Orphan media GC deletes unreferenced old files while preserving referenced ones
+        st, _, raw_u1 = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=self.png_bytes,
+            headers={"Authorization": f"Bearer {self.push_key}", "Content-Type": "image/png"},
+        )
+        self.assertEqual(st, 200)
+        ref_url = json.loads(raw_u1.decode("utf-8"))["url"]
+        self.svc.push({"title": "引用图片", "image": ref_url}, sync_delivery=True)
+
+        media_dir = self.db_path.parent / "media"
+        orphan_file = media_dir / ("f" * 32 + ".png")
+        orphan_file.write_bytes(self.png_bytes)
+        old_ts = time.time() - 600
+        os.utime(orphan_file, (old_ts, old_ts))
+        ref_file = media_dir / ref_url.split("/")[-1]
+        os.utime(ref_file, (old_ts, old_ts))
+
+        removed = self.svc.gc_orphan_media(min_age_seconds=300.0)
+        self.assertEqual(removed, 1)
+        self.assertFalse(orphan_file.exists())
+        self.assertTrue(ref_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

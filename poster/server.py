@@ -142,13 +142,23 @@ class PosterHTTPServer(ThreadingHTTPServer):
         self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
         self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
         self._req_sem = threading.BoundedSemaphore(max(8, max_concurrent_requests))
+        self._req_local = threading.local()
         super().__init__(server_address, PosterHandler)
 
     def process_request_thread(self, request, client_address) -> None:
+        released = [False]
+
+        def release_once() -> None:
+            if not released[0]:
+                released[0] = True
+                self._req_sem.release()
+
+        self._req_local.release_sem = release_once
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._req_sem.release()
+            self._req_local.release_sem = None
+            release_once()
 
     def process_request(self, request, client_address) -> None:
         if not self._req_sem.acquire(timeout=5.0):
@@ -172,8 +182,8 @@ class PosterHTTPServer(ThreadingHTTPServer):
 
 class PosterHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Poster/1.0"
-    timeout = 30
+    server_version = "Poster/1.1"
+    timeout = 15
 
     _STATIC_MAP: dict[str, tuple[str, str, bool]] = {
         "/assets/aui.bundle.css": ("assets/aui.bundle.css", "text/css; charset=utf-8", True),
@@ -223,6 +233,16 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _accepts_gzip(self) -> bool:
         return "gzip" in self.headers.get("Accept-Encoding", "").lower()
 
+    def _send_connection_headers(self) -> None:
+        conn_hdr = self.headers.get("Connection", "").strip().lower()
+        if self.request_version >= "HTTP/1.1" and "close" not in conn_hdr:
+            self.close_connection = False
+            self.send_header("Connection", "keep-alive")
+            self.send_header("Keep-Alive", "timeout=15, max=100")
+        else:
+            self.close_connection = True
+            self.send_header("Connection", "close")
+
     def _safe_dispatch(self, fn: Callable[[], None]) -> None:
         self._response_started = False
         try:
@@ -252,7 +272,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.send_header("Content-Length", str(len(wire)))
-        self.send_header("Connection", "close")
+        self._send_connection_headers()
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(wire)
@@ -383,7 +403,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", cc)
                     self.send_header("Vary", "Accept-Encoding")
-                    self.send_header("Connection", "close")
+                    self._send_connection_headers()
                     self.end_headers()
                     return True
                 use_gz = len(raw) >= 512 and self._accepts_gzip()
@@ -399,7 +419,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if use_gz:
                     self.send_header("Content-Encoding", "gzip")
                 self.send_header("Content-Length", str(len(wire)))
-                self.send_header("Connection", "close")
+                self._send_connection_headers()
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(wire)
@@ -416,7 +436,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Vary", "Accept-Encoding")
-                    self.send_header("Connection", "close")
+                    self._send_connection_headers()
                     self.end_headers()
                     return True
                 use_gz = self._accepts_gzip()
@@ -438,7 +458,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if use_gz:
                     self.send_header("Content-Encoding", "gzip")
                 self.send_header("Content-Length", str(len(wire)))
-                self.send_header("Connection", "close")
+                self._send_connection_headers()
                 self.end_headers()
                 if not head_only:
                     self.wfile.write(wire)
@@ -497,7 +517,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.send_response(304)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-            self.send_header("Connection", "close")
+            self._send_connection_headers()
             self.end_headers()
             return True
         self.send_response(200)
@@ -506,7 +526,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "public, max-age=31536000, immutable")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
+        self._send_connection_headers()
         self.end_headers()
         if not head_only:
             self.wfile.write(raw)
@@ -609,6 +629,12 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not self._is_app_authed():
             self._respond_json(401, {"error": "unauthorized"})
             return
+        # Release short-request concurrency slot; SSE connections are bounded separately by SSEHub
+        req_local = getattr(self.server, "_req_local", None)
+        rel = getattr(req_local, "release_sem", None) if req_local is not None else None
+        if callable(rel):
+            rel()
+        self.close_connection = True
         try:
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:
@@ -808,6 +834,24 @@ class PosterHandler(BaseHTTPRequestHandler):
                     limit=limit_val,
                     offset=offset_val,
                     lite=str(q.get("lite") or "") in {"1", "true"},
+                )
+                self._respond_json(200, res)
+                return
+            if path == "/api/app/threads":
+                try:
+                    limit_val = int(q.get("limit") or 30)
+                    offset_val = int(q.get("offset") or 0)
+                except (ValueError, TypeError):
+                    self._respond_json(400, {"error": "validation_error", "message": "limit/offset 须为整数"})
+                    return
+                res = self.svc.list_threads(
+                    channel=str(q.get("channel") or ""),
+                    tag=str(q.get("tag") or ""),
+                    unread_only=str(q.get("unread") or "") in {"1", "true"},
+                    starred_only=str(q.get("starred") or "") in {"1", "true"},
+                    query=str(q.get("q") or ""),
+                    limit=limit_val,
+                    offset=offset_val,
                 )
                 self._respond_json(200, res)
                 return

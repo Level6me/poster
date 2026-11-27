@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
+import queue
 import re
+import ssl
 import struct
 import threading
 import time
@@ -14,6 +17,17 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+
+try:
+    import httpx as _httpx
+except ImportError:
+    _httpx = None  # type: ignore[assignment]
+
+try:
+    import h2 as _h2  # noqa: F401
+    _HAS_HTTP2 = True
+except ImportError:
+    _HAS_HTTP2 = False
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -40,6 +54,109 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_HTTP_CLIENT_LOCK = threading.Lock()
+_HTTPX_CLIENT: Any = None
+_SSL_CTX = ssl.create_default_context()
+_STDLIB_CONN_POOLS: dict[tuple[str, str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
+
+
+def _get_httpx_client() -> Any:
+    global _HTTPX_CLIENT
+    if _httpx is None:
+        return None
+    with _HTTP_CLIENT_LOCK:
+        if _HTTPX_CLIENT is None:
+            _HTTPX_CLIENT = _httpx.Client(
+                http2=_HAS_HTTP2,
+                follow_redirects=False,
+                limits=_httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=120.0,
+                ),
+            )
+        return _HTTPX_CLIENT
+
+
+def _post_push_pooled(endpoint: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+    """Deliver encrypted Web Push via HTTP/2 multiplexing (httpx) or TLS Keep-Alive pool."""
+    client = _get_httpx_client()
+    if client is not None:
+        try:
+            resp = client.post(endpoint, content=data, headers=headers, timeout=timeout)
+            status = int(resp.status_code)
+            if 200 <= status < 300:
+                return {"ok": True, "status": status, "gone": False, "error": ""}
+            if 300 <= status < 400:
+                return {"ok": False, "status": status, "gone": False, "error": f"HTTP {status}: Redirect blocked"}
+            snippet = (resp.text or "")[:300].strip()
+            return {
+                "ok": False,
+                "status": status,
+                "gone": status in (404, 410),
+                "error": f"HTTP {status}: {snippet or resp.reason_phrase}",
+            }
+        except Exception as exc:
+            return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    # Fallback: thread-safe stdlib TLS Keep-Alive connection pool
+    parsed = urllib.parse.urlsplit(endpoint)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    pool_key = (scheme, host, port)
+
+    with _HTTP_CLIENT_LOCK:
+        q = _STDLIB_CONN_POOLS.setdefault(pool_key, queue.LifoQueue(maxsize=8))
+
+    for attempt in range(2):
+        conn: http.client.HTTPConnection | None = None
+        reused = False
+        try:
+            conn = q.get_nowait()
+            reused = True
+        except queue.Empty:
+            conn = (
+                http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
+                if scheme == "https"
+                else http.client.HTTPConnection(host, port, timeout=timeout)
+            )
+        try:
+            conn.timeout = timeout
+            req_headers = dict(headers)
+            req_headers.setdefault("Connection", "keep-alive")
+            conn.request("POST", path, body=data, headers=req_headers)
+            resp = conn.getresponse()
+            body_raw = resp.read(512)
+            status = int(resp.status)
+            if not resp.will_close:
+                try:
+                    q.put_nowait(conn)
+                    conn = None
+                except queue.Full:
+                    pass
+            if 200 <= status < 300:
+                return {"ok": True, "status": status, "gone": False, "error": ""}
+            if 300 <= status < 400:
+                return {"ok": False, "status": status, "gone": False, "error": f"HTTP {status}: Redirect blocked"}
+            snippet = body_raw.decode("utf-8", errors="ignore")[:300].strip()
+            return {
+                "ok": False,
+                "status": status,
+                "gone": status in (404, 410),
+                "error": f"HTTP {status}: {snippet or resp.reason}",
+            }
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if reused and attempt == 0:
+                continue
+            return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
+    return {"ok": False, "status": 0, "gone": False, "error": "Connection retry exhausted"}
 
 
 def b64url_encode(data: bytes) -> str:
@@ -341,22 +458,4 @@ def send_web_push(
     if safe_topic:
         headers["Topic"] = safe_topic
 
-    req = urllib.request.Request(endpoint, data=encrypted, headers=headers, method="POST")
-    try:
-        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 201)
-            return {"ok": True, "status": status, "gone": False, "error": ""}
-    except urllib.error.HTTPError as exc:
-        body_snippet = ""
-        try:
-            body_snippet = exc.read(300).decode("utf-8", errors="ignore").strip()
-        except Exception as read_exc:
-            logger.debug("Failed to read HTTPError body from %s: %s", endpoint, read_exc)
-        return {
-            "ok": False,
-            "status": exc.code,
-            "gone": exc.code in (404, 410),
-            "error": f"HTTP {exc.code}: {body_snippet or exc.reason}",
-        }
-    except Exception as exc:
-        return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
+    return _post_push_pooled(endpoint, encrypted, headers, timeout)

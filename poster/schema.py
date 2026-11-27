@@ -1371,6 +1371,23 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
 def build_web_push_payload(msg: dict[str, Any], *, channel_name: str = "") -> dict[str, Any]:
     """Format a standardized, APNs/FCM-safe Web Push notification payload."""
     channel_id = str(msg.get("channel") or "default")
+    if msg.get("delete"):
+        msg_id = msg.get("id", 0)
+        ck = str(msg.get("card_key") or "")
+        return {
+            "schema_version": PUSH_SCHEMA_VERSION,
+            "delete": True,
+            "id": msg_id,
+            "card_key": ck,
+            "tag": ck or f"poster-{msg_id}",
+            "channel": channel_id,
+            "badge": msg.get("badge"),
+            "title": "",
+            "subtitle": "",
+            "body": "",
+            "url": "/",
+            "level": "passive",
+        }
     privacy = bool(msg.get("privacy"))
 
     if privacy:

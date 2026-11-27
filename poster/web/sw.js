@@ -1,5 +1,7 @@
 /* Poster Service Worker — Instant Stale-While-Revalidate App Shell + Native Web Push + Deep Link + Badge Sync */
-const CACHE_NAME = 'poster-shell-v8';
+const CACHE_NAME = 'poster-shell-v9';
+const MEDIA_CACHE_NAME = 'poster-media-v1';
+const MAX_MEDIA_CACHE_ITEMS = 60;
 const SHELL_URLS = ['/'];
 
 self.addEventListener('install', (event) => {
@@ -16,11 +18,27 @@ self.addEventListener('activate', (event) => {
     caches
       .keys()
       .then((keys) =>
-        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME && k !== MEDIA_CACHE_NAME)
+            .map((k) => caches.delete(k))
+        )
       )
       .then(() => self.clients.claim())
   );
 });
+
+async function putAndTrimMediaCache(req, resp) {
+  try {
+    const cache = await caches.open(MEDIA_CACHE_NAME);
+    await cache.put(req, resp);
+    const keys = await cache.keys();
+    if (keys.length > MAX_MEDIA_CACHE_ITEMS) {
+      const drop = keys.slice(0, keys.length - MAX_MEDIA_CACHE_ITEMS);
+      await Promise.all(drop.map((k) => cache.delete(k)));
+    }
+  } catch (_) {}
+}
 
 async function putAndPruneVersionedAsset(cache, req, resp) {
   await cache.put(req, resp);
@@ -97,6 +115,21 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (url.pathname.startsWith('/media/')) {
+    event.respondWith(
+      caches.open(MEDIA_CACHE_NAME).then(async (cache) => {
+        const hit = await cache.match(req);
+        if (hit) return hit;
+        const resp = await fetch(req);
+        if (resp && resp.ok) {
+          putAndTrimMediaCache(req, resp.clone());
+        }
+        return resp;
+      })
+    );
+    return;
+  }
+
   if (url.pathname.startsWith('/assets/') || url.pathname === '/manifest.webmanifest') {
     event.respondWith(
       caches.match(req).then((cached) => {
@@ -122,6 +155,38 @@ self.addEventListener('push', (event) => {
     data = event.data ? event.data.json() : {};
   } catch (_) {
     data = { title: 'Poster', body: event.data ? event.data.text() : '' };
+  }
+
+  const syncBadgeTask = () => {
+    if (typeof data.badge !== 'number') return Promise.resolve();
+    const badgeApi = self.navigator && typeof self.navigator.setAppBadge === 'function'
+      ? self.navigator
+      : (self.registration && typeof self.registration.setAppBadge === 'function' ? self.registration : null);
+    if (!badgeApi) return Promise.resolve();
+    return (data.badge > 0 ? badgeApi.setAppBadge(data.badge) : badgeApi.clearAppBadge()).catch(() => {});
+  };
+
+  // Silent lock-screen retraction when message is retracted or deleted
+  if (data.delete) {
+    const retractTag = data.tag || (data.card_key ? data.card_key : (data.id ? `poster-${data.id}` : ''));
+    const retractTasks = [syncBadgeTask()];
+    if (retractTag && self.registration && typeof self.registration.getNotifications === 'function') {
+      retractTasks.push(
+        self.registration
+          .getNotifications({ tag: retractTag })
+          .then((list) => Promise.all((list || []).map((n) => n.close())))
+          .catch(() => {})
+      );
+    }
+    retractTasks.push(
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+        for (const client of clients) {
+          client.postMessage({ type: 'PUSH_RETRACTED', payload: data });
+        }
+      })
+    );
+    event.waitUntil(Promise.all(retractTasks));
+    return;
   }
 
   const title = data.title || 'Poster 新消息';

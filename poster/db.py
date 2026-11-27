@@ -193,23 +193,47 @@ class PosterDB:
             finally:
                 self._release_conn(conn)
 
+    def _supports_contentless_delete_fts(self, conn: sqlite3.Connection) -> bool:
+        try:
+            conn.execute(
+                "CREATE VIRTUAL TABLE temp._poster_fts_probe USING fts5("
+                "c, content='', contentless_delete=1, tokenize='trigram')"
+            )
+            conn.execute("DROP TABLE temp._poster_fts_probe")
+            return True
+        except sqlite3.Error:
+            return False
+
     def _ensure_fts_trigram(self, conn: sqlite3.Connection) -> None:
+        can_slim = self._supports_contentless_delete_fts(conn)
         row = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'"
         ).fetchone()
-        if row and "trigram" in str(row["sql"] or "").lower():
+        sql_lower = str(row["sql"] or "").lower() if row else ""
+        if row and "trigram" in sql_lower and (not can_slim or "contentless_delete" in sql_lower):
             return
-        if row:
+        had_existing = bool(row)
+        if had_existing:
             conn.execute("DROP TABLE IF EXISTS messages_fts")
-        conn.execute(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                title, subtitle, summary, body, tags, thread,
-                tokenize='trigram'
+        if can_slim:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    title, subtitle, summary, body, tags, thread,
+                    content='', contentless_delete=1, tokenize='trigram'
+                )
+                """
             )
-            """
-        )
-        if row:
+        else:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    title, subtitle, summary, body, tags, thread,
+                    tokenize='trigram'
+                )
+                """
+            )
+        if had_existing:
             existing = conn.execute("SELECT * FROM messages").fetchall()
             for r in existing:
                 self.sync_fts(conn, int(r["id"]), self.row_to_message(r))
@@ -326,6 +350,15 @@ class PosterDB:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(channel_id, thread, updated_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_inbox_sort ON messages(pinned DESC, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_ch_inbox_sort ON messages(channel_id, pinned DESC, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_unread_count ON messages(is_read, kind, expires_at)"
             )
             conn.execute(
                 """

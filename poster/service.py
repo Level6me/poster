@@ -65,18 +65,52 @@ logger = logging.getLogger(__name__)
 
 _MAX_BODY_CHARS = LIMITS["body"]
 _KEY_LAST_USED_FLUSH_INTERVAL = 60.0
+_DNS_CACHE_TTL = 300.0
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_SAFE_HOST_CACHE: dict[tuple[str, int], float] = {}
+_MEDIA_REF_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif))")
+
+
+def _slim_blocks_for_list(blocks: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], bool]:
+    """Project only lightweight preview blocks (up to 3 metrics + 1 progress) for lite=1 list responses."""
+    if not blocks:
+        return [], False
+    slim: list[dict[str, Any]] = []
+    truncated = False
+    has_metrics = False
+    has_progress = False
+    for blk in blocks:
+        btype = blk.get("type")
+        if btype == "metrics" and not has_metrics and isinstance(blk.get("items"), list):
+            items = blk["items"]
+            if len(items) > 3:
+                truncated = True
+            slim.append({"type": "metrics", "items": items[:3]})
+            has_metrics = True
+        elif btype == "progress" and not has_progress:
+            slim.append(blk)
+            has_progress = True
+        else:
+            truncated = True
+    return slim, truncated
 
 
 def _validate_outbound_url(url: Any) -> str:
-    """Strict outbound SSRF check (syntax + DNS resolution against private/loopback ranges)."""
+    """Strict outbound SSRF check (syntax + cached DNS resolution against private/loopback ranges)."""
     safe = _safe_http_url(url)
     if not safe:
         raise ValueError("仅允许公网 http/https 回调地址")
     if _allow_private_outbound():
         return safe
     parsed = urllib.parse.urlsplit(safe)
-    host = (parsed.hostname or "").strip()
+    host = (parsed.hostname or "").strip().lower()
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    cache_key = (host, port)
+    now_mono = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        exp = _DNS_SAFE_HOST_CACHE.get(cache_key)
+        if exp is not None and now_mono < exp:
+            return safe
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -89,6 +123,10 @@ def _validate_outbound_url(url: Any) -> str:
         except ValueError as exc:
             if "禁止请求" in str(exc):
                 raise
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_SAFE_HOST_CACHE) >= 512:
+            _DNS_SAFE_HOST_CACHE.clear()
+        _DNS_SAFE_HOST_CACHE[cache_key] = now_mono + _DNS_CACHE_TTL
     return safe
 
 
@@ -134,7 +172,7 @@ def _extract_numeric(val: Any) -> float | None:
 
 
 class SSEHub:
-    def __init__(self, max_subscribers: int = 24):
+    def __init__(self, max_subscribers: int = 64):
         self._lock = threading.Lock()
         self._subs: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
         self._max = max_subscribers
@@ -199,6 +237,7 @@ class PosterService:
         self._stop = threading.Event()
         self._bg_cond = threading.Condition()
         self._bg_gen = 0
+        self._last_media_gc = 0.0
         self._bg_thread: threading.Thread | None = None
 
         self._recover_stuck_scheduled_pushes()
@@ -381,7 +420,7 @@ class PosterService:
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
         if retention > 0:
             self._wake_bg()
-        self.hub.publish("channel_update", {"channel": row})
+        self.hub.publish("channel_update", {"channel": row, "channels": self.list_channels()})
         return row
 
     def delete_channel(self, channel_id: str) -> bool:
@@ -393,7 +432,10 @@ class PosterService:
             deleted = cur.rowcount > 0
             unread = self.unread_count(conn) if deleted else -1
         if deleted:
-            self.hub.publish("channel_update", {"deleted": channel_id, "fallback": "default", "unread": unread})
+            self.hub.publish(
+                "channel_update",
+                {"deleted": channel_id, "fallback": "default", "unread": unread, "channels": self.list_channels()},
+            )
         return deleted
 
     # ---------- Devices (Web Push Subscriptions) ----------
@@ -551,7 +593,11 @@ class PosterService:
         if p["delete"]:
             if not p["card_key"]:
                 raise ValueError("撤回通知需要提供 id 或 collapse_key")
-            deleted = self.delete_by_key_or_id(p["card_key"], channel_scope=channel_scope)
+            deleted = self.delete_by_key_or_id(
+                p["card_key"],
+                channel_scope=channel_scope,
+                sync_delivery=sync_delivery,
+            )
             return {"ok": True, "deleted": deleted, "card_key": p["card_key"]}
 
         # Delayed / Scheduled Push (preserve channel_scope & source in envelope)
@@ -741,7 +787,7 @@ class PosterService:
         if expires_at > 0 or ch.get("retention_days", 0) > 0:
             self._wake_bg()
 
-        self.hub.publish(event_name, {"message": msg, "unread": unread})
+        self.hub.publish(event_name, {"message": msg, "unread": unread, "channels": self.list_channels()})
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
         if should_notify:
@@ -994,7 +1040,7 @@ class PosterService:
 
         self.hub.publish(
             "card_patch",
-            {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread},
+            {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread, "channels": self.list_channels()},
         )
         effective_level = _normalize_level(
             raw_patch.get("level"),
@@ -1034,25 +1080,47 @@ class PosterService:
             "delivery": delivery,
         }
 
-    def delete_by_key_or_id(self, identifier: str, *, channel_scope: str = "") -> bool:
+    def delete_by_key_or_id(
+        self,
+        identifier: str,
+        *,
+        channel_scope: str = "",
+        sync_delivery: bool = False,
+    ) -> bool:
         with self.db.tx(write=True) as conn:
             row = None
             if identifier.isdigit():
-                row = conn.execute("SELECT id, card_key, channel_id FROM messages WHERE id=?", (int(identifier),)).fetchone()
+                row = conn.execute("SELECT id, card_key, channel_id, kind FROM messages WHERE id=?", (int(identifier),)).fetchone()
             if row is None:
-                row = conn.execute("SELECT id, card_key, channel_id FROM messages WHERE card_key=?", (identifier,)).fetchone()
+                row = conn.execute("SELECT id, card_key, channel_id, kind FROM messages WHERE card_key=?", (identifier,)).fetchone()
             if not row:
                 return False
             if channel_scope and row["channel_id"] != channel_scope:
                 raise PermissionError("密钥无权删除其他频道的消息或卡片")
-            msg_id = row["id"]
-            ck = row["card_key"] or ""
+            msg_id = int(row["id"])
+            ck = str(row["card_key"] or "")
+            ch_id = str(row["channel_id"] or "default")
+            kind_val = str(row["kind"] or "message")
             conn.execute("DELETE FROM messages WHERE id=?", (msg_id,))
             conn.execute("DELETE FROM messages_fts WHERE rowid=?", (msg_id,))
             if ck:
                 conn.execute("DELETE FROM card_history WHERE card_key=?", (ck,))
             unread = self.unread_count(conn)
-        self.hub.publish("message_delete", {"id": msg_id, "card_key": ck, "unread": unread})
+        self.hub.publish(
+            "message_delete",
+            {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels()},
+        )
+        # Dispatch silent Web Push retraction so mobile/desktop lockscreen notification closes automatically
+        if kind_val == "message" or ck:
+            retract_msg = {
+                "id": msg_id,
+                "card_key": ck,
+                "channel": ch_id,
+                "delete": True,
+                "badge": unread,
+                "level": "passive",
+            }
+            self._dispatch_push_async(retract_msg, [], False, sync_delivery=sync_delivery)
         return True
 
     # ---------- Queries & Client Mutations ----------
@@ -1127,14 +1195,19 @@ class PosterService:
             else "*"
         )
         with self.db.tx(write=False) as conn:
-            total = int(conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params).fetchone()[0])
             rows = conn.execute(
                 f"SELECT {select_cols} FROM messages WHERE {where_sql} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
+            if offset == 0 and len(rows) < limit:
+                total = len(rows)
+            else:
+                total = int(conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params).fetchone()[0])
             items = [self.db.row_to_message(r) for r in rows]
             if lite:
                 for m in items:
+                    slim_b, _ = _slim_blocks_for_list(m.get("blocks"))
+                    m["blocks"] = slim_b
                     m["lite"] = True
             card_keys = [m["card_key"] for m in items if m["card_key"]]
             histories = self._load_card_histories(conn, card_keys)
@@ -1142,6 +1215,132 @@ class PosterService:
                 if m["card_key"]:
                     m["history"] = histories.get(m["card_key"], {})
         return {"total": total, "items": items}
+
+    def list_threads(
+        self,
+        *,
+        channel: str = "",
+        tag: str = "",
+        unread_only: bool = False,
+        starred_only: bool = False,
+        query: str = "",
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Server-side cross-page thread aggregation with accurate unread & total counts."""
+        limit = max(1, min(100, limit))
+        offset = max(0, offset)
+        now = time.time()
+        where = ["(expires_at = 0 OR expires_at > ?)"]
+        params: list[Any] = [now]
+
+        if channel:
+            where.append("channel_id = ?")
+            params.append(channel)
+        if unread_only:
+            where.append("is_read = 0")
+        if starred_only:
+            where.append("starred = 1")
+        if tag:
+            clean_tag = _sanitize_single_line(tag, LIMITS["tag_len"] + 4).lstrip("#").strip()[: LIMITS["tag_len"]]
+            if clean_tag:
+                where.append("tags_json LIKE ? ESCAPE '\\'")
+                params.append(f'%"{_escape_like(clean_tag)}"%')
+        q = query.strip()
+        if q:
+            tokens = re.findall(r"[\w\u4e00-\u9fff]+", q)[:6]
+            is_pure_word_query = bool(re.fullmatch(r"[\w\u4e00-\u9fff\s]+", q))
+            if is_pure_word_query and tokens and all(len(t) >= 3 for t in tokens):
+                fts_q = " ".join(f'"{t}"' for t in tokens)
+                where.append("id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
+                params.append(fts_q)
+            else:
+                escaped_q = _escape_like(q)
+                like = f"%{escaped_q}%"
+                where.append(
+                    "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
+                    "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
+                    "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like, like, like, like, like, like])
+
+        where_sql = " AND ".join(where)
+        group_expr = "CASE WHEN thread != '' THEN 'th:' || channel_id || ':' || thread ELSE 'msg:' || id END"
+        with self.db.tx(write=False) as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(DISTINCT {group_expr}) FROM messages WHERE {where_sql}",
+                    params,
+                ).fetchone()[0]
+            )
+            agg_rows = conn.execute(
+                f"""
+                SELECT
+                    {group_expr} AS gkey,
+                    channel_id,
+                    thread,
+                    COUNT(*) AS msg_count,
+                    SUM(CASE WHEN is_read=0 AND kind='message' THEN 1 ELSE 0 END) AS unread_cnt,
+                    MAX(pinned) AS max_pinned,
+                    MAX(updated_at) AS max_updated,
+                    MAX(id) AS latest_id
+                FROM messages
+                WHERE {where_sql}
+                GROUP BY gkey
+                ORDER BY max_pinned DESC, max_updated DESC, latest_id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+
+            latest_ids = [int(r["latest_id"]) for r in agg_rows]
+            msg_map: dict[int, dict[str, Any]] = {}
+            if latest_ids:
+                ph = ",".join("?" for _ in latest_ids)
+                m_rows = conn.execute(
+                    f"""
+                    SELECT id, kind, card_key, channel_id, thread, title, subtitle, summary,
+                           CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body,
+                           blocks_json, actions_json, tags_json, icon, image, images_json, url, copy_text,
+                           auto_copy, tone, level, privacy, pinned, starred, is_read, revision, expires_at,
+                           footer, raw_meta_json, created_at, updated_at
+                    FROM messages WHERE id IN ({ph})
+                    """,
+                    latest_ids,
+                ).fetchall()
+                card_keys: list[str] = []
+                for mr in m_rows:
+                    m = self.db.row_to_message(mr)
+                    slim_b, _ = _slim_blocks_for_list(m.get("blocks"))
+                    m["blocks"] = slim_b
+                    m["lite"] = True
+                    if m["card_key"]:
+                        card_keys.append(m["card_key"])
+                    msg_map[int(m["id"])] = m
+                histories = self._load_card_histories(conn, card_keys)
+                for m in msg_map.values():
+                    if m["card_key"]:
+                        m["history"] = histories.get(m["card_key"], {})
+
+            out_items: list[dict[str, Any]] = []
+            for r in agg_rows:
+                lid = int(r["latest_id"])
+                latest_msg = msg_map.get(lid)
+                if not latest_msg:
+                    continue
+                is_group = bool(r["thread"])
+                out_items.append(
+                    {
+                        "is_thread": is_group,
+                        "channel": r["channel_id"],
+                        "thread": r["thread"] or "",
+                        "count": int(r["msg_count"]),
+                        "unread": int(r["unread_cnt"] or 0),
+                        "updated_at": float(r["max_updated"]),
+                        "latest": latest_msg,
+                    }
+                )
+        return {"total": total, "items": out_items}
 
     def get_message(self, msg_id: int) -> dict[str, Any] | None:
         now = time.time()
@@ -1178,7 +1377,7 @@ class PosterService:
                 raise ValueError("未知操作")
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
             unread = self.unread_count(conn)
-        self.hub.publish("message_update", {"message": updated, "unread": unread})
+        self.hub.publish("message_update", {"message": updated, "unread": unread, "channels": self.list_channels()})
         return {"message": updated, "unread": unread}
 
     def mark_all_read(self, channel_id: str = "") -> dict[str, Any]:
@@ -1193,7 +1392,7 @@ class PosterService:
             unread = self.unread_count(conn)
             count = cur.rowcount
         if count > 0:
-            self.hub.publish("badge_sync", {"unread": unread, "channel": channel_id})
+            self.hub.publish("badge_sync", {"unread": unread, "channel": channel_id, "channels": self.list_channels()})
         return {"ok": True, "updated": count, "unread": unread}
 
     def proxy_webhook_action(self, url: str, method: str = "POST") -> dict[str, Any]:
@@ -1398,7 +1597,49 @@ class PosterService:
         }
         return self._deliver_web_push(test_msg, [dev_id], False)
 
-    # ---------- Background Scheduler, TTL & Retention Cleanup ----------
+    # ---------- Background Scheduler, TTL, Retention & Orphan Media GC ----------
+    def gc_orphan_media(self, *, min_age_seconds: float = 300.0) -> int:
+        """Delete unreferenced local /media/<hash>.<ext> files older than min_age_seconds."""
+        media_dir = self.db.path.parent / "media"
+        if not media_dir.is_dir():
+            return 0
+        now = time.time()
+        candidates: list[os.DirEntry[str]] = []
+        try:
+            with os.scandir(media_dir) as it:
+                for entry in it:
+                    if not entry.is_file() or ".tmp." in entry.name:
+                        continue
+                    try:
+                        if now - entry.stat().st_mtime >= min_age_seconds:
+                            candidates.append(entry)
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        if not candidates:
+            return 0
+
+        referenced: set[str] = set()
+        with self.db.tx(write=False) as conn:
+            for r in conn.execute("SELECT icon, image, images_json, body, blocks_json FROM messages"):
+                for col_val in r:
+                    if col_val:
+                        referenced.update(_MEDIA_REF_RE.findall(str(col_val)))
+            for sr in conn.execute("SELECT payload_json FROM scheduled_pushes WHERE status IN ('pending', 'processing')"):
+                if sr[0]:
+                    referenced.update(_MEDIA_REF_RE.findall(str(sr[0])))
+
+        removed = 0
+        for entry in candidates:
+            if entry.name not in referenced:
+                try:
+                    os.unlink(entry.path)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
     def _delete_message_rows(self, conn, rows) -> int:
         purged = 0
         for r in rows:
@@ -1469,7 +1710,10 @@ class PosterService:
 
             unread = self.unread_count(conn) if purged else -1
         if purged:
-            self.hub.publish("badge_sync", {"unread": unread})
+            self.hub.publish("badge_sync", {"unread": unread, "channels": self.list_channels()})
+        if purged or (now - self._last_media_gc >= 600.0):
+            self._last_media_gc = now
+            self.gc_orphan_media()
         return {"dispatched": dispatched, "purged": purged}
 
     def _next_wakeup_delay(self) -> float:

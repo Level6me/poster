@@ -1886,3 +1886,152 @@ html.lg-refract .dock {
   display: block;
   background: transparent;
 }
+
+/* ==========================================================================
+   Swipe Actions, Infinite Scroll, Code Copy, Detail Nav & Zoomable Lightbox
+   ========================================================================== */
+.msg-swipe-wrap {
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: 0 116px;
+}
+
+.msg-swipe-bg {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 18px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  opacity: 0;
+  pointer-events: none;
+  border-radius: 16px;
+  transition: background-color 0.15s ease;
+}
+
+.msg-swipe-bg.left {
+  justify-content: flex-start;
+  background: var(--accent);
+}
+
+.msg-swipe-bg.left.star-mode {
+  background: var(--warning);
+}
+
+.msg-swipe-bg.right {
+  justify-content: flex-end;
+  background: var(--danger);
+}
+
+.msg-swipe-wrap > .msg-card {
+  position: relative;
+  z-index: 1;
+  touch-action: pan-y;
+}
+
+.infinite-more-bar,
+.infinite-end-hint {
+  display: flex;
+  justify-content: center;
+  padding: 14px 0 8px;
+}
+
+.code-block-pre {
+  position: relative;
+  padding-top: 28px !important;
+}
+
+.code-copy-btn {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  padding: 2px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--card);
+  color: var(--text-sec);
+  cursor: pointer;
+  opacity: 0.86;
+  transition: opacity 0.15s, color 0.15s;
+}
+
+.code-copy-btn:hover {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.detail-head-nav {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.icon-nav-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.icon-nav-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.lightbox-img {
+  transition: transform 0.12s ease-out;
+  touch-action: none;
+  user-select: none;
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(20, 20, 26, 0.65);
+  color: #fff;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.lightbox-nav.prev {
+  left: 8px;
+}
+
+.lightbox-nav.next {
+  right: 8px;
+}
+
+.lightbox-caption {
+  position: absolute;
+  bottom: -34px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 88vw;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(20, 20, 26, 0.72);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
