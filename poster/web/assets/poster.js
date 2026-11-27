@@ -950,9 +950,18 @@
   }
 
   // ---------- Render Channels Bar & Channel Management ----------
+  function isChannelShownInInbox(channelId) {
+    if (!channelId) return true;
+    const ch = state.channels.find((c) => c.id === channelId);
+    return !ch || (ch.show_in_inbox !== 0 && ch.show_in_inbox !== false);
+  }
+
   function renderChannelCapsules() {
     const bar = $('inbox-channels');
     if (!bar) return;
+    if (state.channel && !isChannelShownInInbox(state.channel)) {
+      state.channel = '';
+    }
     bar.textContent = '';
 
     const makeCap = (id, icon, label, unreadCount) => {
@@ -981,6 +990,7 @@
 
     bar.appendChild(makeCap('', '✨', '全部', state.unread));
     state.channels.forEach((ch) => {
+      if (ch.show_in_inbox === 0 || ch.show_in_inbox === false) return;
       bar.appendChild(makeCap(ch.id, ch.icon, ch.name, ch.unread || 0));
     });
   }
@@ -1044,9 +1054,15 @@
       nameWrap.append(nameEl, slugEl);
       idBox.append(ico, nameWrap);
 
+      const hiddenInInbox = ch.show_in_inbox === 0 || ch.show_in_inbox === false;
       const unreadTag = document.createElement('span');
-      unreadTag.className = `tag ${ch.unread > 0 ? (ch.color || 'accent') : 'neutral'} tabular`;
-      unreadTag.textContent = ch.unread > 0 ? `${ch.unread} 未读` : '已读完';
+      if (hiddenInInbox) {
+        unreadTag.className = 'tag neutral';
+        unreadTag.textContent = '收件箱已隐藏';
+      } else {
+        unreadTag.className = `tag ${ch.unread > 0 ? (ch.color || 'accent') : 'neutral'} tabular`;
+        unreadTag.textContent = ch.unread > 0 ? `${ch.unread} 未读` : '已读完';
+      }
       head.append(idBox, unreadTag);
       card.appendChild(head);
 
@@ -1064,17 +1080,29 @@
       const acts = document.createElement('div');
       acts.className = 'channel-card-actions';
 
-      const viewBtn = document.createElement('button');
-      viewBtn.type = 'button';
-      viewBtn.className = 'pill-btn sm';
-      viewBtn.textContent = '查看消息';
-      viewBtn.addEventListener('click', () => {
-        state.channel = ch.id;
-        state.page = 1;
-        renderChannelCapsules();
-        window.AUI.switchPage('p-inbox', '收件箱');
-        loadMessages();
-      });
+      if (!hiddenInInbox) {
+        const viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'pill-btn sm';
+        viewBtn.textContent = '查看消息';
+        viewBtn.addEventListener('click', () => {
+          state.channel = ch.id;
+          state.page = 1;
+          renderChannelCapsules();
+          window.AUI.switchPage('p-inbox', '收件箱');
+          loadMessages();
+        });
+        acts.append(viewBtn);
+      } else if ((ch.live_cards || 0) > 0) {
+        const cardsBtn = document.createElement('button');
+        cardsBtn.type = 'button';
+        cardsBtn.className = 'pill-btn sm';
+        cardsBtn.textContent = '查看实时卡';
+        cardsBtn.addEventListener('click', () => {
+          window.AUI.switchPage('p-cards', '实时卡');
+        });
+        acts.append(cardsBtn);
+      }
 
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
@@ -1082,7 +1110,7 @@
       editBtn.textContent = '编辑';
       editBtn.addEventListener('click', () => openChannelModal(ch));
 
-      acts.append(viewBtn, editBtn);
+      acts.append(editBtn);
       if (ch.id !== 'default') {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
@@ -2638,6 +2666,7 @@
     $('ch-quiet-start').value = ch ? (ch.quiet_start || '') : '';
     $('ch-quiet-end').value = ch ? (ch.quiet_end || '') : '';
     $('ch-retention').value = ch ? String(ch.retention_days || 0) : '0';
+    $('ch-show-inbox').checked = ch ? (ch.show_in_inbox !== 0 && ch.show_in_inbox !== false) : true;
     window.AUI.openModal('channel-modal');
   }
 
@@ -2650,6 +2679,7 @@
       quiet_start: ($('ch-quiet-start').value || '').trim(),
       quiet_end: ($('ch-quiet-end').value || '').trim(),
       retention_days: parseInt($('ch-retention').value || '0', 10) || 0,
+      show_in_inbox: Boolean($('ch-show-inbox')?.checked),
     };
     if (!payload.name) {
       toast('请填写频道名称', 'warning');
@@ -2657,9 +2687,10 @@
     }
     try {
       await apiFetch('/api/app/channels', { method: 'POST', body: payload });
+      invalidateMsgCache();
       window.AUI.closeModal('channel-modal');
       toast('频道已保存', 'success');
-      await refreshBootstrap();
+      await refreshBootstrap(true);
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -2933,6 +2964,7 @@
       renderInboxList();
     } else if (!isThreadMode && !state.query && !state.thread && !state.tag && state.allMessagesCache.length) {
       const pre = state.allMessagesCache.filter((m) => {
+        if (!isChannelShownInInbox(m.channel)) return false;
         if (state.channel && m.channel !== state.channel) return false;
         if (state.unreadOnly && m.is_read) return false;
         if (state.starredOnly && !m.starred) return false;
@@ -3060,6 +3092,7 @@
 
   function matchesInboxFilter(msg) {
     if (!msg) return false;
+    if (!isChannelShownInInbox(msg.channel)) return false;
     if (state.channel && msg.channel !== state.channel) return false;
     if (state.thread && msg.thread !== state.thread) return false;
     if (state.tag && !(msg.tags || []).includes(state.tag)) return false;
@@ -3105,7 +3138,9 @@
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         const gotChannels = applyChannelsFromSse(d);
         if (d.message) {
-          state.allMessagesCache = [d.message, ...state.allMessagesCache.filter((m) => m.id !== d.message.id)].slice(0, state.pageSize);
+          if (isChannelShownInInbox(d.message.channel)) {
+            state.allMessagesCache = [d.message, ...state.allMessagesCache.filter((m) => m.id !== d.message.id)].slice(0, state.pageSize);
+          }
           if (state.threadView && !state.thread) {
             loadMessages().catch(() => {});
           } else if (matchesInboxFilter(d.message)) {
@@ -3215,15 +3250,15 @@
     es.addEventListener('channel_update', (ev) => {
       let gotChannels = false;
       try {
+        invalidateMsgCache();
         const d = JSON.parse(ev.data || '{}');
+        if (typeof d.unread === 'number') syncAppBadge(d.unread);
         gotChannels = applyChannelsFromSse(d);
         if (d.deleted && state.channel === d.deleted) {
           state.channel = '';
           state.page = 1;
         }
-        if (d.deleted) {
-          loadMessages().catch(() => {});
-        }
+        loadMessages().catch(() => {});
       } catch (_) {}
       if (!gotChannels) refreshChannelsQuiet();
     });

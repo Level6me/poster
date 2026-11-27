@@ -1331,6 +1331,75 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertTrue(f_q2.exists())
         self.assertTrue(f_pin.exists())
 
+    def test_channel_show_in_inbox_toggle_filters_inbox_threads_and_unread(self) -> None:
+        # 1. Seed messages in 'default' and 'market' channels plus a live card in 'market'
+        self.svc.push({"channel": "default", "title": "综合消息1", "body": "内容1"}, sync_delivery=True)
+        self.svc.push({"channel": "market", "title": "行情快讯1", "body": "金价上涨", "thread": "gold"}, sync_delivery=True)
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "kind": "live_card",
+                "card_key": "market-gold-live",
+                "channel": "market",
+                "title": "黄金实时卡",
+            },
+            sync_delivery=True,
+        )
+        self.assertEqual(self.svc.unread_count(), 2)
+        self.assertEqual(self.svc.list_messages()["total"], 3)
+
+        # 2. Hide 'market' channel from Inbox -> its regular messages vanish from Inbox & threads & global unread,
+        #    while 'live_card' query (for Live Cards tab) and channel stats remain intact
+        updated = self.svc.upsert_channel({"id": "market", "name": "行情", "show_in_inbox": False})
+        self.assertEqual(updated["show_in_inbox"], 0)
+        self.assertEqual(self.svc.unread_count(), 1)
+
+        inbox_all = self.svc.list_messages()
+        self.assertEqual(inbox_all["total"], 1)
+        self.assertEqual(inbox_all["items"][0]["channel"], "default")
+
+        self.assertEqual(self.svc.list_messages(channel="market")["total"], 0)
+        self.assertEqual(self.svc.list_threads()["total"], 1)
+        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 1)
+        self.assertEqual(self.svc.list_messages(channel="market", include_hidden=True)["total"], 2)
+
+        # Updating channel without passing show_in_inbox preserves existing show_in_inbox=0
+        self.svc.upsert_channel({"id": "market", "name": "行情频道"})
+        self.assertEqual(self.svc.list_messages(channel="market")["total"], 0)
+
+        # 3. HTTP API /api/app/channels, /api/app/messages & /api/app/bootstrap respect show_in_inbox
+        st_login, hdrs_login, _ = self._raw_req(
+            "POST",
+            "/api/app/auth/login",
+            body=json.dumps({"password": "secret-pass"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_login, 200)
+        cookie_hdr = next(v for k, v in hdrs_login.items() if k.lower() == "set-cookie").split(";", 1)[0]
+        auth_headers = {"Content-Type": "application/json", "Cookie": cookie_hdr}
+
+        st_off, _, raw_off = self._raw_req(
+            "POST",
+            "/api/app/channels",
+            body=json.dumps({"id": "market", "name": "行情频道", "show_in_inbox": False}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        self.assertEqual(st_off, 200)
+        self.assertEqual(json.loads(raw_off.decode("utf-8"))["show_in_inbox"], 0)
+        _, _, raw_msgs = self._raw_req("GET", "/api/app/messages", headers={"Cookie": cookie_hdr})
+        self.assertEqual(json.loads(raw_msgs.decode("utf-8"))["total"], 1)
+
+        st_on, _, raw_on = self._raw_req(
+            "POST",
+            "/api/app/channels",
+            body=json.dumps({"id": "market", "name": "行情频道", "show_in_inbox": True}).encode("utf-8"),
+            headers=auth_headers,
+        )
+        self.assertEqual(st_on, 200)
+        self.assertEqual(json.loads(raw_on.decode("utf-8"))["show_in_inbox"], 1)
+        self.assertEqual(self.svc.unread_count(), 2)
+        self.assertEqual(self.svc.list_messages()["total"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

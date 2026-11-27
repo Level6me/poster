@@ -268,11 +268,15 @@ class PosterDB:
                     quiet_start TEXT NOT NULL DEFAULT '',
                     quiet_end TEXT NOT NULL DEFAULT '',
                     retention_days INTEGER NOT NULL DEFAULT 0,
+                    show_in_inbox INTEGER NOT NULL DEFAULT 1,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 )
                 """
             )
+            ch_cols = {r[1] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
+            if "show_in_inbox" not in ch_cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN show_in_inbox INTEGER NOT NULL DEFAULT 1")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS push_keys (

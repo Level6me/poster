@@ -409,19 +409,35 @@ class PosterService:
         if q_end and not _HHMM_RE.match(q_end):
             raise ValueError("免打扰结束时间格式须为 HH:MM")
         retention = max(0, min(3650, _to_int(payload.get("retention_days"), 0)))
+        if "show_in_inbox" in payload:
+            raw_show = payload.get("show_in_inbox")
+            if isinstance(raw_show, bool):
+                show_in_inbox = 1 if raw_show else 0
+            elif isinstance(raw_show, (int, float)):
+                show_in_inbox = 1 if int(raw_show) != 0 else 0
+            else:
+                show_in_inbox = 0 if str(raw_show).strip().lower() in {"0", "false", "no", "off", ""} else 1
+        else:
+            show_in_inbox = 1
         now = time.time()
         with self.db.tx(write=True) as conn:
+            if "show_in_inbox" not in payload:
+                existing_ch = conn.execute("SELECT show_in_inbox FROM channels WHERE id=?", (cid,)).fetchone()
+                if existing_ch is not None:
+                    show_in_inbox = int(existing_ch["show_in_inbox"])
             conn.execute(
-                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, sort_order, created_at) "
-                "VALUES (?,?,?,?,?,?,?,50,?) "
+                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,50,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, "
-                "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days",
-                (cid, name, icon, color, q_start, q_end, retention, now),
+                "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days, "
+                "show_in_inbox=excluded.show_in_inbox",
+                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, now),
             )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
+            unread = self.unread_count(conn)
         if retention > 0:
             self._wake_bg()
-        self.hub.publish("channel_update", {"channel": row, "channels": self.list_channels()})
+        self.hub.publish("channel_update", {"channel": row, "unread": unread, "channels": self.list_channels()})
         return row
 
     def delete_channel(self, channel_id: str) -> bool:
@@ -524,7 +540,11 @@ class PosterService:
     # ---------- Push / Upsert / Patch / Retract ----------
     def unread_count(self, conn=None) -> int:
         now = time.time()
-        sql = "SELECT COUNT(*) FROM messages WHERE is_read=0 AND kind='message' AND (expires_at=0 OR expires_at>?)"
+        sql = (
+            "SELECT COUNT(*) FROM messages m "
+            "WHERE m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) "
+            "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1"
+        )
         if conn is not None:
             return int(conn.execute(sql, (now,)).fetchone()[0])
         with self.db.tx(write=False) as c:
@@ -1134,6 +1154,7 @@ class PosterService:
         kind: str = "",
         unread_only: bool = False,
         starred_only: bool = False,
+        include_hidden: bool = False,
         query: str = "",
         limit: int = 30,
         offset: int = 0,
@@ -1145,6 +1166,8 @@ class PosterService:
         where = ["(expires_at = 0 OR expires_at > ?)"]
         params: list[Any] = [now]
 
+        if not include_hidden and kind != "live_card":
+            where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
         if channel:
             where.append("channel_id = ?")
             params.append(channel)
@@ -1224,6 +1247,7 @@ class PosterService:
         tag: str = "",
         unread_only: bool = False,
         starred_only: bool = False,
+        include_hidden: bool = False,
         query: str = "",
         limit: int = 30,
         offset: int = 0,
@@ -1235,6 +1259,8 @@ class PosterService:
         where = ["(expires_at = 0 OR expires_at > ?)"]
         params: list[Any] = [now]
 
+        if not include_hidden:
+            where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
         if channel:
             where.append("channel_id = ?")
             params.append(channel)
