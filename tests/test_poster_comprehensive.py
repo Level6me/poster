@@ -1284,7 +1284,23 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         push_pl = build_web_push_payload(msg_read, channel_name="综合")
         self.assertEqual(push_pl.get("media_urls"), [u_read])
 
-        # Mark read: within grace window -> protected; once grace & burn age pass -> burned
+        # Default policy (ttl=0, burn_after_read=0) preserves read unpinned media older than 24h while message exists
+        f_keep = media_dir / ("6" * 32 + ".png")
+        f_keep.write_bytes(self.png_bytes)
+        r_keep = self.svc.push({"title": "默认保留媒体", "image": f"/media/{f_keep.name}"}, sync_delivery=True)
+        keep_id = r_keep["message"]["id"]
+        self.svc.mutate_message(keep_id, "read")
+        self.svc._read_grace[keep_id] = now - 90000
+        os.utime(f_keep, (now - 90000, now - 90000))
+        self.assertEqual(self.svc.gc_orphan_media(min_age_seconds=300.0), 0)
+        self.assertTrue(f_keep.exists())
+
+        # Deleting the message makes the media unreferenced, so default GC reclaims it cleanly
+        self.assertTrue(self.svc.delete_by_key_or_id(str(keep_id), sync_delivery=True))
+        self.assertEqual(self.svc.gc_orphan_media(min_age_seconds=300.0), 1)
+        self.assertFalse(f_keep.exists())
+
+        # Mark read: within grace window -> protected; once grace & burn age pass -> burned (when opt-in enabled)
         self.svc.mutate_message(msg_read_id, "read")
         os.utime(f_read, (now - 700, now - 700))
         removed_grace = self.svc.gc_orphan_media(min_age_seconds=300.0, ttl_seconds=86400.0, burn_after_read_seconds=600.0, max_mb=200.0)

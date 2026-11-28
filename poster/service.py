@@ -1642,19 +1642,19 @@ class PosterService:
         now = time.time()
         if ttl_seconds is None:
             try:
-                ttl_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_TTL_SECONDS", "86400")))
+                ttl_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_TTL_SECONDS", "0")))
             except ValueError:
-                ttl_seconds = 86400.0
+                ttl_seconds = 0.0
         if burn_after_read_seconds is None:
             try:
-                burn_after_read_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_BURN_AFTER_READ_SECONDS", "600")))
+                burn_after_read_seconds = max(0.0, float(os.getenv("POSTER_MEDIA_BURN_AFTER_READ_SECONDS", "0")))
             except ValueError:
-                burn_after_read_seconds = 600.0
+                burn_after_read_seconds = 0.0
         if max_mb is None:
             try:
-                max_mb = max(0.0, float(os.getenv("POSTER_MEDIA_MAX_MB", "200")))
+                max_mb = max(0.0, float(os.getenv("POSTER_MEDIA_MAX_MB", "1024")))
             except ValueError:
-                max_mb = 200.0
+                max_mb = 1024.0
 
         entries: list[tuple[os.DirEntry[str], float, int]] = []
         try:
