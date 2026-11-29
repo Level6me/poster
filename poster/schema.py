@@ -238,14 +238,7 @@ def allow_private_outbound() -> bool:
 def is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
-    return (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or ip_obj.is_unspecified
-    )
+    return not ip_obj.is_global
 
 
 def safe_http_url(url: Any, *, allow_private: bool | None = None) -> str:

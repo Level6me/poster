@@ -13,11 +13,10 @@ import socket
 import threading
 import time
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from .db import PosterDB
+from .outbound import request_pinned
 from .schema import (
     HHMM_RE as _HHMM_RE,
     LEVEL_TO_URGENCY,
@@ -128,20 +127,6 @@ def _validate_outbound_url(url: Any) -> str:
             _DNS_SAFE_HOST_CACHE.clear()
         _DNS_SAFE_HOST_CACHE[cache_key] = now_mono + _DNS_CACHE_TTL
     return safe
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Validate every HTTP 3xx redirect target against SSRF rules (max 3 hops)."""
-
-    max_redirections = 3
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_outbound_url(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-_SAFE_OUTBOUND_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def _escape_like(val: str) -> str:
@@ -1429,23 +1414,35 @@ class PosterService:
         norm_method = str(method or "POST").strip().upper()
         if norm_method not in {"GET", "POST"}:
             norm_method = "POST"
-        req = urllib.request.Request(
-            safe_url,
-            method=norm_method,
-            data=b"{}" if norm_method == "POST" else None,
-        )
-        if norm_method == "POST":
-            req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", "Poster/1.0")
         try:
-            with _SAFE_OUTBOUND_OPENER.open(req, timeout=10) as resp:
-                return {"ok": True, "status": getattr(resp, "status", 200)}
+            current_url, current_method = safe_url, norm_method
+            current_data = b"{}" if norm_method == "POST" else None
+            for hop in range(4):
+                headers = {"User-Agent": "Poster/1.0"}
+                if current_method == "POST":
+                    headers["Content-Type"] = "application/json"
+                status, _body, response_headers = request_pinned(
+                    current_url, method=current_method, data=current_data, headers=headers,
+                    timeout=10, allow_private=_allow_private_outbound(),
+                )
+                if status in {301, 302, 303, 307, 308}:
+                    location = response_headers.get("location")
+                    if not location or hop >= 3:
+                        raise RuntimeError("Webhook 重定向次数超限或目标无效")
+                    current_url = _validate_outbound_url(urllib.parse.urljoin(current_url, location))
+                    if status in {301, 302, 303} and current_method == "POST":
+                        current_method, current_data = "GET", None
+                    continue
+                if status >= 400:
+                    raise RuntimeError(f"Webhook 目标返回 HTTP {status}")
+                return {"ok": True, "status": status}
+            raise RuntimeError("Webhook 重定向次数超限")
         except ValueError:
             raise
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Webhook 目标返回 HTTP {exc.code}") from exc
         except Exception as exc:
             logger.warning("Webhook proxy request failed (%s): %s", safe_url, exc)
+            if isinstance(exc, RuntimeError) and str(exc).startswith("Webhook 目标返回 HTTP"):
+                raise
             raise RuntimeError("Webhook 回调请求失败，请检查目标服务可达性") from exc
 
     # ---------- Web Push & Fallback Dispatch ----------
@@ -1600,14 +1597,13 @@ class PosterService:
                     bark_url = _validate_outbound_url(raw_bark)
                     bark_obj = build_bark_fallback_payload(msg, push_payload)
                     data = json.dumps(bark_obj, ensure_ascii=False).encode("utf-8")
-                    req = urllib.request.Request(
-                        bark_url,
-                        data=data,
+                    bark_status, _bark_body, _bark_headers = request_pinned(
+                        bark_url, method="POST", data=data,
                         headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "Poster/1.0"},
-                        method="POST",
+                        timeout=8, allow_private=_allow_private_outbound(),
                     )
-                    with _SAFE_OUTBOUND_OPENER.open(req, timeout=8):
-                        pass
+                    if bark_status >= 400:
+                        raise RuntimeError(f"HTTP {bark_status}")
                 except Exception as exc:
                     logger.warning("Critical Bark fallback failed: %s", exc)
 

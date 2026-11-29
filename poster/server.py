@@ -6,6 +6,7 @@ from collections import deque
 import gzip
 import hashlib
 import hmac
+import ipaddress
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -132,11 +133,20 @@ class PosterHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         service: PosterService,
         admin_password: str = "",
+        trusted_proxies: str = "",
         *,
         max_concurrent_requests: int = 64,
     ):
         self.service = service
         self.admin_password = admin_password.strip()
+        self.trusted_proxies = []
+        for item in trusted_proxies.split(","):
+            item = item.strip()
+            if item:
+                try:
+                    self.trusted_proxies.append(ipaddress.ip_network(item, strict=False))
+                except ValueError as exc:
+                    raise ValueError(f"无效的 POSTER_TRUSTED_PROXIES 地址段: {item}") from exc
         raw_secret = service.get_setting("session_secret", "")
         self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
         self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
@@ -214,19 +224,42 @@ class PosterHandler(BaseHTTPRequestHandler):
         super().send_response(code, message)
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        logger.info("%s - %s", self.client_address[0], fmt % args)
+        message = fmt % args
+        # Bark 路径携带推送密钥；查询参数也可能包含敏感值。
+        message = re.sub(r"(/(?:p|bark)/)[^/?\s]+", r"\1[已隐藏]", message, flags=re.IGNORECASE)
+        message = re.sub(r"(\S+)\?[^\s\"]*", r"\1?[已隐藏]", message)
+        logger.info("%s - %s", self.client_address[0], message)
 
     @property
     def svc(self) -> PosterService:
         return self.server.service  # type: ignore[attr-defined]
 
     def _client_ip(self) -> str:
-        xff = self.headers.get("X-Forwarded-For", "").strip()
-        if xff:
-            return xff.split(",")[0].strip()
-        return str(self.client_address[0])
+        peer = str(self.client_address[0])
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return peer
+        trusted = getattr(self.server, "trusted_proxies", [])
+        if not any(peer_ip in network for network in trusted):
+            return peer
+        chain = [part.strip() for part in self.headers.get("X-Forwarded-For", "").split(",") if part.strip()]
+        try:
+            hops = [ipaddress.ip_address(item) for item in chain] + [peer_ip]
+        except ValueError:
+            return peer
+        while len(hops) > 1 and any(hops[-1] in network for network in trusted):
+            hops.pop()
+        return str(hops[-1])
 
     def _is_https_request(self) -> bool:
+        try:
+            peer = ipaddress.ip_address(str(self.client_address[0]))
+        except ValueError:
+            return False
+        trusted = getattr(self.server, "trusted_proxies", [])
+        if not any(peer in network for network in trusted):
+            return False
         proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
         return proto == "https"
 
@@ -1182,9 +1215,19 @@ def run_server() -> None:
     port = int(os.getenv("POSTER_PORT", "8095"))
     admin_pwd = os.getenv("POSTER_ADMIN_PASSWORD", "")
 
+    if not admin_pwd:
+        try:
+            bind_ips = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_ADMIN_PASSWORD") from exc
+        if not bind_ips or any(not ip.is_loopback for ip in bind_ips):
+            raise RuntimeError("对非本机地址监听时必须设置 POSTER_ADMIN_PASSWORD")
     db = PosterDB()
     service = PosterService(db, start_background=True)
-    server = PosterHTTPServer((host, port), service, admin_password=admin_pwd)
+    server = PosterHTTPServer(
+        (host, port), service, admin_password=admin_pwd,
+        trusted_proxies=os.getenv("POSTER_TRUSTED_PROXIES", ""),
+    )
 
     def _stop(_sig, _frame):
         threading.Thread(target=server.shutdown, daemon=True).start()

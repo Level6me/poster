@@ -21,7 +21,7 @@ cd /home/ubuntu/poster
 docker compose up -d --build
 ```
 
-默认监听 `http://0.0.0.0:8095`，数据持久化至 `./data/poster.db`。
+默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。
 
 ### 本地 Python 运行
 
@@ -37,7 +37,8 @@ python3 -m poster
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
 | `POSTER_PORT` | `8095` | 监听端口 |
 | `POSTER_DB_PATH` | `./data/poster.db` | SQLite 数据库路径 |
-| `POSTER_ADMIN_PASSWORD` | 空（免登录） | 设置后启用 Cookie 会话登录保护 |
+| `POSTER_ADMIN_PASSWORD` | 空 | 监听非本机地址时必填；用于管理界面登录及管理接口令牌认证 |
+| `POSTER_TRUSTED_PROXIES` | 空 | 可信反向代理地址或网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 与 `X-Forwarded-Proto` 会被信任，例如 `127.0.0.1,10.0.0.0/8` |
 | `POSTER_DEFAULT_PUSH_KEY` | 自动生成 `pst_...` | 首次初始化时的默认推送密钥 |
 | `POSTER_VAPID_SUBJECT` | `mailto:noreply@poster.app` | Web Push VAPID 联系标识 |
 | `POSTER_CRITICAL_BARK_URL` | 空 | `level=critical` 紧急告警时的 Bark 响铃兜底地址 |

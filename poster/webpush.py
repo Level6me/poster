@@ -3,37 +3,23 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.client
 import json
 import logging
 import os
-import queue
 import re
-import ssl
 import struct
 import threading
 import time
 from typing import Any
-import urllib.error
 import urllib.parse
-import urllib.request
-
-try:
-    import httpx as _httpx
-except ImportError:
-    _httpx = None  # type: ignore[assignment]
-
-try:
-    import h2 as _h2  # noqa: F401
-    _HAS_HTTP2 = True
-except ImportError:
-    _HAS_HTTP2 = False
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from .outbound import request_pinned
 
 logger = logging.getLogger(__name__)
 
@@ -46,117 +32,27 @@ _JWT_CACHE_LOCK = threading.Lock()
 _JWT_CACHE: dict[tuple[str, str, str], tuple[int, dict[str, str]]] = {}
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Block HTTP 3xx redirects on push delivery to prevent SSRF via redirect."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"Redirect blocked ({code})", headers, fp)
-
-
-_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-_HTTP_CLIENT_LOCK = threading.Lock()
-_HTTPX_CLIENT: Any = None
-_SSL_CTX = ssl.create_default_context()
-_STDLIB_CONN_POOLS: dict[tuple[str, str, int], queue.LifoQueue[http.client.HTTPConnection]] = {}
-
-
-def _get_httpx_client() -> Any:
-    global _HTTPX_CLIENT
-    if _httpx is None:
-        return None
-    with _HTTP_CLIENT_LOCK:
-        if _HTTPX_CLIENT is None:
-            _HTTPX_CLIENT = _httpx.Client(
-                http2=_HAS_HTTP2,
-                follow_redirects=False,
-                limits=_httpx.Limits(
-                    max_connections=32,
-                    max_keepalive_connections=16,
-                    keepalive_expiry=120.0,
-                ),
-            )
-        return _HTTPX_CLIENT
-
-
 def _post_push_pooled(endpoint: str, data: bytes, headers: dict[str, str], timeout: float) -> dict[str, Any]:
-    """Deliver encrypted Web Push via HTTP/2 multiplexing (httpx) or TLS Keep-Alive pool."""
-    client = _get_httpx_client()
-    if client is not None:
-        try:
-            resp = client.post(endpoint, content=data, headers=headers, timeout=timeout)
-            status = int(resp.status_code)
-            if 200 <= status < 300:
-                return {"ok": True, "status": status, "gone": False, "error": ""}
-            if 300 <= status < 400:
-                return {"ok": False, "status": status, "gone": False, "error": f"HTTP {status}: Redirect blocked"}
-            snippet = (resp.text or "")[:300].strip()
-            return {
-                "ok": False,
-                "status": status,
-                "gone": status in (404, 410),
-                "error": f"HTTP {status}: {snippet or resp.reason_phrase}",
-            }
-        except Exception as exc:
-            return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
-
-    # Fallback: thread-safe stdlib TLS Keep-Alive connection pool
-    parsed = urllib.parse.urlsplit(endpoint)
-    scheme = parsed.scheme.lower()
-    host = parsed.hostname or ""
-    port = parsed.port or (443 if scheme == "https" else 80)
-    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    pool_key = (scheme, host, port)
-
-    with _HTTP_CLIENT_LOCK:
-        q = _STDLIB_CONN_POOLS.setdefault(pool_key, queue.LifoQueue(maxsize=8))
-
-    for attempt in range(2):
-        conn: http.client.HTTPConnection | None = None
-        reused = False
-        try:
-            conn = q.get_nowait()
-            reused = True
-        except queue.Empty:
-            conn = (
-                http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
-                if scheme == "https"
-                else http.client.HTTPConnection(host, port, timeout=timeout)
-            )
-        try:
-            conn.timeout = timeout
-            req_headers = dict(headers)
-            req_headers.setdefault("Connection", "keep-alive")
-            conn.request("POST", path, body=data, headers=req_headers)
-            resp = conn.getresponse()
-            body_raw = resp.read(512)
-            status = int(resp.status)
-            if not resp.will_close:
-                try:
-                    q.put_nowait(conn)
-                    conn = None
-                except queue.Full:
-                    pass
-            if 200 <= status < 300:
-                return {"ok": True, "status": status, "gone": False, "error": ""}
-            if 300 <= status < 400:
-                return {"ok": False, "status": status, "gone": False, "error": f"HTTP {status}: Redirect blocked"}
-            snippet = body_raw.decode("utf-8", errors="ignore")[:300].strip()
-            return {
-                "ok": False,
-                "status": status,
-                "gone": status in (404, 410),
-                "error": f"HTTP {status}: {snippet or resp.reason}",
-            }
-        except Exception as exc:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            if reused and attempt == 0:
-                continue
-            return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
-    return {"ok": False, "status": 0, "gone": False, "error": "Connection retry exhausted"}
+    """固定到已校验的 DNS 地址发送推送；拒绝所有重定向。"""
+    try:
+        allow_private = os.getenv("POSTER_ALLOW_PRIVATE_WEBHOOKS", "").strip().lower() in {"1", "true", "yes"}
+        status, body, _response_headers = request_pinned(
+            endpoint, method="POST", data=data, headers=headers, timeout=timeout,
+            allow_private=allow_private,
+        )
+        if 200 <= status < 300:
+            return {"ok": True, "status": status, "gone": False, "error": ""}
+        if 300 <= status < 400:
+            return {"ok": False, "status": status, "gone": False, "error": f"HTTP {status}: Redirect blocked"}
+        snippet = body[:300].decode("utf-8", errors="ignore").strip()
+        return {
+            "ok": False,
+            "status": status,
+            "gone": status in (404, 410),
+            "error": f"HTTP {status}: {snippet or 'Push endpoint rejected request'}",
+        }
+    except Exception as exc:
+        return {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def b64url_encode(data: bytes) -> str:
