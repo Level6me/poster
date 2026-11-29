@@ -15,6 +15,13 @@ import time
 from typing import Any
 import urllib.parse
 
+from .apns import (
+    APNsConfig,
+    close_apns_clients,
+    normalize_apns_env,
+    normalize_apns_token,
+    send_apns_push,
+)
 from .db import PosterDB
 from .outbound import request_pinned
 from .schema import (
@@ -28,6 +35,7 @@ from .schema import (
     VALID_TONES,
     allow_private_outbound as _allow_private_outbound,
     append_timeline_entries as _append_timeline_entries,
+    build_apns_payload,
     build_bark_fallback_payload,
     build_web_push_payload,
     derive_summary as _derive_summary,
@@ -207,11 +215,21 @@ class SSEHub:
 
 
 class PosterService:
-    def __init__(self, db: PosterDB, *, start_background: bool = True, web_push_sender=None):
+    def __init__(
+        self,
+        db: PosterDB,
+        *,
+        start_background: bool = True,
+        web_push_sender=None,
+        apns_sender=None,
+        apns_config: APNsConfig | None = None,
+    ):
         self.db = db
         self.hub = SSEHub()
         self.started_at = time.time()
         self._send_web_push = web_push_sender or send_web_push
+        self._send_apns_push = apns_sender or send_apns_push
+        self._apns_config = apns_config if apns_config is not None else APNsConfig.from_env()
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="poster-push")
         self._http_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="poster-http")
         self._settings_lock = threading.Lock()
@@ -267,6 +285,13 @@ class PosterService:
         with self._settings_lock:
             self._settings_cache[key] = value
 
+    def apns_status(self) -> dict[str, Any]:
+        return {
+            "configured": self._apns_config.is_configured,
+            "default_env": self._apns_config.default_env,
+            "critical_alerts": self._apns_config.critical_alerts_enabled,
+        }
+
     def shutdown(self) -> None:
         self._stop.set()
         self._wake_bg()
@@ -275,6 +300,7 @@ class PosterService:
             self._bg_thread.join(timeout=2.0)
         self._pool.shutdown(wait=True, cancel_futures=True)
         self._http_pool.shutdown(wait=True, cancel_futures=True)
+        close_apns_clients()
         self.db.close()
 
     # ---------- Auth & Push Keys ----------
@@ -440,8 +466,12 @@ class PosterService:
             )
         return deleted
 
-    # ---------- Devices (Web Push Subscriptions) ----------
+    # ---------- Devices (Web Push & APNs Subscriptions) ----------
     def register_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        ch_type = str(payload.get("channel_type") or "").strip().lower()
+        if ch_type == "apns" or (not ch_type and payload.get("apns_token")):
+            return self._register_apns_device(payload)
+
         sub = payload.get("subscription") if isinstance(payload.get("subscription"), dict) else payload
         endpoint = _safe_http_url(sub.get("endpoint"))
         keys = sub.get("keys") if isinstance(sub.get("keys"), dict) else {}
@@ -449,34 +479,82 @@ class PosterService:
         auth = str(keys.get("auth") or payload.get("auth") or "").strip()
         if not endpoint or not p256dh or not auth:
             raise ValueError("无效的 Web Push 订阅参数")
-        name = str(payload.get("name") or "当前设备").strip()[:60]
+        name = str(payload.get("name") or "当前设备").strip()[:60] or "当前设备"
         platform = str(payload.get("platform") or "").strip()[:48]
+        has_subs = "subscribed_channels" in payload
         channels_str = ",".join(_to_str_list(payload.get("subscribed_channels")))
         now = time.time()
         with self.db.tx(write=True) as conn:
-            existing = conn.execute("SELECT id FROM devices WHERE endpoint=?", (endpoint,)).fetchone()
+            existing = conn.execute("SELECT id, subscribed_channels FROM devices WHERE endpoint=?", (endpoint,)).fetchone()
             if existing:
                 dev_id = existing["id"]
+                eff_subs = channels_str if has_subs else existing["subscribed_channels"]
                 conn.execute(
-                    "UPDATE devices SET name=?, platform=?, p256dh=?, auth=?, active=1, last_seen_at=?, last_error='' WHERE id=?",
-                    (name, platform, p256dh, auth, now, dev_id),
+                    "UPDATE devices SET name=?, platform=?, p256dh=?, auth=?, channel_type='webpush', "
+                    "subscribed_channels=?, active=1, last_seen_at=?, last_error='' WHERE id=?",
+                    (name, platform, p256dh, auth, eff_subs, now, dev_id),
                 )
             else:
                 dev_id = "dev_" + secrets.token_hex(6)
                 conn.execute(
-                    "INSERT INTO devices(id, name, platform, endpoint, p256dh, auth, subscribed_channels, muted, active, created_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,?,?,0,1,?,?)",
+                    "INSERT INTO devices(id, name, platform, endpoint, p256dh, auth, channel_type, apns_token, apns_env, "
+                    "bundle_id, app_version, subscribed_channels, muted, active, created_at, last_seen_at) "
+                    "VALUES (?,?,?,?,?,?,'webpush','','','','',?,0,1,?,?)",
                     (dev_id, name, platform, endpoint, p256dh, auth, channels_str, now, now),
                 )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
 
+    def _register_apns_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+        apns_token = normalize_apns_token(str(payload.get("apns_token") or ""))
+        apns_env = normalize_apns_env(str(payload.get("apns_env") or ""), default=self._apns_config.default_env)
+        bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
+        app_version = str(payload.get("app_version") or "").strip()[:48]
+        name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
+        platform = str(payload.get("platform") or "iOS").strip()[:48] or "iOS"
+        has_subs = "subscribed_channels" in payload
+        channels_str = ",".join(_to_str_list(payload.get("subscribed_channels")))
+        endpoint = f"apns://{apns_env}/{apns_token}"
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            existing = conn.execute(
+                "SELECT id, subscribed_channels FROM devices WHERE endpoint=? OR (channel_type='apns' AND apns_token=?)",
+                (endpoint, apns_token),
+            ).fetchone()
+            if existing:
+                dev_id = existing["id"]
+                eff_subs = channels_str if has_subs else existing["subscribed_channels"]
+                conn.execute(
+                    "UPDATE devices SET name=?, platform=?, endpoint=?, p256dh='', auth='', channel_type='apns', "
+                    "apns_token=?, apns_env=?, bundle_id=?, app_version=?, subscribed_channels=?, "
+                    "active=1, last_seen_at=?, last_error='' WHERE id=?",
+                    (name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, eff_subs, now, dev_id),
+                )
+            else:
+                dev_id = "apns_" + secrets.token_hex(6)
+                conn.execute(
+                    "INSERT INTO devices(id, name, platform, endpoint, p256dh, auth, channel_type, apns_token, apns_env, "
+                    "bundle_id, app_version, subscribed_channels, muted, active, created_at, last_seen_at) "
+                    "VALUES (?,?,?,?,'','','apns',?,?,?,?,?,0,1,?,?)",
+                    (dev_id, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, channels_str, now, now),
+                )
+            row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
+        return self._sanitize_device(row)
+
     def _sanitize_device(self, row: dict[str, Any]) -> dict[str, Any]:
+        ch_type = str(row.get("channel_type") or "webpush")
+        apns_env = str(row.get("apns_env") or "") if ch_type == "apns" else ""
+        apns_token = str(row.get("apns_token") or "") if ch_type == "apns" else ""
+        endpoint_host = f"apns.{apns_env or 'production'}" if ch_type == "apns" else urllib.parse.urlsplit(row["endpoint"]).netloc
         return {
             "id": row["id"],
             "name": row["name"],
             "platform": row["platform"],
-            "endpoint_host": urllib.parse.urlsplit(row["endpoint"]).netloc,
+            "channel_type": ch_type,
+            "apns_env": apns_env,
+            "app_version": str(row.get("app_version") or ""),
+            "token_suffix": apns_token[-8:] if apns_token else "",
+            "endpoint_host": endpoint_host,
             "subscribed_channels": _to_str_list(row["subscribed_channels"]),
             "muted": bool(row["muted"]),
             "active": bool(row["active"]),
@@ -521,6 +599,43 @@ class PosterService:
         with self.db.tx(write=True) as conn:
             cur = conn.execute("DELETE FROM devices WHERE endpoint=?", (cleaned,))
             return cur.rowcount > 0
+
+    def unregister_apns_device(self, apns_token: str) -> bool:
+        raw = str(apns_token or "").strip()
+        if not raw:
+            return False
+        try:
+            cleaned = normalize_apns_token(raw)
+        except ValueError:
+            return False
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM devices WHERE channel_type='apns' AND apns_token=?",
+                (cleaned,),
+            )
+            return cur.rowcount > 0
+
+    def register_mobile_client(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Bark-style server registration: auto-generate or reuse a random push key and optionally bind APNs token."""
+        name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
+        existing_key = str(payload.get("key") or "").strip()
+        key_rec = self.verify_push_key(existing_key) if existing_key else None
+        if not key_rec:
+            key_rec = self.create_push_key(name=name, channel_scope=str(payload.get("channel_scope") or ""))
+
+        device: dict[str, Any] | None = None
+        if str(payload.get("apns_token") or "").strip():
+            dev_payload = dict(payload)
+            dev_payload["channel_type"] = "apns"
+            dev_payload.setdefault("name", name)
+            device = self._register_apns_device(dev_payload)
+
+        return {
+            "ok": True,
+            "key": key_rec["token"],
+            "key_id": key_rec["id"],
+            "device": device,
+        }
 
     # ---------- Push / Upsert / Patch / Retract ----------
     def unread_count(self, conn=None) -> int:
@@ -1478,7 +1593,24 @@ class PosterService:
         subject: str,
         urgency: str,
         topic: str,
+        *,
+        apns_payload: dict[str, Any] | None = None,
+        apns_push_type: str = "alert",
+        apns_priority: int = 10,
+        apns_expiration: int | None = None,
     ) -> dict[str, Any]:
+        if str(dev.get("channel_type") or "webpush") == "apns":
+            return self._send_apns_push(
+                device_token=str(dev.get("apns_token") or ""),
+                payload=apns_payload if apns_payload is not None else push_payload,
+                config=self._apns_config,
+                apns_env=str(dev.get("apns_env") or self._apns_config.default_env),
+                bundle_id=str(dev.get("bundle_id") or ""),
+                push_type=apns_push_type,
+                priority=apns_priority,
+                collapse_id=topic,
+                expiration=apns_expiration,
+            )
         if self._send_web_push is send_web_push:
             try:
                 _validate_outbound_url(dev["endpoint"])
@@ -1535,10 +1667,41 @@ class PosterService:
         urgency = LEVEL_TO_URGENCY.get(msg.get("level", "active"), "normal")
         topic = msg.get("card_key") or ""
 
+        has_apns = any(str(d.get("channel_type") or "webpush") == "apns" for d in matched_devices)
+        apns_payload: dict[str, Any] | None = None
+        apns_push_type = "background" if msg.get("delete") else "alert"
+        apns_priority = 5 if (apns_push_type == "background" or msg.get("level") == "passive") else 10
+        apns_expiration: int | None = None
+        if msg.get("expires_at"):
+            try:
+                exp_val = int(float(msg["expires_at"]))
+                if exp_val > 0:
+                    apns_expiration = exp_val
+            except (ValueError, TypeError):
+                apns_expiration = None
+        if has_apns:
+            apns_payload = build_apns_payload(
+                msg,
+                channel_name=channel_name,
+                allow_critical=self._apns_config.critical_alerts_enabled,
+            )
+
         outcomes: list[tuple[str, dict[str, Any]]] = []
         if len(matched_devices) <= 1:
             for dev in matched_devices:
-                res = self._deliver_one_device(dev, push_payload, priv_pem, pub_b64, subject, urgency, topic)
+                res = self._deliver_one_device(
+                    dev,
+                    push_payload,
+                    priv_pem,
+                    pub_b64,
+                    subject,
+                    urgency,
+                    topic,
+                    apns_payload=apns_payload,
+                    apns_push_type=apns_push_type,
+                    apns_priority=apns_priority,
+                    apns_expiration=apns_expiration,
+                )
                 outcomes.append((dev["id"], res))
         else:
             future_map = {
@@ -1551,6 +1714,10 @@ class PosterService:
                     subject,
                     urgency,
                     topic,
+                    apns_payload=apns_payload,
+                    apns_push_type=apns_push_type,
+                    apns_priority=apns_priority,
+                    apns_expiration=apns_expiration,
                 ): dev["id"]
                 for dev in matched_devices
             }
@@ -1610,12 +1777,22 @@ class PosterService:
         return {"sent": sent, "failed": failed, "pruned": pruned}
 
     def send_device_test(self, dev_id: str) -> dict[str, Any]:
+        ch_type = "webpush"
+        with self.db.tx(write=False) as conn:
+            row = conn.execute("SELECT channel_type FROM devices WHERE id=?", (dev_id,)).fetchone()
+            if row and row["channel_type"]:
+                ch_type = str(row["channel_type"])
+        summary = (
+            "APNs 原生推送通道连接正常，点开可查看实时富文本与数据卡片。"
+            if ch_type == "apns"
+            else "Web Push 通道连接正常，点开可查看实时富文本与数据卡片。"
+        )
         test_msg = {
             "id": 0,
             "card_key": f"test-{dev_id}",
             "channel": "default",
             "title": "Poster 推送测试",
-            "summary": "Web Push 通道连接正常，点开可查看实时富文本与数据卡片。",
+            "summary": summary,
             "icon": "/assets/icon-192.png",
             "level": "active",
             "badge": self.unread_count(),

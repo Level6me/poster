@@ -359,8 +359,10 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not pwd:
             return True
         auth = self.headers.get("Authorization", "").strip()
-        if auth.lower().startswith("bearer ") and hmac.compare_digest(auth[7:].strip(), pwd):
-            return True
+        if auth.lower().startswith("bearer "):
+            bearer = auth[7:].strip()
+            if hmac.compare_digest(bearer, pwd) or _verify_session(bearer, self._session_secret()):
+                return True
         cookie_hdr = self.headers.get("Cookie", "")
         if cookie_hdr:
             c = SimpleCookie()
@@ -568,16 +570,15 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _handle_media_upload(self) -> None:
         from .schema import LIMITS
 
-        authed = False
-        token = self._extract_push_key()
-        if token:
-            key_rec, limited = self._verify_push_key_with_limit(token)
-            if limited:
-                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
-                return
-            authed = bool(key_rec)
-        if not authed and self._is_app_authed():
-            authed = True
+        authed = self._is_app_authed()
+        if not authed:
+            token = self._extract_push_key()
+            if token:
+                key_rec, limited = self._verify_push_key_with_limit(token)
+                if limited:
+                    self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                    return
+                authed = bool(key_rec)
         if not authed:
             self._respond_json(401, {"error": "unauthorized", "message": "需要有效的推送密钥或已登录会话"})
             return
@@ -828,8 +829,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             q = self._query_dict(parsed.query)
             if path == "/api/app/bootstrap":
                 keys = self.svc.list_push_keys()
+                apns_st = self.svc.apns_status()
                 payload_out: dict[str, Any] = {
                     "vapid_public_key": self.svc.get_setting("vapid_public_b64"),
+                    "apns": apns_st,
                     "channels": self.svc.list_channels(),
                     "devices": self.svc.list_devices(),
                     "keys": keys,
@@ -837,6 +840,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "settings": {
                         "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
                         "critical_bark_url": self.svc.get_setting("critical_bark_url", ""),
+                        "apns_configured": apns_st["configured"],
+                        "apns_default_env": apns_st["default_env"],
                     },
                     "auth_required": bool(getattr(self.server, "admin_password", "")),
                 }
@@ -928,6 +933,40 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._handle_media_upload()
             return
 
+        if path == "/api/v1/register":
+            limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            expected = getattr(self.server, "admin_password", "")
+            if expected:
+                pwd_ok = hmac.compare_digest(str(body.get("password") or ""), expected)
+                key_ok = bool(self.svc.verify_push_key(str(body.get("key") or "")))
+                if not (self._is_app_authed() or pwd_ok or key_ok):
+                    limiter.record(ip)
+                    self._respond_json(401, {"error": "unauthorized", "message": "服务器已开启访问保护，请提供访问密码"})
+                    return
+            try:
+                res = self.svc.register_mobile_client(body)
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            if expected:
+                mobile_exp = int(time.time()) + 86400 * 90
+                res["token"] = _sign_session(mobile_exp, self._session_secret())
+                res["expires_at"] = mobile_exp
+            else:
+                res["token"] = ""
+                res["expires_at"] = 0
+            self._respond_json(200, res)
+            return
+
         if path == "/api/v1/push":
             key_rec, limited = self._verify_push_key_with_limit(self._extract_push_key())
             if limited:
@@ -953,7 +992,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         if path == "/api/app/auth/login":
             expected = getattr(self.server, "admin_password", "")
             if not expected:
-                self._respond_json(200, {"ok": True})
+                self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
                 return
             limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
             ip = self._client_ip()
@@ -967,16 +1006,37 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if hmac.compare_digest(str(body.get("password") or ""), expected):
                 limiter.clear(ip)
-                exp = int(time.time()) + 86400 * 30
+                now_ts = int(time.time())
+                cookie_exp = now_ts + 86400 * 30
+                mobile_exp = now_ts + 86400 * 90
+                secret = self._session_secret()
+                mobile_token = _sign_session(mobile_exp, secret)
                 secure_flag = "; Secure" if self._is_https_request() else ""
                 cookie = (
-                    f"poster_session={_sign_session(exp, self._session_secret())}; "
+                    f"poster_session={_sign_session(cookie_exp, secret)}; "
                     f"Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={86400 * 30}"
                 )
-                self._respond_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
+                self._respond_json(
+                    200,
+                    {"ok": True, "token": mobile_token, "expires_at": mobile_exp},
+                    extra_headers={"Set-Cookie": cookie},
+                )
             else:
                 limiter.record(ip)
                 self._respond_json(401, {"error": "invalid_password", "message": "密码错误"})
+            return
+
+        if path == "/api/app/auth/refresh":
+            if not self._is_app_authed():
+                self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
+                return
+            expected = getattr(self.server, "admin_password", "")
+            if not expected:
+                self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
+                return
+            mobile_exp = int(time.time()) + 86400 * 90
+            mobile_token = _sign_session(mobile_exp, self._session_secret())
+            self._respond_json(200, {"ok": True, "token": mobile_token, "expires_at": mobile_exp})
             return
 
         if path == "/api/app/auth/logout":
@@ -1030,6 +1090,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/app/devices/unsubscribe":
                 deleted = self.svc.unregister_device_by_endpoint(str(body.get("endpoint") or ""))
+                self._respond_json(200, {"ok": True, "deleted": deleted})
+                return
+            if path == "/api/app/devices/apns/unsubscribe":
+                deleted = self.svc.unregister_apns_device(str(body.get("apns_token") or ""))
                 self._respond_json(200, {"ok": True, "deleted": deleted})
                 return
             m_dev_test = re.fullmatch(r"/api/app/devices/([^/]+)/test", path)

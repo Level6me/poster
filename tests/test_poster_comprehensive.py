@@ -15,13 +15,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+from poster.apns import (
+    APNS_MAX_PAYLOAD_BYTES,
+    APNsConfig,
+    build_apns_jwt,
+    invalidate_apns_jwt_cache,
+    normalize_apns_token,
+    send_apns_push,
+    serialize_apns_payload,
+)
 from poster.db import PosterDB
+from poster.schema import build_apns_payload
 from poster.server import PosterHTTPServer
 from poster.service import PosterService
 from poster.webpush import (
+    b64url_decode,
     build_vapid_headers,
     decrypt_payload_aes128gcm,
     encrypt_payload_aes128gcm,
@@ -1415,6 +1428,477 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertEqual(json.loads(raw_on.decode("utf-8"))["show_in_inbox"], 1)
         self.assertEqual(self.svc.unread_count(), 2)
         self.assertEqual(self.svc.list_messages()["total"], 3)
+
+
+class TestAPNsAndMobileAuth(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmpdir.name) / "poster.db"
+        self.db = PosterDB(self.db_path)
+        self.priv_pem, _ = generate_vapid_keypair()
+        self.apns_cfg = APNsConfig(
+            key_id="KEY1234567",
+            team_id="TEAM123456",
+            bundle_id="com.level6me.poster",
+            private_key_pem=self.priv_pem,
+            default_env="production",
+            critical_alerts_enabled=False,
+        )
+        self.webpush_calls: list[dict] = []
+        self.apns_calls: list[dict] = []
+        self.next_apns_result: dict | None = None
+
+        def fake_wp(**kwargs):
+            self.webpush_calls.append(kwargs)
+            return {"ok": True, "status": 201, "gone": False, "error": ""}
+
+        def fake_apns(**kwargs):
+            self.apns_calls.append(kwargs)
+            if self.next_apns_result is not None:
+                res = dict(self.next_apns_result)
+                self.next_apns_result = None
+                return res
+            return {"ok": True, "status": 200, "gone": False, "reason": "", "apns_id": "apns-uuid-1", "error": ""}
+
+        self.svc = PosterService(
+            self.db,
+            start_background=False,
+            web_push_sender=fake_wp,
+            apns_sender=fake_apns,
+            apns_config=self.apns_cfg,
+        )
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="mobile-secret")
+        self.port = self.server.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.svc.shutdown()
+        self.tmpdir.cleanup()
+
+    def _raw_req(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k: v for k, v in resp.getheaders()}
+            return resp.status, hdrs, raw
+        finally:
+            conn.close()
+
+    def test_apns_jwt_signing_caching_and_payload_budget(self) -> None:
+        invalidate_apns_jwt_cache()
+        jwt1 = build_apns_jwt("KEY1234567", "TEAM123456", self.priv_pem)
+        jwt2 = build_apns_jwt("KEY1234567", "TEAM123456", self.priv_pem)
+        self.assertEqual(jwt1, jwt2)
+
+        parts = jwt1.split(".")
+        self.assertEqual(len(parts), 3)
+        hdr = json.loads(b64url_decode(parts[0]).decode("utf-8"))
+        claims = json.loads(b64url_decode(parts[1]).decode("utf-8"))
+        self.assertEqual(hdr, {"alg": "ES256", "kid": "KEY1234567"})
+        self.assertEqual(claims["iss"], "TEAM123456")
+        self.assertIsInstance(claims["iat"], int)
+
+        # Verify ECDSA P-256 signature with matching public key
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+        priv_key = load_pem_private_key(self.priv_pem.encode("ascii"), password=None)
+        raw_sig = b64url_decode(parts[2])
+        self.assertEqual(len(raw_sig), 64)
+        der_sig = encode_dss_signature(int.from_bytes(raw_sig[:32], "big"), int.from_bytes(raw_sig[32:], "big"))
+        priv_key.public_key().verify(der_sig, f"{parts[0]}.{parts[1]}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+
+        # Oversized UTF-8 payload must be cleanly trimmed to <= 4096 bytes and remain valid JSON
+        huge_payload = {
+            "aps": {
+                "alert": {
+                    "title": "告警标题" * 20,
+                    "subtitle": "副标题" * 30,
+                    "body": "这是一段非常长的中文告警摘要内容🚀" * 180,
+                },
+                "mutable-content": 1,
+                "interruption-level": "time-sensitive",
+            },
+            "poster": {
+                "v": 1,
+                "id": 99,
+                "copy": "验证码" * 400,
+                "media_urls": [f"/media/{i:032x}.png" for i in range(8)],
+                "url": "https://example.com/" + "a" * 300,
+            },
+        }
+        wire = serialize_apns_payload(huge_payload, max_bytes=APNS_MAX_PAYLOAD_BYTES)
+        self.assertLessEqual(len(wire), APNS_MAX_PAYLOAD_BYTES)
+        parsed = json.loads(wire.decode("utf-8"))
+        self.assertIn("aps", parsed)
+        self.assertIn("poster", parsed)
+
+    def test_build_apns_payload_levels_privacy_media_and_retract(self) -> None:
+        m1 = f"/media/{'a' * 32}.png"
+        m2 = f"/media/{'b' * 32}.webp"
+        m3 = f"/media/{'c' * 32}.jpg"
+        msg = {
+            "id": 42,
+            "kind": "message",
+            "card_key": "cpu-node-1",
+            "channel": "alerts",
+            "thread": "cpu",
+            "title": "CPU 负载过高",
+            "subtitle": "树莓派 5",
+            "summary": "负载达到 98%",
+            "icon": m1,
+            "image": m2,
+            "images": [m2, m3],
+            "blocks": [{"type": "gallery", "items": [{"url": m3}, {"url": m1}]}],
+            "url": "https://monitor.example.com/1",
+            "copy": "839201",
+            "auto_copy": True,
+            "level": "timeSensitive",
+            "tone": "danger",
+            "badge": 7,
+            "privacy": False,
+        }
+        p = build_apns_payload(msg, channel_name="系统告警")
+        self.assertEqual(p["aps"]["alert"]["title"], "CPU 负载过高")
+        self.assertEqual(p["aps"]["alert"]["subtitle"], "树莓派 5")
+        self.assertEqual(p["aps"]["thread-id"], "alerts:cpu")
+        self.assertEqual(p["aps"]["mutable-content"], 1)
+        self.assertEqual(p["aps"]["interruption-level"], "time-sensitive")
+        self.assertEqual(p["aps"]["category"], "POSTER_MESSAGE_COPY")
+        self.assertEqual(p["aps"]["badge"], 7)
+        self.assertEqual(p["poster"]["media_urls"], [m2, m3, m1])
+        self.assertTrue(p["poster"]["auto_copy"])
+        self.assertEqual(p["poster"]["channel_name"], "系统告警")
+
+        # Critical with allow_critical=False downgrades interruption-level safely; True sends critical sound dict
+        crit_msg = dict(msg, level="critical")
+        p_crit_no = build_apns_payload(crit_msg, allow_critical=False)
+        self.assertEqual(p_crit_no["aps"]["interruption-level"], "time-sensitive")
+        self.assertEqual(p_crit_no["aps"]["sound"], "default")
+        p_crit_yes = build_apns_payload(crit_msg, allow_critical=True)
+        self.assertEqual(p_crit_yes["aps"]["interruption-level"], "critical")
+        self.assertEqual(p_crit_yes["aps"]["sound"]["critical"], 1)
+
+        # Privacy mode masks all sensitive details
+        priv_p = build_apns_payload(dict(msg, privacy=True))
+        self.assertEqual(priv_p["aps"]["alert"]["title"], "私密消息")
+        self.assertEqual(priv_p["poster"]["icon"], "")
+        self.assertEqual(priv_p["poster"]["image"], "")
+        self.assertEqual(priv_p["poster"]["copy"], "")
+        self.assertFalse(priv_p["poster"]["auto_copy"])
+        self.assertNotIn("media_urls", priv_p["poster"])
+
+        # Retract mode builds silent background payload
+        ret_p = build_apns_payload({"id": 42, "card_key": "cpu-node-1", "channel": "alerts", "delete": True, "badge": 2})
+        self.assertEqual(ret_p["aps"], {"content-available": 1, "badge": 2})
+        self.assertTrue(ret_p["poster"]["delete"])
+        self.assertEqual(ret_p["poster"]["tag"], "cpu-node-1")
+
+    def test_send_apns_push_http_responses_retry_and_gone(self) -> None:
+        token_hex = "a1b2c3d4" * 8  # 64 hex chars
+
+        class _FakeResp:
+            def __init__(self, status: int, text: str = "", headers: dict[str, str] | None = None):
+                self.status_code = status
+                self.text = text
+                self.headers = headers or {}
+                self.reason_phrase = ""
+
+        class _FakeClient:
+            def __init__(self, responses: list[_FakeResp]):
+                self.responses = list(responses)
+                self.calls: list[dict] = []
+
+            def post(self, url: str, *, content: bytes, headers: dict[str, str], timeout: float):
+                self.calls.append({"url": url, "content": content, "headers": dict(headers), "timeout": timeout})
+                return self.responses.pop(0)
+
+        # 1. Unconfigured APNs returns structured error without crashing
+        res_unconf = send_apns_push(token_hex, {"aps": {"alert": {"title": "Hi"}}}, config=APNsConfig())
+        self.assertFalse(res_unconf["ok"])
+        self.assertEqual(res_unconf["reason"], "APNsNotConfigured")
+
+        # 2. 403 ExpiredProviderToken triggers automatic JWT refresh & retry -> 200
+        fc_retry = _FakeClient(
+            [
+                _FakeResp(403, '{"reason":"ExpiredProviderToken"}'),
+                _FakeResp(200, "", {"apns-id": "uuid-ok-200"}),
+            ]
+        )
+        res_ok = send_apns_push(
+            f"<{token_hex.upper()}>",
+            {"aps": {"alert": {"title": "测试"}}},
+            config=self.apns_cfg,
+            apns_env="sandbox",
+            collapse_id="card-1",
+            expiration=1900000000,
+            client=fc_retry,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["status"], 200)
+        self.assertEqual(res_ok["apns_id"], "uuid-ok-200")
+        self.assertEqual(len(fc_retry.calls), 2)
+        self.assertTrue(fc_retry.calls[0]["url"].startswith("https://api.sandbox.push.apple.com/3/device/"))
+        self.assertEqual(fc_retry.calls[0]["headers"]["apns-topic"], "com.level6me.poster")
+        self.assertEqual(fc_retry.calls[0]["headers"]["apns-collapse-id"], "card-1")
+        self.assertEqual(fc_retry.calls[0]["headers"]["apns-expiration"], "1900000000")
+
+        # 3. 410 Unregistered & 400 BadDeviceToken -> gone=True; 429 -> gone=False
+        fc_errs = _FakeClient(
+            [
+                _FakeResp(410, '{"reason":"Unregistered"}'),
+                _FakeResp(400, '{"reason":"BadDeviceToken"}'),
+                _FakeResp(429, '{"reason":"TooManyRequests"}'),
+            ]
+        )
+        r410 = send_apns_push(token_hex, {"aps": {}}, config=self.apns_cfg, client=fc_errs)
+        self.assertFalse(r410["ok"])
+        self.assertTrue(r410["gone"])
+        r400 = send_apns_push(token_hex, {"aps": {}}, config=self.apns_cfg, client=fc_errs)
+        self.assertFalse(r400["ok"])
+        self.assertTrue(r400["gone"])
+        r429 = send_apns_push(token_hex, {"aps": {}}, config=self.apns_cfg, client=fc_errs)
+        self.assertFalse(r429["ok"])
+        self.assertFalse(r429["gone"])
+
+    def test_dual_channel_apns_and_webpush_delivery_and_410_prune(self) -> None:
+        p256dh_b64, auth_b64, _, _ = _make_fake_subscription()
+        wp_dev = self.svc.register_device(
+            {
+                "name": "Safari PWA",
+                "platform": "iOS PWA",
+                "endpoint": "https://web.push.apple.com/QHsTestDualChannel",
+                "p256dh": p256dh_b64,
+                "auth": auth_b64,
+            }
+        )
+        self.assertEqual(wp_dev["channel_type"], "webpush")
+
+        tok = "0123456789abcdef" * 4
+        apns_dev = self.svc.register_device(
+            {
+                "channel_type": "apns",
+                "name": "iPhone 16 Pro",
+                "platform": "iOS 18.1",
+                "apns_token": tok.upper(),
+                "apns_env": "sandbox",
+                "bundle_id": "com.level6me.poster",
+                "app_version": "1.0.0 (1)",
+                "subscribed_channels": ["default", "alerts"],
+            }
+        )
+        self.assertEqual(apns_dev["channel_type"], "apns")
+        self.assertEqual(apns_dev["apns_env"], "sandbox")
+        self.assertEqual(apns_dev["token_suffix"], tok[-8:])
+        self.assertNotIn("apns_token", apns_dev)
+
+        # Re-registering same token in production updates existing row & preserves subscriptions when omitted
+        apns_dev2 = self.svc.register_device(
+            {
+                "channel_type": "apns",
+                "name": "iPhone 16 Pro",
+                "apns_token": tok,
+                "apns_env": "production",
+                "app_version": "1.0.1 (2)",
+            }
+        )
+        self.assertEqual(apns_dev2["id"], apns_dev["id"])
+        self.assertEqual(apns_dev2["apns_env"], "production")
+        self.assertEqual(apns_dev2["subscribed_channels"], ["default", "alerts"])
+        self.assertEqual(len(self.svc.list_devices()), 2)
+
+        # Push message fans out to BOTH Web Push and APNs
+        pushed = self.svc.push(
+            {"channel": "alerts", "title": "双通道通知", "body": "内容测试", "level": "timeSensitive"},
+            sync_delivery=True,
+        )
+        self.assertEqual(pushed["delivery"]["sent"], 2)
+        self.assertEqual(len(self.webpush_calls), 1)
+        self.assertEqual(len(self.apns_calls), 1)
+        self.assertEqual(self.apns_calls[0]["device_token"], tok)
+        self.assertEqual(self.apns_calls[0]["apns_env"], "production")
+        self.assertEqual(self.apns_calls[0]["push_type"], "alert")
+        self.assertEqual(self.apns_calls[0]["payload"]["aps"]["interruption-level"], "time-sensitive")
+
+        # Device test push works for APNs device
+        res_test = self.svc.send_device_test(apns_dev["id"])
+        self.assertEqual(res_test["sent"], 1)
+        self.assertIn("APNs", self.apns_calls[-1]["payload"]["aps"]["alert"]["body"])
+
+        # Deleting message dispatches silent background retraction to APNs
+        self.assertTrue(self.svc.delete_by_key_or_id(str(pushed["message"]["id"]), sync_delivery=True))
+        self.assertEqual(self.apns_calls[-1]["push_type"], "background")
+        self.assertEqual(self.apns_calls[-1]["priority"], 5)
+        self.assertTrue(self.apns_calls[-1]["payload"]["poster"]["delete"])
+
+        # APNs 410 Unregistered prunes device (active=0)
+        self.next_apns_result = {"ok": False, "status": 410, "gone": True, "reason": "Unregistered", "error": "APNs HTTP 410: Unregistered"}
+        res_gone = self.svc.push({"channel": "default", "title": "失效测试", "body": "test"}, sync_delivery=True)
+        self.assertEqual(res_gone["delivery"]["pruned"], 1)
+        devs_after = {d["id"]: d for d in self.svc.list_devices()}
+        self.assertFalse(devs_after[apns_dev["id"]]["active"])
+        self.assertIn("410", devs_after[apns_dev["id"]]["last_error"])
+
+    def test_mobile_bearer_auth_refresh_sse_media_and_apns_routes(self) -> None:
+        import http.client
+
+        # 1. Login returns mobile Bearer token + expires_at
+        st_login, _, raw_login = self._raw_req(
+            "POST",
+            "/api/app/auth/login",
+            body=json.dumps({"password": "mobile-secret"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_login, 200)
+        login_obj = json.loads(raw_login.decode("utf-8"))
+        token = login_obj["token"]
+        self.assertTrue(token and "." in token)
+        self.assertGreater(login_obj["expires_at"], int(time.time()) + 86400 * 80)
+
+        # Invalid Bearer rejected
+        st_bad, _, _ = self._raw_req("GET", "/api/app/bootstrap", headers={"Authorization": "Bearer 9999999999.bad"})
+        self.assertEqual(st_bad, 401)
+
+        bearer_hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        # 2. Bootstrap exposes apns status without leaking private key
+        st_boot, _, raw_boot = self._raw_req("GET", "/api/app/bootstrap", headers=bearer_hdrs)
+        self.assertEqual(st_boot, 200)
+        boot = json.loads(raw_boot.decode("utf-8"))
+        self.assertTrue(boot["apns"]["configured"])
+        self.assertTrue(boot["settings"]["apns_configured"])
+        self.assertNotIn("PRIVATE KEY", raw_boot.decode("utf-8"))
+
+        # 3. Register APNs device + test + unsubscribe via Bearer auth
+        apns_tok = "fedcba9876543210" * 4
+        st_reg, _, raw_reg = self._raw_req(
+            "POST",
+            "/api/app/devices",
+            body=json.dumps({"channel_type": "apns", "name": "My iPhone", "apns_token": apns_tok, "apns_env": "sandbox"}).encode("utf-8"),
+            headers=bearer_hdrs,
+        )
+        self.assertEqual(st_reg, 200)
+        dev_id = json.loads(raw_reg.decode("utf-8"))["id"]
+
+        st_test, _, raw_test = self._raw_req("POST", f"/api/app/devices/{dev_id}/test", body=b"{}", headers=bearer_hdrs)
+        self.assertEqual(st_test, 200)
+        self.assertEqual(json.loads(raw_test.decode("utf-8"))["sent"], 1)
+
+        # 4. Upload PNG via /api/v1/media using Bearer session token (must NOT trip push_key_limiter)
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        st_media, _, raw_media = self._raw_req(
+            "POST",
+            "/api/v1/media",
+            body=tiny_png,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "image/png"},
+        )
+        self.assertEqual(st_media, 200)
+        self.assertTrue(json.loads(raw_media.decode("utf-8"))["url"].startswith("/media/"))
+        self.assertFalse(self.server.push_key_limiter.is_limited("127.0.0.1"))
+
+        # 5. SSE /api/app/stream works with Bearer session token
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/app/stream", headers={"Authorization": f"Bearer {token}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            first_line = resp.readline().decode("utf-8")
+            second_line = resp.readline().decode("utf-8")
+            self.assertIn("event: connected", first_line)
+            self.assertIn("unread", second_line)
+        finally:
+            conn.close()
+
+        # 6. Refresh token returns valid Bearer token
+        st_ref, _, raw_ref = self._raw_req("POST", "/api/app/auth/refresh", body=b"{}", headers=bearer_hdrs)
+        self.assertEqual(st_ref, 200)
+        ref_tok = json.loads(raw_ref.decode("utf-8"))["token"]
+        st_check, _, _ = self._raw_req("GET", "/api/app/auth/status", headers={"Authorization": f"Bearer {ref_tok}"})
+        self.assertEqual(st_check, 200)
+
+        # 7. Unsubscribe APNs device
+        st_unsub, _, raw_unsub = self._raw_req(
+            "POST",
+            "/api/app/devices/apns/unsubscribe",
+            body=json.dumps({"apns_token": apns_tok}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {ref_tok}", "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_unsub, 200)
+        self.assertTrue(json.loads(raw_unsub.decode("utf-8"))["deleted"])
+        self.assertEqual(len(self.svc.list_devices()), 0)
+
+    def test_bark_style_register_auto_generates_random_key_and_binds_apns(self) -> None:
+        # Start a zero-password (Bark-style default) server instance
+        srv_open = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="")
+        port_open = srv_open.server_address[1]
+        t_open = threading.Thread(target=srv_open.serve_forever, daemon=True)
+        t_open.start()
+        try:
+            import http.client
+
+            def req(method: str, path: str, payload: dict | None = None) -> tuple[int, dict]:
+                conn = http.client.HTTPConnection("127.0.0.1", port_open, timeout=5)
+                try:
+                    raw = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    hdrs = {"Content-Type": "application/json"} if raw is not None else {}
+                    conn.request(method, path, body=raw, headers=hdrs)
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            # 1. Add server without APNs token yet -> auto-generates random pst_ key
+            st1, obj1 = req("POST", "/api/v1/register", {"name": "iPhone 16 Pro"})
+            self.assertEqual(st1, 200)
+            self.assertTrue(obj1["ok"])
+            gen_key = obj1["key"]
+            self.assertTrue(gen_key.startswith("pst_"))
+            self.assertIsNone(obj1["device"])
+
+            # 2. Re-register with same key once APNs token arrives -> reuses exact key & binds APNs device
+            tok = "abcdef0123456789" * 4
+            st2, obj2 = req(
+                "POST",
+                "/api/v1/register",
+                {
+                    "key": gen_key,
+                    "name": "iPhone 16 Pro",
+                    "apns_token": tok,
+                    "apns_env": "sandbox",
+                    "bundle_id": "com.poster.app",
+                    "app_version": "1.0.0",
+                },
+            )
+            self.assertEqual(st2, 200)
+            self.assertEqual(obj2["key"], gen_key)
+            self.assertEqual(obj2["device"]["channel_type"], "apns")
+            self.assertEqual(obj2["device"]["apns_env"], "sandbox")
+
+            # 3. Generated key works immediately for Bark-style shorthand push URL
+            st3, obj3 = req("GET", f"/p/{gen_key}/{urllib.parse.quote('测试标题')}/{urllib.parse.quote('测试正文')}")
+            self.assertEqual(st3, 200)
+            self.assertTrue(obj3["ok"])
+        finally:
+            srv_open.shutdown()
+            srv_open.server_close()
 
 
 if __name__ == "__main__":

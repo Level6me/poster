@@ -1,0 +1,446 @@
+"""Native Apple Push Notification service (APNs) HTTP/2 + ES256 JWT delivery client."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+try:
+    import httpx as _httpx
+except ImportError:
+    _httpx = None  # type: ignore[assignment]
+
+try:
+    import h2 as _h2  # noqa: F401
+    _HAS_HTTP2 = True
+except ImportError:
+    _HAS_HTTP2 = False
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+from .webpush import _truncate_utf8, b64url_encode
+
+logger = logging.getLogger(__name__)
+
+APNS_PRODUCTION_HOST = "https://api.push.apple.com"
+APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com"
+APNS_MAX_PAYLOAD_BYTES = 4096
+APNS_JWT_REFRESH_SECONDS = 2700  # 45 minutes (Apple allows up to 60 minutes)
+APNS_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,256}$")
+VALID_APNS_ENVS = {"production", "sandbox"}
+APNS_GONE_REASONS = {
+    "Unregistered",
+    "BadDeviceToken",
+    "DeviceTokenNotForTopic",
+    "TopicDisallowed",
+}
+
+_KEY_CACHE_LOCK = threading.Lock()
+_KEY_CACHE: dict[str, ec.EllipticCurvePrivateKey] = {}
+_JWT_CACHE_LOCK = threading.Lock()
+_JWT_CACHE: dict[tuple[str, str, str], tuple[int, str]] = {}
+_CLIENT_LOCK = threading.Lock()
+_CLIENTS: dict[str, Any] = {}
+
+
+@dataclass(frozen=True)
+class APNsConfig:
+    key_id: str = ""
+    team_id: str = ""
+    bundle_id: str = ""
+    private_key_pem: str = ""
+    default_env: str = "production"
+    critical_alerts_enabled: bool = False
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.key_id and self.team_id and self.bundle_id and self.private_key_pem)
+
+    @classmethod
+    def from_env(cls) -> "APNsConfig":
+        key_id = os.getenv("POSTER_APNS_KEY_ID", "").strip()
+        team_id = os.getenv("POSTER_APNS_TEAM_ID", "").strip()
+        bundle_id = os.getenv("POSTER_APNS_BUNDLE_ID", "").strip()
+        raw_p8 = os.getenv("POSTER_APNS_KEY_P8", "").strip()
+        if raw_p8:
+            private_key_pem = raw_p8.replace("\\n", "\n")
+        else:
+            key_path = os.getenv("POSTER_APNS_KEY_PATH", "/data/apns_auth_key.p8").strip()
+            private_key_pem = ""
+            if key_path:
+                fp = Path(key_path)
+                if fp.is_file():
+                    try:
+                        private_key_pem = fp.read_text(encoding="utf-8").strip()
+                    except OSError as exc:
+                        logger.warning("Failed to read APNs key file %s: %s", key_path, exc)
+        use_sandbox = os.getenv("POSTER_APNS_USE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+        critical_alerts = os.getenv("POSTER_APNS_CRITICAL_ALERTS", "").strip().lower() in {"1", "true", "yes"}
+        return cls(
+            key_id=key_id,
+            team_id=team_id,
+            bundle_id=bundle_id,
+            private_key_pem=private_key_pem,
+            default_env="sandbox" if use_sandbox else "production",
+            critical_alerts_enabled=critical_alerts,
+        )
+
+
+def normalize_apns_token(token: str) -> str:
+    """Clean and validate an APNs hex device token."""
+    cleaned = re.sub(r"[\s<>-]+", "", str(token or "")).lower()
+    if not APNS_TOKEN_RE.fullmatch(cleaned):
+        raise ValueError("无效的 APNs Device Token（须为 32~256 位十六进制字符串）")
+    return cleaned
+
+
+def normalize_apns_env(env: str, default: str = "production") -> str:
+    val = str(env or "").strip().lower()
+    if val in {"sandbox", "dev", "development", "debug"}:
+        return "sandbox"
+    if val in {"production", "prod", "release"}:
+        return "production"
+    return default if default in VALID_APNS_ENVS else "production"
+
+
+def load_apns_private_key(private_pem: str) -> ec.EllipticCurvePrivateKey:
+    pem_bytes = private_pem.strip().encode("ascii")
+    pem_hash = hashlib.sha256(pem_bytes).hexdigest()
+    with _KEY_CACHE_LOCK:
+        cached = _KEY_CACHE.get(pem_hash)
+        if cached is not None:
+            return cached
+    key = serialization.load_pem_private_key(pem_bytes, password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey):
+        raise ValueError("APNs Auth Key (.p8) 须为 EC P-256 私钥")
+    with _KEY_CACHE_LOCK:
+        if len(_KEY_CACHE) >= 16:
+            _KEY_CACHE.clear()
+        _KEY_CACHE[pem_hash] = key
+    return key
+
+
+def invalidate_apns_jwt_cache() -> None:
+    with _JWT_CACHE_LOCK:
+        _JWT_CACHE.clear()
+
+
+def build_apns_jwt(
+    key_id: str,
+    team_id: str,
+    private_pem: str,
+    *,
+    now: int | None = None,
+    force_refresh: bool = False,
+) -> str:
+    """Build and cache an Apple APNs ES256 provider JWT (refreshed every 45 min)."""
+    if not key_id or not team_id or not private_pem:
+        raise ValueError("APNs JWT 签发缺少 key_id / team_id / private_pem")
+    ts = int(time.time()) if now is None else int(now)
+    pem_fp = hashlib.sha256(private_pem.strip().encode("ascii")).hexdigest()[:16]
+    cache_key = (key_id.strip(), team_id.strip(), pem_fp)
+
+    if not force_refresh and now is None:
+        with _JWT_CACHE_LOCK:
+            hit = _JWT_CACHE.get(cache_key)
+            if hit is not None and (ts - hit[0]) < APNS_JWT_REFRESH_SECONDS:
+                return hit[1]
+
+    header = {"alg": "ES256", "kid": key_id.strip()}
+    claims = {"iss": team_id.strip(), "iat": ts}
+    signing_input = (
+        b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        + "."
+        + b64url_encode(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    ).encode("ascii")
+
+    private_key = load_apns_private_key(private_pem)
+    der_sig = private_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    token = signing_input.decode("ascii") + "." + b64url_encode(raw_sig)
+
+    if now is None:
+        with _JWT_CACHE_LOCK:
+            if len(_JWT_CACHE) >= 16:
+                _JWT_CACHE.clear()
+            _JWT_CACHE[cache_key] = (ts, token)
+    return token
+
+
+def serialize_apns_payload(payload: dict[str, Any], max_bytes: int = APNS_MAX_PAYLOAD_BYTES) -> bytes:
+    """Serialize APNs JSON payload while guaranteeing UTF-8 byte length <= max_bytes (4096)."""
+
+    def _encode(obj: dict[str, Any]) -> bytes:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    raw = _encode(payload)
+    if len(raw) <= max_bytes:
+        return raw
+
+    trimmed: dict[str, Any] = json.loads(raw.decode("utf-8"))
+    poster_ext = trimmed.get("poster") if isinstance(trimmed.get("poster"), dict) else None
+    aps = trimmed.get("aps") if isinstance(trimmed.get("aps"), dict) else None
+    alert = aps.get("alert") if isinstance(aps, dict) and isinstance(aps.get("alert"), dict) else None
+
+    # Step 1: trim or drop copy field
+    if poster_ext and poster_ext.get("copy"):
+        poster_ext["copy"] = _truncate_utf8(str(poster_ext["copy"]), 256)
+        raw = _encode(trimmed)
+        if len(raw) <= max_bytes:
+            return raw
+        poster_ext["copy"] = ""
+        raw = _encode(trimmed)
+        if len(raw) <= max_bytes:
+            return raw
+
+    # Step 2: trim media_urls from the tail
+    if poster_ext and isinstance(poster_ext.get("media_urls"), list):
+        urls = poster_ext["media_urls"]
+        while urls and len(raw) > max_bytes:
+            urls.pop()
+            if not urls:
+                poster_ext.pop("media_urls", None)
+            raw = _encode(trimmed)
+        if len(raw) <= max_bytes:
+            return raw
+
+    # Step 3: trim alert body
+    if alert and isinstance(alert.get("body"), str) and alert["body"]:
+        over = len(raw) - max_bytes
+        body_bytes = len(alert["body"].encode("utf-8"))
+        keep = max(0, body_bytes - over - 6)
+        alert["body"] = (_truncate_utf8(alert["body"], keep) + "…") if keep > 0 else ""
+        raw = _encode(trimmed)
+        if len(raw) <= max_bytes:
+            return raw
+
+    # Step 4: trim subtitle, url, icon/image, and title as last resort
+    if alert and isinstance(alert.get("subtitle"), str) and alert["subtitle"]:
+        alert["subtitle"] = ""
+        raw = _encode(trimmed)
+        if len(raw) <= max_bytes:
+            return raw
+
+    if poster_ext:
+        for drop_key in ("url", "icon", "image"):
+            if poster_ext.get(drop_key):
+                poster_ext[drop_key] = ""
+                raw = _encode(trimmed)
+                if len(raw) <= max_bytes:
+                    return raw
+
+    if alert and isinstance(alert.get("title"), str) and alert["title"]:
+        over = len(raw) - max_bytes
+        title_bytes = len(alert["title"].encode("utf-8"))
+        keep = max(12, title_bytes - over - 6)
+        alert["title"] = _truncate_utf8(alert["title"], keep) + "…"
+        raw = _encode(trimmed)
+
+    return raw
+
+
+def _get_apns_httpx_client(apns_env: str) -> Any:
+    if _httpx is None:
+        raise RuntimeError("未安装 httpx，无法发送 APNs 推送")
+    if not _HAS_HTTP2:
+        raise RuntimeError("未安装 h2（请安装 httpx[http2]），Apple APNs 强制要求 HTTP/2")
+    env_key = normalize_apns_env(apns_env)
+    with _CLIENT_LOCK:
+        client = _CLIENTS.get(env_key)
+        if client is None:
+            client = _httpx.Client(
+                http2=True,
+                follow_redirects=False,
+                limits=_httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=120.0,
+                ),
+            )
+            _CLIENTS[env_key] = client
+        return client
+
+
+def close_apns_clients() -> None:
+    with _CLIENT_LOCK:
+        clients = list(_CLIENTS.values())
+        _CLIENTS.clear()
+    for client in clients:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _sanitize_collapse_id(collapse_id: str) -> str:
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(collapse_id or "")).strip()
+    if not cleaned:
+        return ""
+    return _truncate_utf8(cleaned, 64)
+
+
+def _parse_apns_reason(text: str) -> str:
+    if not text:
+        return ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return str(data.get("reason") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def send_apns_push(
+    device_token: str,
+    payload: dict[str, Any],
+    *,
+    config: APNsConfig,
+    apns_env: str = "",
+    bundle_id: str = "",
+    push_type: str = "alert",
+    priority: int | None = None,
+    collapse_id: str = "",
+    expiration: int | None = None,
+    timeout: float = 10.0,
+    client: Any = None,
+) -> dict[str, Any]:
+    """Send a push notification via Apple APNs HTTP/2 API."""
+    if not config.is_configured:
+        return {
+            "ok": False,
+            "status": 0,
+            "gone": False,
+            "reason": "APNsNotConfigured",
+            "apns_id": "",
+            "error": "服务端未配置 APNs 凭据（POSTER_APNS_KEY_ID / TEAM_ID / BUNDLE_ID / KEY_PATH）",
+        }
+    try:
+        clean_token = normalize_apns_token(device_token)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "status": 400,
+            "gone": True,
+            "reason": "BadDeviceToken",
+            "apns_id": "",
+            "error": str(exc),
+        }
+
+    env = normalize_apns_env(apns_env, default=config.default_env)
+    host = APNS_SANDBOX_HOST if env == "sandbox" else APNS_PRODUCTION_HOST
+    url = f"{host}/3/device/{clean_token}"
+
+    base_topic = (bundle_id or config.bundle_id).strip()
+    ptype = push_type if push_type in {"alert", "background", "liveactivity"} else "alert"
+    topic = f"{base_topic}.push-type.liveactivity" if ptype == "liveactivity" else base_topic
+
+    if ptype == "background":
+        eff_priority = 5
+    else:
+        eff_priority = 5 if priority == 5 else 10
+
+    body = serialize_apns_payload(payload, max_bytes=APNS_MAX_PAYLOAD_BYTES)
+    cid = _sanitize_collapse_id(collapse_id)
+
+    try:
+        http_client = client if client is not None else _get_apns_httpx_client(env)
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "gone": False,
+            "reason": "HTTP2Unavailable",
+            "apns_id": "",
+            "error": str(exc),
+        }
+
+    for attempt in range(2):
+        try:
+            jwt_token = build_apns_jwt(
+                config.key_id,
+                config.team_id,
+                config.private_key_pem,
+                force_refresh=(attempt == 1),
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": 0,
+                "gone": False,
+                "reason": "JWTBuildFailed",
+                "apns_id": "",
+                "error": f"APNs JWT 签发失败: {exc}",
+            }
+
+        headers: dict[str, str] = {
+            "authorization": f"bearer {jwt_token}",
+            "apns-topic": topic,
+            "apns-push-type": ptype,
+            "apns-priority": str(eff_priority),
+            "content-type": "application/json",
+        }
+        if cid:
+            headers["apns-collapse-id"] = cid
+        if expiration is not None:
+            headers["apns-expiration"] = str(max(0, int(expiration)))
+
+        try:
+            resp = http_client.post(url, content=body, headers=headers, timeout=timeout)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "status": 0,
+                "gone": False,
+                "reason": type(exc).__name__,
+                "apns_id": "",
+                "error": f"APNs 请求异常: {type(exc).__name__}: {exc}",
+            }
+
+        status = int(resp.status_code)
+        apns_id = str(resp.headers.get("apns-id", "") or "").strip()
+        if status == 200:
+            return {
+                "ok": True,
+                "status": 200,
+                "gone": False,
+                "reason": "",
+                "apns_id": apns_id,
+                "error": "",
+            }
+
+        resp_text = (resp.text or "")[:300].strip()
+        reason = _parse_apns_reason(resp_text)
+        if status == 403 and reason == "ExpiredProviderToken" and attempt == 0:
+            invalidate_apns_jwt_cache()
+            continue
+
+        gone = (status == 410) or (status == 400 and reason in APNS_GONE_REASONS)
+        err_detail = reason or resp_text or getattr(resp, "reason_phrase", "") or "APNs error"
+        return {
+            "ok": False,
+            "status": status,
+            "gone": gone,
+            "reason": reason,
+            "apns_id": apns_id,
+            "error": f"APNs HTTP {status}: {err_detail}",
+        }
+
+    return {
+        "ok": False,
+        "status": 403,
+        "gone": False,
+        "reason": "ExpiredProviderToken",
+        "apns_id": "",
+        "error": "APNs HTTP 403: ExpiredProviderToken",
+    }

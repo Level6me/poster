@@ -298,6 +298,11 @@ class PosterDB:
                     endpoint TEXT UNIQUE NOT NULL,
                     p256dh TEXT NOT NULL,
                     auth TEXT NOT NULL,
+                    channel_type TEXT NOT NULL DEFAULT 'webpush',
+                    apns_token TEXT NOT NULL DEFAULT '',
+                    apns_env TEXT NOT NULL DEFAULT 'production',
+                    bundle_id TEXT NOT NULL DEFAULT '',
+                    app_version TEXT NOT NULL DEFAULT '',
                     subscribed_channels TEXT NOT NULL DEFAULT '',
                     muted INTEGER NOT NULL DEFAULT 0,
                     active INTEGER NOT NULL DEFAULT 1,
@@ -306,6 +311,23 @@ class PosterDB:
                     last_error TEXT NOT NULL DEFAULT ''
                 )
                 """
+            )
+            dev_cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            if "channel_type" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN channel_type TEXT NOT NULL DEFAULT 'webpush'")
+            if "apns_token" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN apns_token TEXT NOT NULL DEFAULT ''")
+            if "apns_env" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN apns_env TEXT NOT NULL DEFAULT 'production'")
+            if "bundle_id" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN bundle_id TEXT NOT NULL DEFAULT ''")
+            if "app_version" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN app_version TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_channel_type ON devices(channel_type, active)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_apns_token ON devices(apns_token)"
             )
             conn.execute(
                 """

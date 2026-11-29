@@ -1441,6 +1441,136 @@ def build_web_push_payload(msg: dict[str, Any], *, channel_name: str = "") -> di
     return payload
 
 
+def build_apns_payload(
+    msg: dict[str, Any],
+    *,
+    channel_name: str = "",
+    allow_critical: bool = False,
+) -> dict[str, Any]:
+    """Format a standardized native iOS APNs payload (<=4KB after serialization) for Poster."""
+    channel_id = str(msg.get("channel") or "default")
+    ck = str(msg.get("card_key") or "")
+    msg_id = int(msg.get("id") or 0)
+
+    if msg.get("delete"):
+        aps_retract: dict[str, Any] = {"content-available": 1}
+        if msg.get("badge") is not None:
+            aps_retract["badge"] = max(0, to_int(msg.get("badge"), 0))
+        return {
+            "aps": aps_retract,
+            "poster": {
+                "v": PUSH_SCHEMA_VERSION,
+                "delete": True,
+                "id": msg_id,
+                "card_key": ck,
+                "tag": ck or f"poster-{msg_id}",
+                "channel": channel_id,
+            },
+        }
+
+    privacy = bool(msg.get("privacy"))
+    level = str(msg.get("level") or "active")
+    thread = sanitize_single_line(msg.get("thread") or "", 120)
+    thread_id = f"{channel_id}:{thread}" if thread else channel_id
+
+    if privacy:
+        title = "私密消息"
+        subtitle = ""
+        body = "点击打开 Poster 查看完整内容"
+    else:
+        title = sanitize_single_line(
+            msg.get("title") or channel_name or "Poster 新消息",
+            120,
+        ) or "Poster 新消息"
+        subtitle = sanitize_single_line(msg.get("subtitle") or "", 120)
+        body = sanitize_single_line(
+            msg.get("summary") or strip_markdown(str(msg.get("body") or ""))[: LIMITS["auto_summary"]],
+            240,
+        )
+
+    alert: dict[str, str] = {"title": title}
+    if subtitle:
+        alert["subtitle"] = subtitle
+    if body:
+        alert["body"] = body
+
+    aps: dict[str, Any] = {
+        "alert": alert,
+        "thread-id": thread_id,
+        "mutable-content": 1,
+    }
+    if msg.get("badge") is not None:
+        aps["badge"] = max(0, to_int(msg.get("badge"), 0))
+
+    meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+    custom_sound = sanitize_single_line(meta.get("sound") or "", 64)
+
+    if level == "passive":
+        aps["interruption-level"] = "passive"
+        aps["relevance-score"] = 0.1
+    elif level == "timeSensitive":
+        aps["interruption-level"] = "time-sensitive"
+        aps["relevance-score"] = 0.9
+        aps["sound"] = custom_sound or "default"
+    elif level == "critical":
+        if allow_critical:
+            aps["interruption-level"] = "critical"
+            aps["relevance-score"] = 1.0
+            aps["sound"] = {"critical": 1, "name": custom_sound or "default", "volume": 1.0}
+        else:
+            aps["interruption-level"] = "time-sensitive"
+            aps["relevance-score"] = 1.0
+            aps["sound"] = custom_sound or "default"
+    else:
+        aps["interruption-level"] = "active"
+        aps["relevance-score"] = 0.5
+        aps["sound"] = custom_sound or "default"
+
+    copy_val = "" if privacy else str(msg.get("copy") or "")
+    aps["category"] = "POSTER_MESSAGE_COPY" if copy_val else "POSTER_MESSAGE"
+
+    media_urls: list[str] = []
+    if not privacy:
+        candidates: list[Any] = [msg.get("image")]
+        if isinstance(msg.get("images"), list):
+            candidates.extend(msg["images"])
+        for blk in msg.get("blocks") or []:
+            if isinstance(blk, dict) and blk.get("type") == "gallery":
+                for it in blk.get("items") or blk.get("images") or []:
+                    candidates.append(it.get("url") or it.get("src") if isinstance(it, dict) else it)
+        seen_m: set[str] = set()
+        for item in candidates:
+            u = safe_media_url(item)
+            if u.startswith("/media/") and u not in seen_m:
+                seen_m.add(u)
+                media_urls.append(u)
+                if len(media_urls) >= 8:
+                    break
+
+    poster_ext: dict[str, Any] = {
+        "v": PUSH_SCHEMA_VERSION,
+        "id": msg_id,
+        "card_key": ck,
+        "kind": str(msg.get("kind") or "message"),
+        "channel": channel_id,
+        "channel_name": sanitize_single_line(channel_name or channel_id, 48),
+        "thread": thread,
+        "icon": "" if privacy else str(msg.get("icon") or ""),
+        "image": "" if privacy else str(msg.get("image") or ""),
+        "url": "" if privacy else str(msg.get("url") or ""),
+        "copy": copy_val,
+        "auto_copy": False if privacy else bool(msg.get("auto_copy")),
+        "privacy": privacy,
+        "tone": str(msg.get("tone") or "accent"),
+        "level": level,
+        "delete": False,
+    }
+    if media_urls:
+        poster_ext["media_urls"] = media_urls
+
+    return {"aps": aps, "poster": poster_ext}
+
+
 def build_bark_fallback_payload(msg: dict[str, Any], push_payload: dict[str, Any]) -> dict[str, Any]:
     meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
     out: dict[str, Any] = {
