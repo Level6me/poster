@@ -420,6 +420,7 @@ class PosterService:
         if q_end and not _HHMM_RE.match(q_end):
             raise ValueError("免打扰结束时间格式须为 HH:MM")
         retention = max(0, min(3650, _to_int(payload.get("retention_days"), 0)))
+        sort_order = max(-1000, min(1000, _to_int(payload.get("sort_order"), 50)))
         if "show_in_inbox" in payload:
             raw_show = payload.get("show_in_inbox")
             if isinstance(raw_show, bool):
@@ -438,11 +439,11 @@ class PosterService:
                     show_in_inbox = int(existing_ch["show_in_inbox"])
             conn.execute(
                 "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,50,?) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, "
                 "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days, "
-                "show_in_inbox=excluded.show_in_inbox",
-                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, now),
+                "show_in_inbox=excluded.show_in_inbox, sort_order=excluded.sort_order",
+                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, now),
             )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
             unread = self.unread_count(conn)
