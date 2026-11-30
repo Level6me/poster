@@ -1,2 +1,6 @@
-cryptography>=42.0.0
-httpx[http2]>=0.27.0
+# Direct dependencies are pinned to exact versions; see README "依赖与更新策略".
+# Versions are verified against the project's .venv (Python 3.13.12):
+#   cryptography==50.0.2, httpx[http2]==0.29.0
+# Keep these aligned with the Dockerfile base image (python:3.13-slim).
+cryptography==50.0.2
+httpx[http2]==0.29.0

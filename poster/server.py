@@ -20,6 +20,7 @@ import signal
 import socket
 import threading
 import time
+import traceback
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -104,23 +105,81 @@ def _render_index_html() -> tuple[bytes, str]:
     return html.encode("utf-8"), f"'sha256-{script_hash}'"
 
 
-def _sign_session(exp: int, secret: bytes) -> str:
-    msg = f"poster:{exp}".encode("ascii")
+def _sign_session(exp: int, secret: bytes, epoch: int = 1, jti: str = "") -> str:
+    """签发会话：新格式 exp.epoch.jti.sig；jti 为空时退化为旧 2 段格式。"""
+    if not jti:
+        msg = f"poster:{exp}".encode("ascii")
+        return f"{exp}.{hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]}"
+    msg = f"poster:{exp}:{epoch}:{jti}".encode("ascii")
     sig = hmac.new(secret, msg, hashlib.sha256).hexdigest()[:32]
-    return f"{exp}.{sig}"
+    return f"{exp}.{epoch}.{jti}.{sig}"
 
 
-def _verify_session(cookie_val: str, secret: bytes) -> bool:
-    if not cookie_val or "." not in cookie_val:
+def _session_claims(cookie_val: str) -> dict[str, Any] | None:
+    """解析会话令牌（不校验签名），供 logout 撤销 jti 使用。"""
+    if not cookie_val:
+        return None
+    parts = cookie_val.split(".")
+    if len(parts) == 2:
+        exp_s = parts[0]
+        return {"exp": int(exp_s)} if exp_s.isdigit() else None
+    if len(parts) == 4:
+        exp_s, epoch_s, jti, _sig = parts
+        if exp_s.isdigit() and epoch_s.isdigit() and jti:
+            return {"exp": int(exp_s), "epoch": int(epoch_s), "jti": jti}
+    return None
+
+
+def _verify_session(
+    cookie_val: str,
+    secret: bytes,
+    *,
+    epoch: int = 1,
+    revoked: Any = None,
+) -> bool:
+    """校验签名、过期时间、epoch 与 jti 撤销状态；兼容旧 2 段格式。"""
+    if not cookie_val:
         return False
-    exp_s, sig = cookie_val.split(".", 1)
-    if not exp_s.isdigit():
-        return False
-    exp = int(exp_s)
-    if exp < int(time.time()):
-        return False
-    expected = _sign_session(exp, secret).split(".", 1)[1]
-    return hmac.compare_digest(sig, expected)
+    parts = cookie_val.split(".")
+    if len(parts) == 2:
+        # 2 段旧格式默认拒绝。仅在全局 epoch 仍为 1（从未全局注销过）且部署者
+        # 显式开启兼容开关时才接受，避免旧令牌绕过 jti 撤销 / 全局注销机制。
+        if int(epoch) != 1:
+            return False
+        if os.getenv("POSTER_ALLOW_LEGACY_SESSION_TOKENS", "").strip().lower() not in (
+            "1", "true", "yes", "on",
+        ):
+            return False
+        exp_s, sig = parts
+        if not exp_s.isdigit():
+            return False
+        exp = int(exp_s)
+        if exp < int(time.time()):
+            return False
+        expected = _sign_session(exp, secret).split(".", 1)[1]
+        return hmac.compare_digest(sig, expected)
+    if len(parts) == 4:
+        exp_s, epoch_s, jti, sig = parts
+        if not (exp_s.isdigit() and epoch_s.isdigit()) or not jti:
+            return False
+        exp, epoch_val = int(exp_s), int(epoch_s)
+        if exp < int(time.time()) or epoch_val != int(epoch):
+            return False
+        if revoked is not None and revoked(jti):
+            return False
+        expected = _sign_session(exp, secret, epoch_val, jti).rsplit(".", 1)[1]
+        return hmac.compare_digest(sig, expected)
+    return False
+
+
+def _sanitize_log_text(text: str) -> str:
+    """统一日志脱敏：Bark 路径密钥、查询串、pst_ 密钥都不得进日志。"""
+    if not text:
+        return ""
+    text = re.sub(r"(/(?:p|bark)/)[^/?\s]+", r"\1[已隐藏]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(\S+)\?[^\s\"]*", r"\1?[已隐藏]", text)
+    text = re.sub(r"\bpst_[A-Za-z0-9_-]{6,}", "pst_[已隐藏]", text)
+    return text
 
 
 class PosterHTTPServer(ThreadingHTTPServer):
@@ -136,6 +195,7 @@ class PosterHTTPServer(ThreadingHTTPServer):
         trusted_proxies: str = "",
         *,
         max_concurrent_requests: int = 64,
+        public_writes_enabled: bool | None = None,
     ):
         self.service = service
         self.admin_password = admin_password.strip()
@@ -149,8 +209,21 @@ class PosterHTTPServer(ThreadingHTTPServer):
                     raise ValueError(f"无效的 POSTER_TRUSTED_PROXIES 地址段: {item}") from exc
         raw_secret = service.get_setting("session_secret", "")
         self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
+        # 公开模式默认是只读的：写操作必须显式开启 POSTER_ALLOW_PUBLIC_WRITES，
+        # 或由持有有效设备密钥 / 管理会话的调用方发起。None 表示读取环境变量。
+        if public_writes_enabled is None:
+            self.public_writes_enabled = os.getenv("POSTER_ALLOW_PUBLIC_WRITES", "").strip().lower() in (
+                "1", "true", "yes", "on",
+            )
+        else:
+            self.public_writes_enabled = bool(public_writes_enabled)
         self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        # push_key_limiter 只服务于 push / shorthand / cards 的写推送；
+        # 读路径的无效密钥尝试单独记到 read_key_limiter，避免读请求耗尽写限流额度。
         self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
+        self.read_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
+        self.media_limiter = _RateLimiter(max_attempts=20, window_seconds=60.0)
+        self.webhook_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
         self._req_sem = threading.BoundedSemaphore(max(8, max_concurrent_requests))
         self._req_local = threading.local()
         super().__init__(server_address, PosterHandler)
@@ -224,10 +297,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         super().send_response(code, message)
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        message = fmt % args
-        # Bark 路径携带推送密钥；查询参数也可能包含敏感值。
-        message = re.sub(r"(/(?:p|bark)/)[^/?\s]+", r"\1[已隐藏]", message, flags=re.IGNORECASE)
-        message = re.sub(r"(\S+)\?[^\s\"]*", r"\1?[已隐藏]", message)
+        message = _sanitize_log_text(fmt % args)
         logger.info("%s - %s", self.client_address[0], message)
 
     @property
@@ -276,12 +346,72 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_header("Connection", "close")
 
+    _CSRF_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+    @staticmethod
+    def _csrf_host_only(value: str) -> str:
+        """Extract a bare hostname[:port] -> hostname, tolerating IPv6 literals."""
+        value = (value or "").strip()
+        if not value:
+            return ""
+        candidate = value if "://" in value else f"http://{value}"
+        try:
+            return (urlsplit(candidate).hostname or "").lower().rstrip(".")
+        except ValueError:
+            return ""
+
+    def _csrf_allowed_hosts(self) -> set[str]:
+        hosts: set[str] = set()
+        host = self._csrf_host_only(self.headers.get("Host", ""))
+        if host:
+            hosts.add(host)
+        # Behind a reverse proxy the browser's Origin is the public hostname,
+        # while Host may be the internal service name. X-Forwarded-Host carries
+        # the public name; a cross-site attacker cannot inject this header via a
+        # simple form/fetch (a custom header would require a CORS preflight we
+        # never grant), so treating it as an allowed Origin is safe.
+        fwd = self.headers.get("X-Forwarded-Host", "").split(",")[0]
+        fwd_host = self._csrf_host_only(fwd)
+        if fwd_host:
+            hosts.add(fwd_host)
+        return hosts
+
+    def _csrf_rejected(self) -> bool:
+        """Depth-in-depth CSRF guard for cookie-authenticated state changes.
+
+        Only requests that carry a Cookie (i.e. ambient browser authority) are
+        protected. Non-browser clients (Bark push, Bearer-token API, curl,
+        unittest) send neither Origin nor Sec-Fetch-Site and stay compatible.
+        A mismatch in Origin, or an explicit cross-site fetch, is rejected.
+        """
+        if self.command not in self._CSRF_METHODS:
+            return False
+        if not self.headers.get("Cookie"):
+            return False
+        fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if fetch_site == "cross-site":
+            return True
+        origin = self.headers.get("Origin", "").strip()
+        if not origin or origin.lower() == "null":
+            return False
+        origin_host = self._csrf_host_only(origin)
+        if not origin_host:
+            return True
+        return origin_host not in self._csrf_allowed_hosts()
+
     def _safe_dispatch(self, fn: Callable[[], None]) -> None:
         self._response_started = False
+        if self._csrf_rejected():
+            self._respond_json(403, {"error": "csrf_rejected", "message": "跨站请求被拒绝"})
+            return
         try:
             fn()
         except Exception:
-            logger.exception("Unhandled error while processing %s %s", self.command, self.path)
+            # 异常日志与访问日志共用脱敏路径，路径/查询串中的密钥绝不外泄。
+            logger.error(
+                "Unhandled error while processing %s %s: %s",
+                self.command, _sanitize_log_text(self.path), _sanitize_log_text(traceback.format_exc()),
+            )
             if not self._response_started:
                 try:
                     self._respond_json(500, {"error": "internal_error", "message": "服务器内部错误"})
@@ -354,6 +484,14 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _session_secret(self) -> bytes:
         return getattr(self.server, "session_secret", _FALLBACK_SESSION_SECRET)
 
+    def _session_verify_kwargs(self) -> dict[str, Any]:
+        return {"epoch": self.svc.session_epoch(), "revoked": self.svc.is_jti_revoked}
+
+    def _issue_session(self, ttl_seconds: int) -> tuple[str, int]:
+        exp = int(time.time()) + int(ttl_seconds)
+        jti = secrets.token_hex(16)
+        return _sign_session(exp, self._session_secret(), self.svc.session_epoch(), jti), exp
+
     def _is_app_authed(self) -> bool:
         pwd = getattr(self.server, "admin_password", "")
         if not pwd:
@@ -361,26 +499,161 @@ class PosterHandler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "").strip()
         if auth.lower().startswith("bearer "):
             bearer = auth[7:].strip()
-            if hmac.compare_digest(bearer, pwd) or _verify_session(bearer, self._session_secret()):
+            if hmac.compare_digest(bearer, pwd) or _verify_session(bearer, self._session_secret(), **self._session_verify_kwargs()):
                 return True
         cookie_hdr = self.headers.get("Cookie", "")
         if cookie_hdr:
             c = SimpleCookie()
             try:
                 c.load(cookie_hdr)
-                if "poster_session" in c and _verify_session(c["poster_session"].value, self._session_secret()):
+                if "poster_session" in c and _verify_session(c["poster_session"].value, self._session_secret(), **self._session_verify_kwargs()):
                     return True
             except Exception as exc:
                 logger.debug("Malformed cookie ignored: %s", exc)
         return False
 
+    def _admin_identity(self) -> bool:
+        """是否持有可证明的管理身份（Bearer 管理密码 / 签名会话 / 会话 Cookie）。
+
+        免密公开部署下没有任何可证明的管理身份，一律返回 False，避免匿名请求
+        被当成管理端而读到全部信箱。
+        """
+        pwd = getattr(self.server, "admin_password", "")
+        if not pwd:
+            return False
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            bearer = auth[7:].strip()
+            if hmac.compare_digest(bearer, pwd) or _verify_session(bearer, self._session_secret(), **self._session_verify_kwargs()):
+                return True
+        cookie_hdr = self.headers.get("Cookie", "")
+        if cookie_hdr:
+            c = SimpleCookie()
+            try:
+                c.load(cookie_hdr)
+                if "poster_session" in c and _verify_session(c["poster_session"].value, self._session_secret(), **self._session_verify_kwargs()):
+                    return True
+            except Exception as exc:
+                logger.debug("Malformed cookie ignored: %s", exc)
+        return False
+
+    def _device_key(self) -> dict[str, Any] | None:
+        """解析设备信箱身份：优先 X-Poster-Key，其次 Bearer pst_ 推送密钥。"""
+        candidates: list[str] = []
+        header_key = self.headers.get("X-Poster-Key", "").strip()
+        if header_key:
+            candidates.append(header_key)
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            bearer = auth[7:].strip()
+            if bearer and bearer not in candidates:
+                candidates.append(bearer)
+        if not candidates:
+            return None
+        limiter: _RateLimiter = self.server.read_key_limiter  # type: ignore[attr-defined]
+        ip = self._client_ip()
+        for token in candidates:
+            rec = self.svc.verify_push_key(token)
+            if rec:
+                return rec
+        # 只有所有候选都无效才记录失败；有效密钥立即返回，不消耗读限流额度。
+        limiter.record(ip)
+        return None
+
+    def _mailbox_scope(self) -> tuple[int | None, bool] | None:
+        """解析本次请求可见的信箱范围，返回 (owner_key_id, is_admin)。
+
+        owner_key_id=None 表示管理端全量视图；整数表示严格按该密钥信箱过滤。
+        未授权时已写回 401 并返回 None。设备密钥优先于管理身份，避免注册接口
+        下发的会话 token 把 App 误判成管理端、重新看到全部历史消息。
+        """
+        key_rec = self._device_key()
+        # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
+        self._device_key_present = key_rec is not None
+        if key_rec is not None:
+            return (int(key_rec["id"]), False)
+        if self._admin_identity():
+            return (None, True)
+        if self._is_app_authed():  # 免密公开部署：匿名请求落到默认信箱
+            return (self.svc.default_owner_key_id(), False)
+        self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
+        return None
+
+    @staticmethod
+    def _public_push_key(rec: dict[str, Any]) -> dict[str, Any]:
+        """下发到客户端的密钥记录不可包含 device_secret_hash。"""
+        return {k: v for k, v in rec.items() if k != "device_secret_hash"}
+
+    def _generate_device_secret(self, key_id: int) -> str:
+        """生成并落盘设备注册证明，明文仅在响应里返回一次。"""
+        secret = "pds_" + secrets.token_urlsafe(24)
+        digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        with self.svc.db.tx(write=True) as conn:
+            conn.execute("UPDATE push_keys SET device_secret_hash=? WHERE id=?", (digest, int(key_id)))
+        return secret
+
+    def _visible_push_keys(self, owner: int | None, is_admin: bool) -> list[dict[str, Any]]:
+        """非管理端只能看到自己信箱的密钥，防止用明文密钥横向读取他人信箱。"""
+        keys = [self._public_push_key(k) for k in self.svc.list_push_keys()]
+        if is_admin:
+            return keys
+        return [k for k in keys if int(k.get("id") or 0) == owner]
+
+    def _require_admin(self, is_admin: bool) -> bool:
+        """管理操作（密钥/设置/外发代理/设备测试）必须有可证明的管理身份。"""
+        if is_admin:
+            return True
+        self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+        return False
+
+    def _public_write_allowed(self, owner: int | None) -> bool:
+        """公开模式写开关：仅免密部署 + 显式开启 + 默认信箱才放行。"""
+        return (
+            not getattr(self.server, "admin_password", "")
+            and bool(getattr(self.server, "public_writes_enabled", False))
+            and owner is not None
+            and int(owner) == self.svc.default_owner_key_id()
+        )
+
+    def _require_mailbox_write(self, owner: int | None, is_admin: bool) -> bool:
+        """信箱级写操作：管理端 / 持有有效设备密钥 / 显式开启的公开默认信箱。"""
+        if is_admin or getattr(self, "_device_key_present", False) or self._public_write_allowed(owner):
+            return True
+        self._respond_json(403, {"error": "forbidden", "message": "该操作需要设备密钥或已开启公开写权限"})
+        return False
+
+    def _require_global_write(self, owner: int | None, is_admin: bool) -> bool:
+        """全局资源写操作（频道）：管理端 / 显式开启的公开默认信箱。
+
+        频道表不带 owner_key_id，属于全局配置，因此不因携带设备密钥而放行，
+        避免任意密钥持有者篡改全局频道。
+        """
+        if is_admin or self._public_write_allowed(owner):
+            return True
+        self._respond_json(403, {"error": "forbidden", "message": "该操作仅限默认信箱或管理员"})
+        return False
+
+    @staticmethod
+    def _safe_settings(apns_st: dict[str, Any]) -> dict[str, Any]:
+        """设备 / 匿名可见的安全设置；critical_bark_url 常内嵌推送密钥，绝不外发。"""
+        return {
+            "vapid_subject": "",
+            "critical_bark_url": "",
+            "apns_configured": apns_st["configured"],
+            "apns_default_env": apns_st["default_env"],
+        }
+
     def _extract_push_key(self, path_key: str = "") -> str:
         if path_key:
             return path_key.strip()
+        # 与 _device_key 保持一致：设备密钥头优先，其次 Bearer。
+        header_key = self.headers.get("X-Poster-Key", "").strip()
+        if header_key:
+            return header_key
         auth = self.headers.get("Authorization", "").strip()
         if auth.lower().startswith("bearer "):
             return auth[7:].strip()
-        return self.headers.get("X-Poster-Key", "").strip()
+        return ""
 
     def _verify_push_key_with_limit(self, token: str) -> tuple[dict[str, Any] | None, bool]:
         """Returns (key_rec, rate_limited)."""
@@ -393,6 +666,32 @@ class PosterHandler(BaseHTTPRequestHandler):
             limiter.record(ip)
             return None, False
         return rec, False
+
+    @staticmethod
+    def _derive_idem_card_key(header_value: str) -> str:
+        """H1: map an untrusted Idempotency-Key to a stable, opaque card_key.
+
+        The raw header is never written into business fields; only its SHA-256
+        digest (first 32 hex chars) is used, prefixed with `idem-` so it stays a
+        valid, lowercase slug within the 80-char card_key limit.
+        """
+        digest = hashlib.sha256(header_value.encode("utf-8")).hexdigest()[:32]
+        return f"idem-{digest}"
+
+    def _existing_message_for_idem(self, card_key: str, owner_key_id: int) -> dict[str, Any] | None:
+        """Look up an already-stored message for an idempotent replay.
+
+        Kept as a read-only lookup in the HTTP layer so the service push path is
+        untouched; a replay returns the first result without re-writing or
+        re-delivering.
+        """
+        with self.svc.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM messages WHERE card_key=? AND owner_key_id=? "
+                "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+                (card_key, int(owner_key_id), time.time()),
+            ).fetchone()
+            return self.svc.db.row_to_message(row) if row else None
 
     def _get_cached_static(self, rel_path: str) -> tuple[str, bytes, bytes]:
         fp = WEB_ROOT / rel_path
@@ -551,14 +850,14 @@ class PosterHandler(BaseHTTPRequestHandler):
         if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
             self.send_response(304)
             self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("Cache-Control", "private, no-store")
             self._send_connection_headers()
             self.end_headers()
             return True
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("ETag", etag)
-        self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(raw)))
         self._send_connection_headers()
@@ -582,6 +881,13 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not authed:
             self._respond_json(401, {"error": "unauthorized", "message": "需要有效的推送密钥或已登录会话"})
             return
+        # 鉴权通过后按 IP 限流（20 次 / 60s），避免已认证客户端刷上传。
+        media_limiter: _RateLimiter = self.server.media_limiter  # type: ignore[attr-defined]
+        ip = self._client_ip()
+        if media_limiter.is_limited(ip):
+            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            return
+        media_limiter.record(ip)
 
         max_bytes = int(LIMITS["max_media_bytes"])
         try:
@@ -658,11 +964,211 @@ class PosterHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _handle_register(self) -> None:
+        """Bark 式设备注册：限流 / 密钥上限 / 管理密码 / device_secret 证明。
+
+        service.register_mobile_client 仍以 device_id 作为复用密钥时的绑定证明，
+        但 service.py 不可修改，因此「证明」决策全部在 HTTP 层完成：
+          - 有 key 且校验失败：直接 401，不再静默新建信箱；
+          - 有 key 且要绑新 APNs token：必须提交正确 device_secret；旧库
+            （device_secret_hash 为空）允许一次「device_id 已属于该 key」升级并
+            签发新 device_secret；
+          - 无证明：剥离绑定字段，仅返回密钥信息并标记
+            device_binding_requires_proof；
+          - 无 key 的新注册：正常注册并生成/写回 device_secret。
+        """
+        binding_fields = ("apns_token", "apns_env", "bundle_id", "app_version")
+
+        limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
+        ip = self._client_ip()
+        if limiter.is_limited(ip):
+            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            return
+        limiter.record(ip)  # 每次请求都计（成功也计）
+        try:
+            body = self._read_json_body()
+        except ValueError as exc:
+            self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+            return
+        with self.svc.db.tx(write=False) as conn:
+            key_count = int(conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0])
+        if key_count >= 5000:
+            self._respond_json(429, {"error": "rate_limited", "message": "推送密钥数量已达上限"})
+            return
+
+        expected = getattr(self.server, "admin_password", "")
+        # 只有已证明管理身份（或提交正确管理密码）的调用方才拿到会话 token。
+        grant_session = self._admin_identity()
+        if expected:
+            supplied_pwd = str(body.get("password") or "")
+            if supplied_pwd:
+                if not hmac.compare_digest(supplied_pwd, expected):
+                    self._respond_json(401, {"error": "unauthorized", "message": "访问密码错误"})
+                    return
+                grant_session = True
+
+        existing_key = str(body.get("key") or "").strip()
+        key_rec = self.svc.verify_push_key(existing_key) if existing_key else None
+        if existing_key and not key_rec:
+            # 携带 key 但校验失败：拒绝，避免静默创建新信箱造成误绑/枚举。
+            self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
+            return
+
+        apns_token_present = bool(str(body.get("apns_token") or "").strip())
+        call_body = {k: v for k, v in body.items() if k not in ("device_secret", "password")}
+
+        bind_owner: int | None = None
+        upgrade_secret_owner: int | None = None
+        deny_binding = False
+        if key_rec is not None and apns_token_present:
+            owner = int(key_rec["id"])
+            with self.svc.db.tx(write=False) as conn:
+                row = conn.execute(
+                    "SELECT device_secret_hash FROM push_keys WHERE id=?", (owner,)
+                ).fetchone()
+                stored_hash = str(row["device_secret_hash"] or "") if row else ""
+                device_id = str(body.get("device_id") or "").strip()[:80]
+                device_owned = bool(device_id) and bool(
+                    conn.execute(
+                        "SELECT 1 FROM devices WHERE owner_key_id=? AND device_id=?",
+                        (owner, device_id),
+                    ).fetchone()
+                )
+            supplied_secret = str(body.get("device_secret") or "").strip()
+            secret_ok = bool(stored_hash) and bool(supplied_secret) and hmac.compare_digest(
+                hashlib.sha256(supplied_secret.encode("utf-8")).hexdigest(), stored_hash
+            )
+            if stored_hash:
+                if secret_ok:
+                    bind_owner = owner
+                else:
+                    deny_binding = True
+            elif device_owned:
+                # 旧库升级路径：device_id 已属于该 key，允许一次绑定并签发新证明。
+                bind_owner = owner
+                upgrade_secret_owner = owner
+            else:
+                deny_binding = True
+            # 由 server 层接管绑定：剥离 apns 字段，service 只负责复用/创建密钥，
+            # 不会再依据客户端自带的 device_id 做任何所有权判定。
+            for field in binding_fields:
+                call_body.pop(field, None)
+
+        try:
+            res = self.svc.register_mobile_client(call_body)
+        except ValueError as exc:
+            self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
+        if bind_owner is not None:
+            dev_payload = {
+                k: v for k, v in body.items()
+                if k not in ("device_secret", "password", "key")
+            }
+            dev_payload["channel_type"] = "apns"
+            dev_payload.setdefault("name", str(body.get("name") or "iPhone"))
+            try:
+                # 走 register_device 的 apns 分支完成绑定；device_id 仅作展示字段。
+                res["device"] = self.svc.register_device(dev_payload, owner_key_id=bind_owner)
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+        elif deny_binding:
+            res["device_binding_requires_proof"] = True
+
+        if key_rec is None:
+            # 无 key 新注册：生成并写回 device_secret，仅此一次返回明文。
+            res["device_secret"] = self._generate_device_secret(int(res["key_id"]))
+        elif upgrade_secret_owner is not None:
+            res["device_secret"] = self._generate_device_secret(upgrade_secret_owner)
+
+        if expected and grant_session:
+            res["token"], res["expires_at"] = self._issue_session(86400 * 90)
+        else:
+            res["token"] = ""
+            res["expires_at"] = 0
+        self._respond_json(200, res)
+
+    @staticmethod
+    def _assert_public_webhook_url(url: str) -> str:
+        """强制公网校验：不受 POSTER_ALLOW_PRIVATE_WEBHOOKS 全局开关影响。
+
+        proxy_webhook_action 内部会按全局开关决定是否跳过私网 DNS 拦截；这里在
+        调用前再独立做一层（schema.safe_http_url + allow_private=False），确保
+        Webhook 动作永远不能触达内网/回环/保留地址字面量与 .local/.internal 主机。
+        """
+        from .schema import safe_http_url
+
+        safe = safe_http_url(url, allow_private=False)
+        if not safe:
+            raise ValueError("仅允许公网 http/https 回调地址")
+        return safe
+
+    def _webhook_url_allowed(self, owner: int | None, url: str) -> bool:
+        """URL 是否出现在当前 owner 可见（未过期）消息的 webhook 动作里。"""
+        now = time.time()
+        with self.svc.db.tx(write=False) as conn:
+            if owner is None:
+                rows = conn.execute(
+                    "SELECT actions_json FROM messages WHERE expires_at=0 OR expires_at>?",
+                    (now,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT actions_json FROM messages WHERE owner_key_id=? "
+                    "AND (expires_at=0 OR expires_at>?)",
+                    (int(owner), now),
+                ).fetchall()
+        for row in rows:
+            try:
+                actions = json.loads(row["actions_json"] or "[]")
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(actions, list):
+                continue
+            for act in actions:
+                if isinstance(act, dict) and str(act.get("type") or "").lower() == "webhook":
+                    if str(act.get("url") or "").strip() == url:
+                        return True
+        return False
+
+    def _handle_webhook_action(self, owner: int | None, is_admin: bool, body: dict[str, Any]) -> None:
+        if not self._require_mailbox_write(owner, is_admin):
+            return
+        limiter: _RateLimiter = self.server.webhook_limiter  # type: ignore[attr-defined]
+        ip = self._client_ip()
+        if limiter.is_limited(ip):
+            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            return
+        limiter.record(ip)
+
+        raw_url = str(body.get("url") or "").strip()
+        try:
+            url = self._assert_public_webhook_url(raw_url)
+        except ValueError as exc:
+            self._respond_json(403, {"error": "forbidden", "message": str(exc)})
+            return
+
+        # 非管理端只能调用当前信箱可见消息里已经声明的 webhook action URL；
+        # 管理端可放行任意公网 URL（仍受上面的私网禁止约束）。
+        if not is_admin and not self._webhook_url_allowed(owner, url):
+            self._respond_json(403, {"error": "forbidden", "message": "Webhook 地址不在当前信箱的可见动作中"})
+            return
+
+        try:
+            res = self.svc.proxy_webhook_action(url, str(body.get("method") or "POST"))
+            self._respond_json(200, res)
+        except ValueError as exc:
+            self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+        except RuntimeError as exc:
+            self._respond_json(502, {"error": "webhook_failed", "message": str(exc)})
+
     # ---------- SSE Stream ----------
     def _handle_sse(self) -> None:
-        if not self._is_app_authed():
-            self._respond_json(401, {"error": "unauthorized"})
+        scope = self._mailbox_scope()
+        if scope is None:
             return
+        owner = scope[0]
         # Release short-request concurrency slot; SSE connections are bounded separately by SSEHub
         req_local = getattr(self.server, "_req_local", None)
         rel = getattr(req_local, "release_sem", None) if req_local is not None else None
@@ -673,7 +1179,11 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:
             pass
-        sub = self.svc.hub.subscribe()
+        sub = self.svc.hub.subscribe(owner)
+        # EventSource / SSEClient 在重连时会自动回传 Last-Event-ID。服务端不保存全量事件日志，
+        # 但会在 connected 事件里标记 resync，让客户端执行一次增量/全量补拉，避免断线窗口丢事件。
+        last_event_id = self.headers.get("Last-Event-ID", "").strip()
+        resync = bool(last_event_id and re.fullmatch(r"[0-9]{1,20}", last_event_id))
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -681,8 +1191,13 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            init_data = json.dumps({"unread": self.svc.unread_count()}, ensure_ascii=False)
-            self.wfile.write(f"event: connected\ndata: {init_data}\n\n".encode("utf-8"))
+            init_id = self.svc.hub.next_event_id()
+            init_data = json.dumps(
+                {"unread": self.svc.unread_count(owner_key_id=owner), "resync": resync},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            self.wfile.write(f"id: {init_id}\nevent: connected\ndata: {init_data}\n\n".encode("utf-8"))
             self.wfile.flush()
             while True:
                 try:
@@ -691,13 +1206,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
-                if ev == "close":
-                    self.wfile.write(b"event: close\ndata: {}\n\n")
-                    self.wfile.flush()
-                    break
+                event_id = self.svc.hub.next_event_id()
                 wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                self.wfile.write(f"event: {ev}\ndata: {wire}\n\n".encode("utf-8"))
+                self.wfile.write(f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n".encode("utf-8"))
                 self.wfile.flush()
+                if ev == "close":
+                    break
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
@@ -745,7 +1259,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         src = "bark" if path.startswith("/bark/") else "shorthand"
 
         try:
-            res = self.svc.push(payload, channel_scope=scope, source=src)
+            res = self.svc.push(payload, channel_scope=scope, source=src, owner_key_id=int(key_rec["id"]))
             self._respond_json(200, {"code": 200, "message": "success", **res})
         except PermissionError as exc:
             self._respond_json(403, {"code": 403, "error": "forbidden", "message": str(exc)})
@@ -792,9 +1306,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "status": "ok",
                     "version": "1.0.0",
                     "schema_version": 1,
-                    "uptime_seconds": int(time.time() - self.svc.started_at),
-                    "sse_clients": self.svc.hub.active_count(),
-                    "unread": self.svc.unread_count(),
                 },
             )
             return
@@ -823,35 +1334,44 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/app/"):
-            if not self._is_app_authed():
-                self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
+            scope = self._mailbox_scope()
+            if scope is None:
                 return
+            owner, is_admin = scope
             q = self._query_dict(parsed.query)
             if path == "/api/app/bootstrap":
-                keys = self.svc.list_push_keys()
                 apns_st = self.svc.apns_status()
                 payload_out: dict[str, Any] = {
                     "vapid_public_key": self.svc.get_setting("vapid_public_b64"),
                     "apns": apns_st,
-                    "channels": self.svc.list_channels(),
-                    "devices": self.svc.list_devices(),
-                    "keys": keys,
-                    "unread": self.svc.unread_count(),
-                    "settings": {
-                        "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
-                        "critical_bark_url": self.svc.get_setting("critical_bark_url", ""),
-                        "apns_configured": apns_st["configured"],
-                        "apns_default_env": apns_st["default_env"],
-                    },
+                    "channels": self.svc.list_channels(owner_key_id=owner),
+                    "devices": self.svc.list_devices() if is_admin else [],
+                    "keys": self._visible_push_keys(owner, is_admin),
+                    "unread": self.svc.unread_count(owner_key_id=owner),
+                    "settings": (
+                        {
+                            "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
+                            "critical_bark_url": self.svc.get_setting("critical_bark_url", ""),
+                            "apns_configured": apns_st["configured"],
+                            "apns_default_env": apns_st["default_env"],
+                        }
+                        if is_admin
+                        else self._safe_settings(apns_st)
+                    ),
                     "auth_required": bool(getattr(self.server, "admin_password", "")),
+                    "mailbox": {"owner_key_id": owner, "is_admin": is_admin},
                 }
                 if str(q.get("include_feed") or "") in {"1", "true"}:
                     try:
                         feed_limit = max(1, min(100, int(q.get("limit") or 25)))
                     except (ValueError, TypeError):
                         feed_limit = 25
-                    payload_out["messages"] = self.svc.list_messages(limit=feed_limit, offset=0, lite=True)
-                    payload_out["cards"] = self.svc.list_messages(kind="live_card", limit=100, lite=True)
+                    payload_out["messages"] = self.svc.list_messages(
+                        limit=feed_limit, offset=0, lite=True, owner_key_id=owner
+                    )
+                    payload_out["cards"] = self.svc.list_messages(
+                        kind="live_card", limit=100, lite=True, owner_key_id=owner
+                    )
                 self._respond_json(200, payload_out)
                 return
             if path == "/api/app/messages":
@@ -873,6 +1393,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     limit=limit_val,
                     offset=offset_val,
                     lite=str(q.get("lite") or "") in {"1", "true"},
+                    owner_key_id=owner,
                 )
                 self._respond_json(200, res)
                 return
@@ -892,29 +1413,30 @@ class PosterHandler(BaseHTTPRequestHandler):
                     query=str(q.get("q") or ""),
                     limit=limit_val,
                     offset=offset_val,
+                    owner_key_id=owner,
                 )
                 self._respond_json(200, res)
                 return
             m_msg = re.fullmatch(r"/api/app/messages/([0-9]+)", path)
             if m_msg:
-                msg = self.svc.get_message(int(m_msg.group(1)))
+                msg = self.svc.get_message(int(m_msg.group(1)), owner_key_id=owner)
                 if not msg:
                     self._respond_json(404, {"error": "not_found"})
                     return
                 self._respond_json(200, msg)
                 return
             if path == "/api/app/cards":
-                res = self.svc.list_messages(kind="live_card", limit=100)
+                res = self.svc.list_messages(kind="live_card", limit=100, owner_key_id=owner)
                 self._respond_json(200, res)
                 return
             if path == "/api/app/channels":
-                self._respond_json(200, {"items": self.svc.list_channels()})
+                self._respond_json(200, {"items": self.svc.list_channels(owner_key_id=owner)})
                 return
             if path == "/api/app/devices":
-                self._respond_json(200, {"items": self.svc.list_devices()})
+                self._respond_json(200, {"items": self.svc.list_devices() if is_admin else []})
                 return
             if path == "/api/app/keys":
-                self._respond_json(200, {"items": self.svc.list_push_keys()})
+                self._respond_json(200, {"items": self._visible_push_keys(owner, is_admin)})
                 return
 
         self._respond_json(404, {"error": "not_found"})
@@ -934,37 +1456,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/register":
-            limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
-            ip = self._client_ip()
-            if limiter.is_limited(ip):
-                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
-                return
-            try:
-                body = self._read_json_body()
-            except ValueError as exc:
-                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
-                return
-            expected = getattr(self.server, "admin_password", "")
-            if expected:
-                pwd_ok = hmac.compare_digest(str(body.get("password") or ""), expected)
-                key_ok = bool(self.svc.verify_push_key(str(body.get("key") or "")))
-                if not (self._is_app_authed() or pwd_ok or key_ok):
-                    limiter.record(ip)
-                    self._respond_json(401, {"error": "unauthorized", "message": "服务器已开启访问保护，请提供访问密码"})
-                    return
-            try:
-                res = self.svc.register_mobile_client(body)
-            except ValueError as exc:
-                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
-                return
-            if expected:
-                mobile_exp = int(time.time()) + 86400 * 90
-                res["token"] = _sign_session(mobile_exp, self._session_secret())
-                res["expires_at"] = mobile_exp
-            else:
-                res["token"] = ""
-                res["expires_at"] = 0
-            self._respond_json(200, res)
+            self._handle_register()
             return
 
         if path == "/api/v1/push":
@@ -981,7 +1473,36 @@ class PosterHandler(BaseHTTPRequestHandler):
                 scope = key_rec.get("channel_scope") or ""
                 if scope:
                     payload["channel"] = scope
-                res = self.svc.push(payload, channel_scope=scope)
+                owner = int(key_rec["id"])
+                # H1: an Idempotency-Key turns a retry into a natural upsert.
+                # Only the SHA-256 digest of the header reaches the business
+                # layer; the raw header is never trusted or stored.
+                idem_header = self.headers.get("Idempotency-Key", "").strip()
+                has_card_key = any(
+                    str(payload.get(k) or "").strip()
+                    for k in ("card_key", "id", "collapse_key", "collapseKey")
+                )
+                is_scheduled = any(
+                    k in payload for k in ("delay", "schedule_at", "scheduleAt")
+                )
+                if idem_header and not has_card_key:
+                    idem_card_key = self._derive_idem_card_key(idem_header)
+                    # A replay of an already-committed push is returned as-is:
+                    # no second row, no second delivery, no revision bump.
+                    if not is_scheduled:
+                        existing = self._existing_message_for_idem(idem_card_key, owner)
+                        if existing is not None:
+                            self._respond_json(200, {
+                                "ok": True,
+                                "message": existing,
+                                "idempotent_replay": True,
+                                "notified": False,
+                                "delivery": {"dispatched": 0},
+                            })
+                            return
+                    # Derive a stable card_key so the service upserts on retry.
+                    payload["card_key"] = idem_card_key
+                res = self.svc.push(payload, channel_scope=scope, owner_key_id=owner)
                 self._respond_json(200, res)
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
@@ -1006,14 +1527,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if hmac.compare_digest(str(body.get("password") or ""), expected):
                 limiter.clear(ip)
-                now_ts = int(time.time())
-                cookie_exp = now_ts + 86400 * 30
-                mobile_exp = now_ts + 86400 * 90
-                secret = self._session_secret()
-                mobile_token = _sign_session(mobile_exp, secret)
+                mobile_token, mobile_exp = self._issue_session(86400 * 90)
+                cookie_token, _ = self._issue_session(86400 * 30)
                 secure_flag = "; Secure" if self._is_https_request() else ""
                 cookie = (
-                    f"poster_session={_sign_session(cookie_exp, secret)}; "
+                    f"poster_session={cookie_token}; "
                     f"Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={86400 * 30}"
                 )
                 self._respond_json(
@@ -1034,12 +1552,47 @@ class PosterHandler(BaseHTTPRequestHandler):
             if not expected:
                 self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
                 return
-            mobile_exp = int(time.time()) + 86400 * 90
-            mobile_token = _sign_session(mobile_exp, self._session_secret())
+            mobile_token, mobile_exp = self._issue_session(86400 * 90)
             self._respond_json(200, {"ok": True, "token": mobile_token, "expires_at": mobile_exp})
             return
 
         if path == "/api/app/auth/logout":
+            # 撤销当前 Bearer 与 Cookie 的 jti，旧令牌立即失效，无需轮换全局密钥。
+            auth = self.headers.get("Authorization", "").strip()
+            tokens: list[str] = []
+            if auth.lower().startswith("bearer "):
+                tokens.append(auth[7:].strip())
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if "poster_session" in c:
+                        tokens.append(c["poster_session"].value)
+                except Exception as exc:
+                    logger.debug("Malformed cookie ignored: %s", exc)
+            for token in tokens:
+                # 撤销 jti 前必须先完整校验签名 / 过期 / epoch / 撤销状态，
+                # 伪造签名的令牌不得触发任何 jti 撤销。
+                if not _verify_session(token, self._session_secret(), **self._session_verify_kwargs()):
+                    continue
+                claims = _session_claims(token)
+                if claims and claims.get("jti"):
+                    self.svc.revoke_session_jti(str(claims["jti"]))
+            secure_flag = "; Secure" if self._is_https_request() else ""
+            self._respond_json(
+                200,
+                {"ok": True},
+                extra_headers={"Set-Cookie": f"poster_session=; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"},
+            )
+            return
+
+        if path == "/api/app/auth/revoke-all":
+            # 全局注销：自增 session_epoch，令所有已签发令牌立即失效并清 Cookie。
+            if not self._admin_identity():
+                self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+                return
+            self.svc.bump_session_epoch()
             secure_flag = "; Secure" if self._is_https_request() else ""
             self._respond_json(
                 200,
@@ -1049,9 +1602,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/app/"):
-            if not self._is_app_authed():
-                self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
+            scope = self._mailbox_scope()
+            if scope is None:
                 return
+            owner, is_admin = scope
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -1059,61 +1613,106 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/app/push-test":
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
                 try:
-                    res = self.svc.push(body, source="webui")
+                    res = self.svc.push(body, source="webui", owner_key_id=owner)
                     self._respond_json(200, res)
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             if path == "/api/app/messages/read-all":
-                self._respond_json(200, self.svc.mark_all_read(str(body.get("channel") or "")))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                self._respond_json(
+                    200, self.svc.mark_all_read(str(body.get("channel") or ""), owner_key_id=owner)
+                )
                 return
             m_act = re.fullmatch(r"/api/app/messages/([0-9]+)/(read|unread|star|pin)", path)
             if m_act:
-                res = self.svc.mutate_message(int(m_act.group(1)), m_act.group(2))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                res = self.svc.mutate_message(int(m_act.group(1)), m_act.group(2), owner_key_id=owner)
                 if not res:
                     self._respond_json(404, {"error": "not_found"})
                     return
                 self._respond_json(200, res)
                 return
             if path == "/api/app/channels":
+                if not self._require_global_write(owner, is_admin):
+                    return
                 try:
                     self._respond_json(200, self.svc.upsert_channel(body))
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             if path == "/api/app/devices":
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                # 客户端提交的 device_id 仅作展示字段，绝不当作设备所有权证明；
+                # 设备归属完全由本次请求的信箱 (owner) 决定。device_secret 是注册
+                # 接口的凭证，不应透传到设备表。
+                dev_body = {k: v for k, v in body.items() if k != "device_secret"}
                 try:
-                    self._respond_json(200, self.svc.register_device(body))
+                    self._respond_json(200, self.svc.register_device(dev_body, owner_key_id=owner))
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             if path == "/api/app/devices/unsubscribe":
-                deleted = self.svc.unregister_device_by_endpoint(str(body.get("endpoint") or ""))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                deleted = self.svc.unregister_device_by_endpoint(
+                    str(body.get("endpoint") or ""), owner_key_id=owner
+                )
                 self._respond_json(200, {"ok": True, "deleted": deleted})
                 return
             if path == "/api/app/devices/apns/unsubscribe":
-                deleted = self.svc.unregister_apns_device(str(body.get("apns_token") or ""))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                deleted = self.svc.unregister_apns_device(
+                    str(body.get("apns_token") or ""), owner_key_id=owner
+                )
+                self._respond_json(200, {"ok": True, "deleted": deleted})
+                return
+            if path == "/api/app/devices/live-activity":
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                try:
+                    self._respond_json(200, self.svc.register_live_activity(body, owner_key_id=owner))
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            if path == "/api/app/devices/live-activity/unregister":
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                deleted = self.svc.unregister_live_activity(
+                    str(body.get("apns_token") or ""),
+                    str(body.get("card_key") or ""),
+                    owner_key_id=owner,
+                )
                 self._respond_json(200, {"ok": True, "deleted": deleted})
                 return
             m_dev_test = re.fullmatch(r"/api/app/devices/([^/]+)/test", path)
             if m_dev_test:
-                self._respond_json(200, self.svc.send_device_test(unquote(m_dev_test.group(1))))
-                return
-            if path == "/api/app/keys":
+                if not self._require_admin(is_admin):
+                    return
                 self._respond_json(
-                    200,
-                    self.svc.create_push_key(str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")),
+                    200, self.svc.send_device_test(unquote(m_dev_test.group(1)), owner_key_id=owner)
                 )
                 return
+            if path == "/api/app/keys":
+                if not self._require_admin(is_admin):
+                    return
+                rec = self.svc.create_push_key(
+                    str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
+                )
+                out = self._public_push_key(rec)
+                # 新建密钥同时下发一次设备注册证明；hash 绝不外发。
+                out["device_secret"] = self._generate_device_secret(int(rec["id"]))
+                self._respond_json(200, out)
+                return
             if path == "/api/app/actions/webhook":
-                try:
-                    res = self.svc.proxy_webhook_action(str(body.get("url") or ""), str(body.get("method") or "POST"))
-                    self._respond_json(200, res)
-                except ValueError as exc:
-                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
-                except RuntimeError as exc:
-                    self._respond_json(502, {"error": "webhook_failed", "message": str(exc)})
+                self._handle_webhook_action(owner, is_admin, body)
                 return
 
         self._respond_json(404, {"error": "not_found"})
@@ -1143,7 +1742,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                 scope = key_rec.get("channel_scope") or ""
                 if scope:
                     payload["channel"] = scope
-                self._respond_json(200, self.svc.push(payload, channel_scope=scope))
+                self._respond_json(
+                    200, self.svc.push(payload, channel_scope=scope, owner_key_id=int(key_rec["id"]))
+                )
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             except ValueError as exc:
@@ -1151,9 +1752,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/app/"):
-            if not self._is_app_authed():
-                self._respond_json(401, {"error": "unauthorized"})
+            scope = self._mailbox_scope()
+            if scope is None:
                 return
+            owner, is_admin = scope
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -1161,12 +1763,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dev = re.fullmatch(r"/api/app/devices/([^/]+)", path)
             if m_dev:
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
                 try:
-                    self._respond_json(200, self.svc.update_device(unquote(m_dev.group(1)), body))
+                    self._respond_json(
+                        200, self.svc.update_device(unquote(m_dev.group(1)), body, owner_key_id=owner)
+                    )
                 except KeyError as exc:
                     self._respond_json(404, {"error": "not_found", "message": str(exc)})
                 return
             if path == "/api/app/settings":
+                if not self._require_admin(is_admin):
+                    return
                 try:
                     if "vapid_subject" in body:
                         self.svc.set_setting(
@@ -1204,7 +1812,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                 scope = key_rec.get("channel_scope") or ""
                 if scope:
                     patch["channel"] = scope
-                self._respond_json(200, self.svc.patch_card(unquote(m_card.group(1)), patch, channel_scope=scope))
+                self._respond_json(
+                    200,
+                    self.svc.patch_card(
+                        unquote(m_card.group(1)), patch,
+                        channel_scope=scope, owner_key_id=int(key_rec["id"]),
+                    ),
+                )
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             except ValueError as exc:
@@ -1230,23 +1844,30 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             scope = key_rec.get("channel_scope") or ""
             try:
-                deleted = self.svc.delete_by_key_or_id(unquote(m_v1.group(1)), channel_scope=scope)
+                deleted = self.svc.delete_by_key_or_id(
+                    unquote(m_v1.group(1)), channel_scope=scope, owner_key_id=int(key_rec["id"])
+                )
                 self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
             return
 
         if path.startswith("/api/app/"):
-            if not self._is_app_authed():
-                self._respond_json(401, {"error": "unauthorized"})
+            scope = self._mailbox_scope()
+            if scope is None:
                 return
+            owner, is_admin = scope
             m_msg = re.fullmatch(r"/api/app/messages/([^/]+)", path)
             if m_msg:
-                deleted = self.svc.delete_by_key_or_id(unquote(m_msg.group(1)))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                deleted = self.svc.delete_by_key_or_id(unquote(m_msg.group(1)), owner_key_id=owner)
                 self._respond_json(200 if deleted else 404, {"ok": deleted})
                 return
             m_ch = re.fullmatch(r"/api/app/channels/([^/]+)", path)
             if m_ch:
+                if not self._require_global_write(owner, is_admin):
+                    return
                 try:
                     deleted = self.svc.delete_channel(unquote(m_ch.group(1)))
                     self._respond_json(200 if deleted else 404, {"ok": deleted})
@@ -1255,11 +1876,15 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dev = re.fullmatch(r"/api/app/devices/([^/]+)", path)
             if m_dev:
-                deleted = self.svc.delete_device(unquote(m_dev.group(1)))
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                deleted = self.svc.delete_device(unquote(m_dev.group(1)), owner_key_id=owner)
                 self._respond_json(200 if deleted else 404, {"ok": deleted})
                 return
             m_key = re.fullmatch(r"/api/app/keys/([0-9]+)", path)
             if m_key:
+                if not self._require_admin(is_admin):
+                    return
                 try:
                     deleted = self.svc.delete_push_key(int(m_key.group(1)))
                     self._respond_json(200 if deleted else 404, {"ok": deleted})
@@ -1280,12 +1905,16 @@ def run_server() -> None:
     admin_pwd = os.getenv("POSTER_ADMIN_PASSWORD", "")
 
     if not admin_pwd:
-        try:
-            bind_ips = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
-        except (OSError, ValueError) as exc:
-            raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_ADMIN_PASSWORD") from exc
-        if not bind_ips or any(not ip.is_loopback for ip in bind_ips):
-            raise RuntimeError("对非本机地址监听时必须设置 POSTER_ADMIN_PASSWORD")
+        # 显式公开模式：由部署者确认以无管理密码方式对外提供服务（例如纯推送网关 / 已有反代鉴权）。
+        # 未开启时仍强制校验，仅允许 loopback 无密码监听，避免误将管理接口暴露到公网。
+        allow_public = os.getenv("POSTER_ALLOW_PUBLIC", "").strip().lower() in ("1", "true", "yes", "on")
+        if not allow_public:
+            try:
+                bind_ips = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+            except (OSError, ValueError) as exc:
+                raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_ADMIN_PASSWORD") from exc
+            if not bind_ips or any(not ip.is_loopback for ip in bind_ips):
+                raise RuntimeError("对非本机地址监听时必须设置 POSTER_ADMIN_PASSWORD 或 POSTER_ALLOW_PUBLIC=1")
     db = PosterDB()
     service = PosterService(db, start_background=True)
     server = PosterHTTPServer(

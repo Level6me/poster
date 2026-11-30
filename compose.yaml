@@ -5,14 +5,26 @@ services:
     restart: unless-stopped
     ports:
       - "${POSTER_BIND_HOST:-127.0.0.1}:${POSTER_BIND_PORT:-8095}:8095"
+    # Reverse-proxy deployments MUST set POSTER_TRUSTED_PROXIES to the proxy's
+    # address/CIDR (e.g. 127.0.0.1,10.0.0.0/8), otherwise X-Forwarded-* headers
+    # are ignored: cookies lose Secure and rate limits key on the proxy IP.
     environment:
       POSTER_HOST: "0.0.0.0"
       POSTER_PORT: "8095"
       POSTER_DB_PATH: "/data/poster.db"
       POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-mailto:noreply@poster.app}"
-      POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:?请在 .env 中设置 POSTER_ADMIN_PASSWORD}"
+      POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:-}"
+      POSTER_ALLOW_PUBLIC: "${POSTER_ALLOW_PUBLIC:-}"
+      # 公开模式默认只读：匿名写操作需显式开启 POSTER_ALLOW_PUBLIC_WRITES=1
+      # (1/true/yes/on) 才放行；留空时仅持有设备密钥/管理会话的调用方可写。
+      POSTER_ALLOW_PUBLIC_WRITES: "${POSTER_ALLOW_PUBLIC_WRITES:-}"
       POSTER_TRUSTED_PROXIES: "${POSTER_TRUSTED_PROXIES:-}"
       POSTER_CRITICAL_BARK_URL: "${POSTER_CRITICAL_BARK_URL:-}"
+      # 危险开关，默认勿开：跳过 Webhook 代理的 DNS/私网拦截，仅隔离网络调试用。
+      # 即使开启，/api/app/actions/webhook 仍强制拒绝私网字面量 URL。
+      POSTER_ALLOW_PRIVATE_WEBHOOKS: "${POSTER_ALLOW_PRIVATE_WEBHOOKS:-}"
+      # 兼容旧版两段式会话令牌，默认一律拒绝；仅在 session_epoch=1 时可临时开启。
+      POSTER_ALLOW_LEGACY_SESSION_TOKENS: "${POSTER_ALLOW_LEGACY_SESSION_TOKENS:-}"
       POSTER_MEDIA_TTL_SECONDS: "${POSTER_MEDIA_TTL_SECONDS:-0}"
       POSTER_MEDIA_BURN_AFTER_READ_SECONDS: "${POSTER_MEDIA_BURN_AFTER_READ_SECONDS:-0}"
       POSTER_MEDIA_MAX_MB: "${POSTER_MEDIA_MAX_MB:-1024}"
@@ -24,9 +36,20 @@ services:
       POSTER_APNS_CRITICAL_ALERTS: "${POSTER_APNS_CRITICAL_ALERTS:-0}"
       TZ: "Asia/Shanghai"
     volumes:
+      # ./data must be writable by the non-root poster user (uid/gid 1000).
       - ./data:/data
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:8095/health', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 20s

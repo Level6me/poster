@@ -4,11 +4,32 @@
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
+import random
+import re
+import socket
+import time
 from typing import Any
+import urllib.error
 import urllib.parse
 import urllib.request
+
+
+# Transient conditions only; 4xx (except 408/425/429) is a client error and
+# retrying it would just hammer the server with the same invalid request.
+_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_CARD_PATH_RE = re.compile(r"/api/v1/cards/([^/?]+)")
+
+
+class PosterPushError(RuntimeError):
+    """请求失败，携带是否可重试的语义，便于调用方决定是否上层再试。"""
+
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
 
 
 def _is_local_target(base_url: str) -> bool:
@@ -33,11 +54,17 @@ class PosterClient:
         source: str = "x-bark-notifier",
         timeout: float = 10.0,
         bypass_proxy: bool | None = None,
+        max_retries: int = 3,
+        backoff_base: float = 0.5,
+        backoff_max: float = 8.0,
     ):
         self.base_url = base_url.rstrip("/")
         self.push_key = push_key.strip()
         self.source = source.strip() or "poster-client"
         self.timeout = timeout
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base = max(0.0, float(backoff_base))
+        self.backoff_max = max(self.backoff_base, float(backoff_max))
         use_direct = _is_local_target(self.base_url) if bypass_proxy is None else bypass_proxy
         self._opener = (
             urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -45,20 +72,92 @@ class PosterClient:
             else urllib.request.build_opener()
         )
 
+    @staticmethod
+    def _card_key_for(path: str, payload: dict[str, Any] | None) -> str:
+        """幂等键取业务 card_key，而不是随机值，保证同一张卡的重试可去重。"""
+        if payload:
+            for key in ("card_key", "collapse_key", "collapseKey", "id"):
+                value = payload.get(key)
+                if value:
+                    return str(value)
+        match = _CARD_PATH_RE.search(path)
+        return urllib.parse.unquote(match.group(1)) if match else ""
+
+    def _stable_card_key(self, payload: dict[str, Any]) -> str:
+        """H1：基于 source + 规范化 payload 的稳定幂等键。
+
+        对每一次 push 都生成确定性 card_key（内容 sha256），使重试天然走服务端
+        upsert，而不再只依赖可能丢失的 Idempotency-Key 请求头。规范化采用排序键
+        与紧凑分隔符，保证同一逻辑消息在字典序/空白差异下仍得到同一键。
+        """
+        canonical = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+        digest = hashlib.sha256((self.source + "\n" + canonical).encode("utf-8")).hexdigest()
+        return f"auto-{digest[:32]}"
+
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        # Exponential backoff with 0.5x~1x jitter; honour a numeric Retry-After.
+        delay = min(self.backoff_max, self.backoff_base * (2 ** attempt))
+        delay *= random.uniform(0.5, 1.0)
+        if retry_after:
+            try:
+                delay = max(delay, min(float(retry_after), self.backoff_max * 2))
+            except (TypeError, ValueError):
+                pass
+        return delay
+
     def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {self.push_key}")
-        req.add_header("Content-Type", "application/json; charset=utf-8")
-        req.add_header("User-Agent", "PosterClient/1.0")
-        with self._opener.open(req, timeout=self.timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {"ok": True}
+        card_key = self._card_key_for(path, payload)
+        attempts = self.max_retries + 1
+        last_error: PosterPushError | None = None
+
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("Authorization", f"Bearer {self.push_key}")
+            req.add_header("Content-Type", "application/json; charset=utf-8")
+            req.add_header("User-Agent", "PosterClient/1.0")
+            if card_key:
+                req.add_header("Idempotency-Key", f"{self.source}:{card_key}")
+            try:
+                with self._opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw else {"ok": True}
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:300]
+                retryable = exc.code in _RETRYABLE_STATUS
+                last_error = PosterPushError(
+                    f"HTTP {exc.code}: {detail}", status=exc.code, retryable=retryable
+                )
+                if not retryable or attempt == attempts - 1:
+                    raise last_error from None
+                time.sleep(self._retry_delay(attempt, exc.headers.get("Retry-After")))
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+                last_error = PosterPushError(f"网络错误: {exc}", retryable=True)
+                if attempt == attempts - 1:
+                    raise last_error from None
+                time.sleep(self._retry_delay(attempt))
+            except (ValueError, UnicodeDecodeError) as exc:
+                # A malformed success body is not transient: retrying could
+                # duplicate a push that the server already accepted.
+                raise PosterPushError(f"响应解析失败: {exc}") from None
+
+        raise last_error or PosterPushError("请求失败")
 
     def push(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """发送符合 Poster v1 规范的富文本/结构化消息。"""
+        """发送符合 Poster v1 规范的富文本/结构化消息。
+
+        所有 push 都携带稳定 card_key（基于 source + 规范化 payload 的 sha256），
+        即便 Idempotency-Key 请求头在重试中丢失，服务端仍会按 card_key upsert，
+        不会产生重复消息。
+        """
         body = dict(payload)
+        stable_key = ""
+        if not any(str(body.get(k) or "").strip() for k in ("card_key", "id", "collapse_key", "collapseKey")):
+            stable_key = self._stable_card_key(body)
+            body["card_key"] = stable_key
         body.setdefault("source", self.source)
         return self._request("POST", "/api/v1/push", body)
 

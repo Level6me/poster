@@ -447,7 +447,10 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
             return {"ok": True, "status": 201, "gone": False, "error": ""}
 
         self.svc = PosterService(self.db, start_background=False, web_push_sender=_fake_sender)
-        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="admin")
+        # 该测试类验证反向代理场景下的 Secure Cookie，需显式信任本机代理
+        self.server = PosterHTTPServer(
+            ("127.0.0.1", 0), self.svc, admin_password="admin", trusted_proxies="127.0.0.0/8"
+        )
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -461,9 +464,13 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
 
     def test_channel_scope_enforced_across_patch_and_delete(self) -> None:
         ops_key = self.svc.create_push_key("ops-only", "ops")["token"]
+        ops_id = int(self.svc.verify_push_key(ops_key)["id"])
+        # Bark 化隔离后卡片归属密钥信箱：目标卡片建在 ops 密钥自己的信箱里，
+        # 这样仍然能验证 channel_scope 拒绝跨频道篡改，同时不会跨信箱读取。
         self.svc.push(
             {"card_key": "market-card", "channel": "market", "kind": "live_card", "title": "行情"},
             sync_delivery=True,
+            owner_key_id=ops_id,
         )
 
         # Scoped key cannot PATCH or DELETE another channel's card
@@ -641,9 +648,11 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
 
     def test_delayed_scheduled_push_cannot_bypass_channel_scope(self) -> None:
         ops_key = self.svc.create_push_key("ops-delayed", "ops")["token"]
+        ops_id = int(self.svc.verify_push_key(ops_key)["id"])
         self.svc.push(
             {"card_key": "market-secret", "channel": "market", "kind": "live_card", "title": "行情私密"},
             sync_delivery=True,
+            owner_key_id=ops_id,
         )
         # 1. Immediate cross-channel delete with delay still rejected with 403
         del_req = urllib.request.Request(
@@ -730,7 +739,9 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
         # Simulate server restart on same DB -> session cookie must remain valid
         self.server.shutdown()
         self.server.server_close()
-        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="admin")
+        self.server = PosterHTTPServer(
+            ("127.0.0.1", 0), self.svc, admin_password="admin", trusted_proxies="127.0.0.0/8"
+        )
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -1065,7 +1076,36 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertIn(".card{border-radius:12px;padding:14px;}", h2["html"])
         self.assertNotIn("@import", h2["html"].lower())
         self.assertNotIn("<script", h2["html"].lower())
+        self.assertNotIn("url(", h2["html"].lower())
         self.assertIn("沙箱报表内容", msg2["summary"])
+
+    def test_sandbox_css_whitelist_blocks_tracking_and_overlay_bypasses(self) -> None:
+        dirty = (
+            '<style>'
+            '.a{background:url(https://tracker.example/px);color:red}'
+            '.b{background:url/*x*/(https://tracker.example/px);color:blue}'
+            '.c{background:u\\72l(https://tracker.example/px);color:green}'
+            '.d{position:fixed;inset:0;z-index:999;opacity:0;pointer-events:auto;color:red}'
+            '.e{padding:12px;color:teal}'
+            '</style><div class="e">ok</div>'
+        )
+        res = self.svc.push(
+            {
+                "title": "CSS 白名单测试",
+                "format": "html",
+                "html_mode": "sandbox",
+                "body": dirty,
+            },
+            sync_delivery=True,
+        )
+        block = next(b for b in res["message"]["blocks"] if b["type"] == "html")
+        html = block["html"].lower()
+        self.assertNotIn("url", html)
+        self.assertNotIn("tracker.example", html)
+        self.assertNotIn("position", html)
+        self.assertNotIn("opacity", html)
+        self.assertNotIn("pointer-events", html)
+        self.assertIn(".e{padding:12px;color:teal;}", html)
 
     def test_gallery_layout_captions_and_media_upload_end_to_end(self) -> None:
         # 1. Unauthorized upload rejected
@@ -1814,16 +1854,23 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
         self.assertTrue(json.loads(raw_media.decode("utf-8"))["url"].startswith("/media/"))
         self.assertFalse(self.server.push_key_limiter.is_limited("127.0.0.1"))
 
-        # 5. SSE /api/app/stream works with Bearer session token
+        # 5. SSE /api/app/stream works with Bearer session token; Last-Event-ID triggers resync
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("GET", "/api/app/stream", headers={"Authorization": f"Bearer {token}"})
+            conn.request(
+                "GET",
+                "/api/app/stream",
+                headers={"Authorization": f"Bearer {token}", "Last-Event-ID": "7"},
+            )
             resp = conn.getresponse()
             self.assertEqual(resp.status, 200)
-            first_line = resp.readline().decode("utf-8")
-            second_line = resp.readline().decode("utf-8")
-            self.assertIn("event: connected", first_line)
-            self.assertIn("unread", second_line)
+            id_line = resp.readline().decode("utf-8")
+            event_line = resp.readline().decode("utf-8")
+            data_line = resp.readline().decode("utf-8")
+            self.assertRegex(id_line, r"^id: [0-9]+$")
+            self.assertIn("event: connected", event_line)
+            self.assertIn("unread", data_line)
+            self.assertIn('"resync":true', data_line)
         finally:
             conn.close()
 
@@ -1865,32 +1912,65 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
                 finally:
                     conn.close()
 
-            # 1. Add server without APNs token yet -> auto-generates random pst_ key
-            st1, obj1 = req("POST", "/api/v1/register", {"name": "iPhone 16 Pro"})
-            self.assertEqual(st1, 200)
-            self.assertTrue(obj1["ok"])
-            gen_key = obj1["key"]
-            self.assertTrue(gen_key.startswith("pst_"))
-            self.assertIsNone(obj1["device"])
-
-            # 2. Re-register with same key once APNs token arrives -> reuses exact key & binds APNs device
+            # 1. 首次注册携带客户端安装标识 device_id，自动创建随机 key 并绑定设备。
+            install_id = "install-iphone-16-pro"
             tok = "abcdef0123456789" * 4
-            st2, obj2 = req(
+            st1, obj1 = req(
                 "POST",
                 "/api/v1/register",
                 {
-                    "key": gen_key,
                     "name": "iPhone 16 Pro",
+                    "device_id": install_id,
                     "apns_token": tok,
                     "apns_env": "sandbox",
                     "bundle_id": "com.poster.app",
                     "app_version": "1.0.0",
                 },
             )
+            self.assertEqual(st1, 200)
+            self.assertTrue(obj1["ok"])
+            gen_key = obj1["key"]
+            self.assertTrue(gen_key.startswith("pst_"))
+            # 新注册会下发一次设备注册证明，后续绑定 APNs 必须凭它。
+            device_secret = obj1["device_secret"]
+            self.assertTrue(device_secret.startswith("pds_"))
+            self.assertEqual(obj1["device"]["channel_type"], "apns")
+            with self.db.tx(write=False) as conn:
+                saved_did = conn.execute(
+                    "SELECT device_id FROM devices WHERE owner_key_id=?", (int(obj1["key_id"]),)
+                ).fetchone()[0]
+            self.assertEqual(saved_did, install_id)
+
+            # 2. 复用同一 key + 提交正确的 device_secret -> 允许绑定新的 APNs token。
+            tok2 = "1234abcdef5678" * 4
+            st2, obj2 = req(
+                "POST",
+                "/api/v1/register",
+                {
+                    "key": gen_key,
+                    "device_id": install_id,
+                    "device_secret": device_secret,
+                    "name": "iPhone 16 Pro",
+                    "apns_token": tok2,
+                    "apns_env": "sandbox",
+                    "bundle_id": "com.poster.app",
+                    "app_version": "1.0.1",
+                },
+            )
             self.assertEqual(st2, 200)
             self.assertEqual(obj2["key"], gen_key)
             self.assertEqual(obj2["device"]["channel_type"], "apns")
             self.assertEqual(obj2["device"]["apns_env"], "sandbox")
+
+            # 2b. 复用 key 但无任何归属证明 -> 跳过设备绑定并要求证明。
+            st2b, obj2b = req(
+                "POST",
+                "/api/v1/register",
+                {"key": gen_key, "name": "攻击者", "apns_token": "deadbeef" * 8},
+            )
+            self.assertEqual(st2b, 200)
+            self.assertIsNone(obj2b["device"])
+            self.assertTrue(obj2b["device_binding_requires_proof"])
 
             # 3. Generated key works immediately for Bark-style shorthand push URL
             st3, obj3 = req("GET", f"/p/{gen_key}/{urllib.parse.quote('测试标题')}/{urllib.parse.quote('测试正文')}")
@@ -1899,6 +1979,128 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
         finally:
             srv_open.shutdown()
             srv_open.server_close()
+
+
+    def test_live_activity_token_registration_and_background_updates(self) -> None:
+        from poster.schema import APPLE_DATE_REFERENCE_OFFSET
+
+        st_login, _, raw_login = self._raw_req(
+            "POST",
+            "/api/app/auth/login",
+            body=json.dumps({"password": "mobile-secret"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_login, 200)
+        token = json.loads(raw_login.decode("utf-8"))["token"]
+        hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        activity_token = "a1b2c3d4" * 8
+        st, _, raw = self._raw_req(
+            "POST",
+            "/api/app/devices/live-activity",
+            body=json.dumps(
+                {
+                    "apns_token": activity_token,
+                    "card_key": "build-42",
+                    "apns_env": "sandbox",
+                    "bundle_id": "com.poster.app",
+                    "device_id": "dev_test",
+                }
+            ).encode("utf-8"),
+            headers=hdrs,
+        )
+        self.assertEqual(st, 200)
+        reg = json.loads(raw.decode("utf-8"))
+        self.assertTrue(reg["ok"])
+        self.assertEqual(reg["card_key"], "build-42")
+        self.assertEqual(reg["apns_env"], "sandbox")
+
+        # 1. 普通实时卡更新（notify=false）也必须静默刷新灵动岛
+        self.apns_calls.clear()
+        pushed = self.svc.push(
+            {
+                "card_key": "build-42",
+                "kind": "live_card",
+                "title": "镜像同步",
+                "progress": {"label": "镜像同步", "percent": 40, "status": "2/5"},
+                "summary": "正在同步第 2 层",
+            },
+            sync_delivery=True,
+        )
+        self.assertEqual(pushed["live_activity"]["sent"], 1)
+        self.assertEqual(len(self.apns_calls), 1)
+        call = self.apns_calls[0]
+        self.assertEqual(call["push_type"], "liveactivity")
+        self.assertEqual(call["apns_env"], "sandbox")
+        self.assertEqual(call["bundle_id"], "com.poster.app")
+        state = call["payload"]["aps"]["content-state"]
+        self.assertEqual(call["payload"]["aps"]["event"], "update")
+        self.assertEqual(state["percent"], 40.0)
+        self.assertEqual(state["status"], "2/5")
+        self.assertAlmostEqual(
+            state["updatedAt"],
+            float(pushed["message"]["updated_at"]) - APPLE_DATE_REFERENCE_OFFSET,
+            places=1,
+        )  # Swift Date 的 2001 参考日期
+
+        # 2. patch_card 同样触发更新，且时间戳已正确换算
+        self.apns_calls.clear()
+        patched = self.svc.patch_card(
+            "build-42",
+            {"progress": {"percent": 100, "status": "完成"}, "summary": "全部同步完成"},
+            sync_delivery=True,
+        )
+        self.assertEqual(patched["live_activity"]["sent"], 1)
+        patch_state = self.apns_calls[0]["payload"]["aps"]["content-state"]
+        self.assertEqual(patch_state["percent"], 100.0)
+        self.assertEqual(patch_state["status"], "完成")
+        expected_epoch = float(patched["message"]["updated_at"])
+        self.assertAlmostEqual(patch_state["updatedAt"], expected_epoch - APPLE_DATE_REFERENCE_OFFSET, places=1)
+
+        # 3. 卡片删除发送 end 事件
+        self.apns_calls.clear()
+        deleted = self.svc.push({"delete": True, "card_key": "build-42"}, sync_delivery=True)
+        self.assertEqual(deleted["live_activity"]["sent"], 1)
+        self.assertEqual(self.apns_calls[0]["payload"]["aps"]["event"], "end")
+
+        # 4. APNs 返回 410 后停用失效 token，后续不再投递
+        self.svc.register_live_activity(
+            {"apns_token": activity_token, "card_key": "build-42", "apns_env": "sandbox"}
+        )
+        self.next_apns_result = {
+            "ok": False,
+            "status": 410,
+            "gone": True,
+            "reason": "Unregistered",
+            "apns_id": "",
+            "error": "gone",
+        }
+        self.apns_calls.clear()
+        gone_push = self.svc.push(
+            {"card_key": "build-42", "kind": "live_card", "title": "再次同步"},
+            sync_delivery=True,
+        )
+        self.assertEqual(gone_push["live_activity"]["gone"], 1)
+        with self.db.tx(write=False) as conn:
+            active = conn.execute(
+                "SELECT active FROM live_activity_tokens WHERE apns_token=?",
+                (activity_token,),
+            ).fetchone()["active"]
+        self.assertEqual(active, 0)
+        self.apns_calls.clear()
+        self.svc.push({"card_key": "build-42", "kind": "live_card", "title": "第三次同步"}, sync_delivery=True)
+        self.assertEqual(self.apns_calls, [])
+
+        # 5. 显式注销接口
+        self.svc.register_live_activity({"apns_token": activity_token, "card_key": "build-42"})
+        st, _, raw = self._raw_req(
+            "POST",
+            "/api/app/devices/live-activity/unregister",
+            body=json.dumps({"apns_token": activity_token, "card_key": "build-42"}).encode("utf-8"),
+            headers=hdrs,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(raw.decode("utf-8"))["deleted"])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@ from .schema import (
     append_timeline_entries as _append_timeline_entries,
     build_apns_payload,
     build_bark_fallback_payload,
+    build_live_activity_payload,
     build_web_push_payload,
     derive_summary as _derive_summary,
     is_forbidden_ip as _is_forbidden_ip,
@@ -76,6 +77,14 @@ _DNS_CACHE_TTL = 300.0
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_SAFE_HOST_CACHE: dict[tuple[str, int], float] = {}
 _MEDIA_REF_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif))")
+
+# 定时任务两阶段投递：先认领为 processing，再投递、回写终态；last_error 暂存认领时间戳。
+_SCHED_CLAIM_PREFIX = "processing:"
+_STALE_PROCESSING_SECONDS = 60.0
+# 撤销会话：按令牌 exp 过滤、按保留期清理，后台循环定期执行。
+_REVOKED_RETENTION_DAYS = 90.0
+_REVOKED_PRUNE_INTERVAL = 3600.0
+_REVOKED_EXP_COLUMNS = ("exp", "expires_at", "exp_at")
 
 
 def _slim_blocks_for_list(blocks: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], bool]:
@@ -164,50 +173,140 @@ def _extract_numeric(val: Any) -> float | None:
         return None
 
 
+# 队列满时这些事件必须保留（删除/关闭关系到客户端状态一致性）。
+_CRITICAL_SSE_EVENTS = frozenset({"close", "message_delete"})
+
+
 class SSEHub:
-    def __init__(self, max_subscribers: int = 64):
+    # 满队列淘汰必须串行化：多个生产者同时淘汰会互相覆盖队列内容。
+    # 仅使用 queue.Queue 的公开 API，不再触碰 mutex/_queue/unfinished_tasks/not_empty。
+    _evict_lock = threading.Lock()
+
+    def __init__(self, max_subscribers: int = 64, queue_size: int = 64):
         self._lock = threading.Lock()
         self._subs: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
+        self._owners: dict[int, int | None] = {}
         self._max = max_subscribers
+        self._queue_size = queue_size
+        self._seq = 0
 
-    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]]]:
-        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=64)
+    def next_event_id(self) -> int:
+        """Return a process-wide monotonic SSE event id (used by Last-Event-ID resync)."""
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def subscribe(self, owner_key_id: int | None = None) -> queue.Queue[tuple[str, dict[str, Any]]]:
+        q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=self._queue_size)
         with self._lock:
             while len(self._subs) >= self._max:
                 old = self._subs.pop(0)
-                try:
-                    old.put_nowait(("close", {}))
-                except queue.Full:
-                    pass
+                self._owners.pop(id(old), None)
+                self._put(old, "close", {})
             self._subs.append(q)
+            self._owners[id(q)] = owner_key_id
         return q
 
     def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
         with self._lock:
             if q in self._subs:
                 self._subs.remove(q)
+            self._owners.pop(id(q), None)
 
-    def publish(self, event: str, data: dict[str, Any]) -> None:
+    def owner_ids(self) -> list[int]:
+        """当前订阅者涉及的所有信箱 owner（管理端订阅者不计入）。"""
         with self._lock:
-            targets = list(self._subs)
-        for q in targets:
+            return sorted({int(o) for o in self._owners.values() if o is not None})
+
+    @staticmethod
+    def _put(q: queue.Queue[tuple[str, dict[str, Any]]], event: str, data: dict[str, Any]) -> bool:
+        item = (event, data)
+        try:
+            q.put_nowait(item)
+            return True
+        except queue.Full:
+            pass
+        # 队列已满：在 SSEHub 级锁的保护下，只用公开 API 淘汰最旧的非关键事件。
+        # close / message_delete 为关键事件，优先保留；满队列且全为关键事件时
+        # 只能丢弃最旧的关键事件，并记录 warning 便于排查丢事件。
+        with SSEHub._evict_lock:
             try:
-                q.put_nowait((event, data))
+                q.put_nowait(item)
+                return True
             except queue.Full:
+                pass
+            drained: list[tuple[str, dict[str, Any]]] = []
+            while True:
                 try:
-                    q.get_nowait()
-                    q.put_nowait((event, data))
-                except Exception as exc:
-                    logger.debug("SSE queue drop failed: %s", exc)
+                    it = q.get_nowait()
+                except queue.Empty:
+                    break
+                q.task_done()
+                drained.append(it)
+            if not drained:
+                # 订阅者刚好取空了队列，直接投递即可。
+                try:
+                    q.put_nowait(item)
+                    return True
+                except queue.Full:
+                    return False
+            drop_idx: int | None = None
+            for i, (ev, _) in enumerate(drained):
+                if ev not in _CRITICAL_SSE_EVENTS:
+                    drop_idx = i
+                    break
+            if drop_idx is None:
+                if event not in _CRITICAL_SSE_EVENTS:
+                    # 队列全为关键事件时，普通事件不能挤掉它们：原样放回并丢弃新事件。
+                    for it in drained:
+                        try:
+                            q.put_nowait(it)
+                        except queue.Full:
+                            break
+                    return False
+                logger.warning(
+                    "SSE subscriber queue full of critical events; dropping oldest critical event to admit %s",
+                    event,
+                )
+                drop_idx = 0
+            del drained[drop_idx]
+            for it in drained:
+                try:
+                    q.put_nowait(it)
+                except queue.Full:  # 理论上不会发生：净腾出了一个槽位。
+                    break
+            try:
+                q.put_nowait(item)
+                return True
+            except queue.Full:
+                return False
+
+    def publish(
+        self,
+        event: str,
+        data: dict[str, Any],
+        owner_key_id: int | None = None,
+        *,
+        admin_only: bool = False,
+        broadcast: bool = False,
+    ) -> None:
+        """默认（owner_key_id=None）仅管理端；整数 owner 定向到该信箱；broadcast 全部。"""
+        with self._lock:
+            if broadcast:
+                targets = list(self._subs)
+            elif admin_only or owner_key_id is None:
+                targets = [q for q in self._subs if self._owners.get(id(q)) is None]
+            else:
+                # 定向事件同时发给管理端订阅者（管理端本就可见全部信箱）。
+                targets = [q for q in self._subs if self._owners.get(id(q)) in (None, int(owner_key_id))]
+        for q in targets:
+            self._put(q, event, data)
 
     def close_all(self) -> None:
         with self._lock:
             targets = list(self._subs)
         for q in targets:
-            try:
-                q.put_nowait(("close", {}))
-            except queue.Full:
-                pass
+            self._put(q, "close", {})
 
     def active_count(self) -> int:
         with self._lock:
@@ -242,22 +341,79 @@ class PosterService:
         self._bg_gen = 0
         self._last_media_gc = 0.0
         self._read_grace: dict[int, float] = {}
+        self._read_grace_lock = threading.Lock()
+        self._revoked_lock = threading.Lock()
+        self._revoked_jtis: set[str] = set()
+        self._revoked_exp_col: str = ""
+        self._last_revoked_prune = time.time()
         self._bg_thread: threading.Thread | None = None
 
+        try:
+            with self.db.tx(write=False) as _conn:
+                cols = {str(r[1]) for r in _conn.execute("PRAGMA table_info(revoked_sessions)").fetchall()}
+                self._revoked_exp_col = next((c for c in _REVOKED_EXP_COLUMNS if c in cols), "")
+                now = time.time()
+                cutoff = now - _REVOKED_RETENTION_DAYS * 86400.0
+                if self._revoked_exp_col:
+                    col = self._revoked_exp_col
+                    rows = _conn.execute(
+                        f"SELECT jti FROM revoked_sessions WHERE ({col} > 0 AND {col} > ?) "
+                        f"OR ({col} <= 0 AND revoked_at >= ?)",
+                        (now, cutoff),
+                    ).fetchall()
+                else:
+                    # 旧库没有 exp 列：用撤销时间 + 保留期近似令牌有效期来过滤。
+                    rows = _conn.execute(
+                        "SELECT jti FROM revoked_sessions WHERE revoked_at >= ?", (cutoff,)
+                    ).fetchall()
+                self._revoked_jtis = {str(r[0]) for r in rows}
+        except Exception as exc:
+            logger.debug("Failed to load revoked sessions: %s", exc)
         self._recover_stuck_scheduled_pushes()
 
         if start_background:
             self._bg_thread = threading.Thread(target=self._background_loop, name="poster-bg", daemon=True)
             self._bg_thread.start()
 
-    def _recover_stuck_scheduled_pushes(self) -> None:
+    def _recover_stuck_scheduled_pushes(self, *, stale_only: bool = False) -> None:
+        """把卡在 processing 的超时任务恢复为 pending（绝不永久标 sent）。
+
+        启动调用（stale_only=False）无条件恢复：此时所有 processing 必然是上一进程
+        崩溃残留，哪怕认领时间戳很新也必须重投。后台循环调用（stale_only=True）只
+        恢复超过 _STALE_PROCESSING_SECONDS 的任务，避免碰正在投递中的任务。
+
+        恢复时保留/补写认领标记，使 process_due_tasks 对这些任务做幂等检测：崩溃可能
+        发生在 push() 成功之后、状态回写 sent 之前，此时重启不能重复通知。
+        """
+        now = time.time()
         try:
             with self.db.tx(write=True) as conn:
-                cur = conn.execute(
-                    "UPDATE scheduled_pushes SET status='pending' WHERE status='processing'"
-                )
-                if cur.rowcount:
-                    logger.info("Recovered %d interrupted scheduled push(es)", cur.rowcount)
+                stuck = conn.execute(
+                    "SELECT id, last_error FROM scheduled_pushes WHERE status='processing'"
+                ).fetchall()
+                recovered = 0
+                for row in stuck:
+                    claim = str(row["last_error"] or "")
+                    started = 0.0
+                    if claim.startswith(_SCHED_CLAIM_PREFIX):
+                        try:
+                            started = float(claim[len(_SCHED_CLAIM_PREFIX):])
+                        except (TypeError, ValueError):
+                            started = 0.0
+                    if stale_only and started and now - started < _STALE_PROCESSING_SECONDS:
+                        continue
+                    conn.execute(
+                        "UPDATE scheduled_pushes SET status='pending', last_error=? "
+                        "WHERE id=? AND status='processing'",
+                        (
+                            claim if claim.startswith(_SCHED_CLAIM_PREFIX)
+                            else f"{_SCHED_CLAIM_PREFIX}{now}",
+                            row["id"],
+                        ),
+                    )
+                    recovered += 1
+                if recovered:
+                    logger.info("Recovered %d interrupted scheduled push(es) to pending", recovered)
         except Exception:
             logger.exception("Failed to recover stuck scheduled pushes")
 
@@ -291,6 +447,108 @@ class PosterService:
             "default_env": self._apns_config.default_env,
             "critical_alerts": self._apns_config.critical_alerts_enabled,
         }
+
+    # ---------- Session epoch & revocation ----------
+    def session_epoch(self) -> int:
+        try:
+            return max(1, int(self.get_setting("session_epoch", "1")))
+        except (TypeError, ValueError):
+            return 1
+
+    def bump_session_epoch(self) -> int:
+        """自增 settings.session_epoch，令所有已签发会话令牌立即失效，返回新 epoch。
+
+        与逐条撤销 jti 不同，这是全局注销：不依赖令牌 exp，也无需枚举 jti。
+        """
+        with self._settings_lock:
+            raw = self.db.get_setting("session_epoch", "1")
+            try:
+                cur = max(1, int(raw))
+            except (TypeError, ValueError):
+                cur = 1
+            new_epoch = cur + 1
+            self.db.set_setting("session_epoch", str(new_epoch))
+            self._settings_cache["session_epoch"] = str(new_epoch)
+        return new_epoch
+
+    def is_jti_revoked(self, jti: str) -> bool:
+        if not jti:
+            return False
+        with self._revoked_lock:
+            if jti in self._revoked_jtis:
+                return True
+        now = time.time()
+        cutoff = now - _REVOKED_RETENTION_DAYS * 86400.0
+        try:
+            with self.db.tx(write=False) as conn:
+                if self._revoked_exp_col:
+                    col = self._revoked_exp_col
+                    hit = conn.execute(
+                        f"SELECT 1 FROM revoked_sessions WHERE jti=? "
+                        f"AND (({col} > 0 AND {col} > ?) OR ({col} <= 0 AND revoked_at >= ?))",
+                        (jti, now, cutoff),
+                    ).fetchone()
+                else:
+                    hit = conn.execute(
+                        "SELECT 1 FROM revoked_sessions WHERE jti=? AND revoked_at >= ?",
+                        (jti, cutoff),
+                    ).fetchone()
+        except Exception as exc:
+            logger.debug("Failed to check revoked session: %s", exc)
+            return False
+        if hit:
+            with self._revoked_lock:
+                self._revoked_jtis.add(jti)
+            return True
+        return False
+
+    def revoke_session_jti(self, jti: str, exp: float | None = None) -> None:
+        """撤销单个会话 jti；exp 为令牌过期时间（可选），供按 exp 过滤/清理。"""
+        if not jti:
+            return
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            if self._revoked_exp_col:
+                col = self._revoked_exp_col
+                conn.execute(
+                    f"INSERT OR IGNORE INTO revoked_sessions(jti, revoked_at, {col}) VALUES (?,?,?)",
+                    (jti, now, float(exp) if exp else 0.0),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO revoked_sessions(jti, revoked_at) VALUES (?,?)",
+                    (jti, now),
+                )
+        with self._revoked_lock:
+            self._revoked_jtis.add(jti)
+
+    def prune_revoked_sessions(self, max_age_days: float = _REVOKED_RETENTION_DAYS) -> int:
+        """清理令牌已过期或超过保留期的撤销记录，并同步内存集合；返回删除条数。"""
+        now = time.time()
+        cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+        try:
+            with self.db.tx(write=True) as conn:
+                if self._revoked_exp_col:
+                    col = self._revoked_exp_col
+                    where = f"({col} > 0 AND {col} <= ?) OR ({col} <= 0 AND revoked_at < ?)"
+                    params: tuple[Any, ...] = (now, cutoff)
+                else:
+                    where = "revoked_at < ?"
+                    params = (cutoff,)
+                stale = [
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT jti FROM revoked_sessions WHERE {where}", params
+                    ).fetchall()
+                ]
+                conn.execute(f"DELETE FROM revoked_sessions WHERE {where}", params)
+        except Exception:
+            logger.exception("Failed to prune revoked sessions")
+            return 0
+        if stale:
+            with self._revoked_lock:
+                self._revoked_jtis.difference_update(stale)
+        return len(stale)
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -365,11 +623,34 @@ class PosterService:
         with self.db.tx(write=True) as conn:
             if conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0] <= 1:
                 raise ValueError("至少需要保留一个推送密钥")
-            cur = conn.execute("DELETE FROM push_keys WHERE id=?", (key_id,))
-            deleted = cur.rowcount > 0
-        if deleted:
-            self._invalidate_keys_cache()
-        return deleted
+            if not conn.execute("SELECT 1 FROM push_keys WHERE id=?", (key_id,)).fetchone():
+                return False
+            default_id = int(
+                conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()[0]
+            )
+            if int(key_id) == default_id:
+                raise ValueError("不能删除默认推送密钥")
+            # 删除信箱前先清理其全部数据，避免孤儿消息，以及默认 key 改指后历史泄露。
+            msg_ids = [
+                int(r[0])
+                for r in conn.execute("SELECT id FROM messages WHERE owner_key_id=?", (key_id,)).fetchall()
+            ]
+            conn.execute("DELETE FROM messages WHERE owner_key_id=?", (key_id,))
+            for mid in msg_ids:
+                conn.execute("DELETE FROM messages_fts WHERE rowid=?", (mid,))
+            for table in ("card_history", "devices", "live_activity_tokens"):
+                conn.execute(f"DELETE FROM {table} WHERE owner_key_id=?", (key_id,))
+            for sr in conn.execute("SELECT id, payload_json FROM scheduled_pushes").fetchall():
+                try:
+                    obj = json.loads(str(sr["payload_json"] or "{}"))
+                    meta = obj.get("__poster_meta__") if isinstance(obj, dict) else None
+                    if isinstance(meta, dict) and int(meta.get("owner_key_id") or 0) == int(key_id):
+                        conn.execute("DELETE FROM scheduled_pushes WHERE id=?", (sr["id"],))
+                except (TypeError, ValueError):
+                    continue
+            conn.execute("DELETE FROM push_keys WHERE id=?", (key_id,))
+        self._invalidate_keys_cache()
+        return True
 
     # ---------- Channels ----------
     def ensure_channel(self, conn, channel_id: str, display_name: str = "") -> dict[str, Any]:
@@ -384,22 +665,118 @@ class PosterService:
         )
         return dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
 
-    def list_channels(self) -> list[dict[str, Any]]:
+    def default_owner_key_id(self) -> int:
+        """Mailbox owner used for admin-originated pushes and anonymous reads."""
+        with self.db.tx(write=False) as conn:
+            row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
+        return int(row[0]) if row else 0
+
+    def _owner_scoped_snapshot(self, owner_ids: list[int]) -> dict[str, Any]:
+        """两次聚合查询构造所有订阅 owner 的未读/频道快照。
+
+        替代原先每个 owner 各做 unread_count() + list_channels() 的 2N 次 DB 查询；
+        频道统计按 (channel_id, owner_key_id) 分组，各 owner 只累加自己的消息，
+        不会串数据。admin 视图为所有 owner 分组之和，等价于无 owner 过滤的全量查询。
+        """
         now = time.time()
         with self.db.tx(write=False) as conn:
-            rows = conn.execute(
+            unread_rows = conn.execute(
+                "SELECT m.owner_key_id AS owner, COUNT(*) AS n FROM messages m "
+                "WHERE m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) "
+                "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1 "
+                "GROUP BY m.owner_key_id",
+                (now,),
+            ).fetchall()
+            ch_rows = conn.execute(
                 """
+                SELECT c.*, m.owner_key_id AS _owner,
+                    COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
+                    COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
+                FROM channels c
+                LEFT JOIN messages m ON m.channel_id = c.id
+                GROUP BY c.id, m.owner_key_id
+                ORDER BY c.sort_order ASC, c.created_at ASC
+                """,
+                (now, now, now),
+            ).fetchall()
+
+        unread_by_owner = {
+            int(r["owner"]): int(r["n"]) for r in unread_rows if r["owner"] is not None
+        }
+        wanted = {int(o) for o in owner_ids}
+        zeros: dict[str, int] = {"unread": 0, "total": 0, "live_cards": 0}
+        channel_base: dict[str, dict[str, Any]] = {}
+        owner_stats: dict[int, dict[str, dict[str, int]]] = {o: {} for o in wanted}
+        admin_stats: dict[str, dict[str, int]] = {}
+        for r in ch_rows:
+            base = dict(r)
+            cid = str(base["id"])
+            owner_raw = base.pop("_owner", None)
+            stats = {k: int(base.pop(k, 0) or 0) for k in ("unread", "total", "live_cards")}
+            channel_base.setdefault(cid, base)
+            agg_admin = admin_stats.setdefault(cid, dict(zeros))
+            for k, v in stats.items():
+                agg_admin[k] += v
+            if owner_raw is not None and int(owner_raw) in owner_stats:
+                agg_owner = owner_stats[int(owner_raw)].setdefault(cid, dict(zeros))
+                for k, v in stats.items():
+                    agg_owner[k] += v
+        ordered = sorted(
+            channel_base.items(),
+            key=lambda kv: (
+                int(kv[1].get("sort_order") or 0),
+                float(kv[1].get("created_at") or 0),
+                kv[0],
+            ),
+        )
+
+        def build(stat_map: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
+            return [dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered]
+
+        return {
+            "unread": {o: unread_by_owner.get(o, 0) for o in wanted},
+            "admin_unread": sum(unread_by_owner.values()),
+            "channels": {o: build(st) for o, st in owner_stats.items()},
+            "admin_channels": build(admin_stats),
+        }
+
+    def _publish_owner_scoped(self, event: str, extra: dict[str, Any] | None = None) -> None:
+        """全局事件按订阅 owner 分别计算数据后投递；管理端单独收到一份全局事件。"""
+        shared = dict(extra or {})
+        owners = self.hub.owner_ids()
+        snap = self._owner_scoped_snapshot(owners)
+        for owner in owners:
+            payload = {
+                "unread": snap["unread"].get(owner, 0),
+                "channels": snap["channels"].get(owner, []),
+                **shared,
+            }
+            self.hub.publish(event, payload, owner_key_id=owner)
+        self.hub.publish(
+            event,
+            {"unread": snap["admin_unread"], "channels": snap["admin_channels"], **shared},
+            admin_only=True,
+        )
+
+    def list_channels(self, owner_key_id: int | None = None) -> list[dict[str, Any]]:
+        now = time.time()
+        owner_join = "" if owner_key_id is None else " AND m.owner_key_id = ?"
+        ch_params: list[Any] = [now, now, now] + ([] if owner_key_id is None else [owner_key_id])
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                f"""
                 SELECT
                     c.*,
                     COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
                     COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
                     COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
                 FROM channels c
-                LEFT JOIN messages m ON m.channel_id = c.id
+                LEFT JOIN messages m ON m.channel_id = c.id{owner_join}
                 GROUP BY c.id
                 ORDER BY c.sort_order ASC, c.created_at ASC
                 """,
-                (now, now, now),
+                ch_params,
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -446,10 +823,9 @@ class PosterService:
                 (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, now),
             )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
-            unread = self.unread_count(conn)
         if retention > 0:
             self._wake_bg()
-        self.hub.publish("channel_update", {"channel": row, "unread": unread, "channels": self.list_channels()})
+        self._publish_owner_scoped("channel_update", {"channel": row})
         return row
 
     def delete_channel(self, channel_id: str) -> bool:
@@ -459,19 +835,18 @@ class PosterService:
             conn.execute("UPDATE messages SET channel_id='default' WHERE channel_id=?", (channel_id,))
             cur = conn.execute("DELETE FROM channels WHERE id=?", (channel_id,))
             deleted = cur.rowcount > 0
-            unread = self.unread_count(conn) if deleted else -1
         if deleted:
-            self.hub.publish(
-                "channel_update",
-                {"deleted": channel_id, "fallback": "default", "unread": unread, "channels": self.list_channels()},
+            self._publish_owner_scoped(
+                "channel_update", {"deleted": channel_id, "fallback": "default"}
             )
         return deleted
 
     # ---------- Devices (Web Push & APNs Subscriptions) ----------
-    def register_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def register_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         ch_type = str(payload.get("channel_type") or "").strip().lower()
         if ch_type == "apns" or (not ch_type and payload.get("apns_token")):
-            return self._register_apns_device(payload)
+            return self._register_apns_device(payload, owner_key_id=owner)
 
         sub = payload.get("subscription") if isinstance(payload.get("subscription"), dict) else payload
         endpoint = _safe_http_url(sub.get("endpoint"))
@@ -482,62 +857,78 @@ class PosterService:
             raise ValueError("无效的 Web Push 订阅参数")
         name = str(payload.get("name") or "当前设备").strip()[:60] or "当前设备"
         platform = str(payload.get("platform") or "").strip()[:48]
+        device_id = str(payload.get("device_id") or "").strip()[:80]
         has_subs = "subscribed_channels" in payload
         channels_str = ",".join(_to_str_list(payload.get("subscribed_channels")))
         now = time.time()
         with self.db.tx(write=True) as conn:
-            existing = conn.execute("SELECT id, subscribed_channels FROM devices WHERE endpoint=?", (endpoint,)).fetchone()
+            existing = conn.execute(
+                "SELECT id, owner_key_id, subscribed_channels, device_id FROM devices WHERE endpoint=?",
+                (endpoint,),
+            ).fetchone()
+            if existing and int(existing["owner_key_id"] or 0) != owner:
+                raise ValueError("该推送端点已属于其他信箱，不能跨信箱绑定")
             if existing:
                 dev_id = existing["id"]
                 eff_subs = channels_str if has_subs else existing["subscribed_channels"]
+                eff_did = device_id or str(existing["device_id"] or "")
                 conn.execute(
                     "UPDATE devices SET name=?, platform=?, p256dh=?, auth=?, channel_type='webpush', "
-                    "subscribed_channels=?, active=1, last_seen_at=?, last_error='' WHERE id=?",
-                    (name, platform, p256dh, auth, eff_subs, now, dev_id),
+                    "device_id=?, subscribed_channels=?, active=1, last_seen_at=?, last_error='' WHERE id=?",
+                    (name, platform, p256dh, auth, eff_did, eff_subs, now, dev_id),
                 )
             else:
                 dev_id = "dev_" + secrets.token_hex(6)
                 conn.execute(
-                    "INSERT INTO devices(id, name, platform, endpoint, p256dh, auth, channel_type, apns_token, apns_env, "
-                    "bundle_id, app_version, subscribed_channels, muted, active, created_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,?,'webpush','','','','',?,0,1,?,?)",
-                    (dev_id, name, platform, endpoint, p256dh, auth, channels_str, now, now),
+                    "INSERT INTO devices(id, owner_key_id, name, platform, endpoint, p256dh, auth, channel_type, "
+                    "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, muted, active, "
+                    "created_at, last_seen_at) "
+                    "VALUES (?,?,?,?,?,?,?,'webpush','','','','',?,?,0,1,?,?)",
+                    (dev_id, owner, name, platform, endpoint, p256dh, auth, device_id, channels_str, now, now),
                 )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
 
-    def _register_apns_device(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _register_apns_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         apns_token = normalize_apns_token(str(payload.get("apns_token") or ""))
         apns_env = normalize_apns_env(str(payload.get("apns_env") or ""), default=self._apns_config.default_env)
         bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
         app_version = str(payload.get("app_version") or "").strip()[:48]
         name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
         platform = str(payload.get("platform") or "iOS").strip()[:48] or "iOS"
+        device_id = str(payload.get("device_id") or "").strip()[:80]
         has_subs = "subscribed_channels" in payload
         channels_str = ",".join(_to_str_list(payload.get("subscribed_channels")))
         endpoint = f"apns://{apns_env}/{apns_token}"
         now = time.time()
         with self.db.tx(write=True) as conn:
             existing = conn.execute(
-                "SELECT id, subscribed_channels FROM devices WHERE endpoint=? OR (channel_type='apns' AND apns_token=?)",
+                "SELECT id, owner_key_id, subscribed_channels, device_id FROM devices "
+                "WHERE endpoint=? OR (channel_type='apns' AND apns_token=?)",
                 (endpoint, apns_token),
             ).fetchone()
+            if existing and int(existing["owner_key_id"] or 0) != owner:
+                raise ValueError("该 APNs token 已属于其他信箱，不能跨信箱绑定")
             if existing:
                 dev_id = existing["id"]
                 eff_subs = channels_str if has_subs else existing["subscribed_channels"]
+                eff_did = device_id or str(existing["device_id"] or "")
                 conn.execute(
                     "UPDATE devices SET name=?, platform=?, endpoint=?, p256dh='', auth='', channel_type='apns', "
-                    "apns_token=?, apns_env=?, bundle_id=?, app_version=?, subscribed_channels=?, "
+                    "apns_token=?, apns_env=?, bundle_id=?, app_version=?, device_id=?, subscribed_channels=?, "
                     "active=1, last_seen_at=?, last_error='' WHERE id=?",
-                    (name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, eff_subs, now, dev_id),
+                    (name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, eff_did, eff_subs, now, dev_id),
                 )
             else:
                 dev_id = "apns_" + secrets.token_hex(6)
                 conn.execute(
-                    "INSERT INTO devices(id, name, platform, endpoint, p256dh, auth, channel_type, apns_token, apns_env, "
-                    "bundle_id, app_version, subscribed_channels, muted, active, created_at, last_seen_at) "
-                    "VALUES (?,?,?,?,'','','apns',?,?,?,?,?,0,1,?,?)",
-                    (dev_id, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, channels_str, now, now),
+                    "INSERT INTO devices(id, owner_key_id, name, platform, endpoint, p256dh, auth, channel_type, "
+                    "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, muted, active, "
+                    "created_at, last_seen_at) "
+                    "VALUES (?,?,?,?,?,'','','apns',?,?,?,?,?,?,0,1,?,?)",
+                    (dev_id, owner, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version,
+                     device_id, channels_str, now, now),
                 )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
@@ -564,14 +955,21 @@ class PosterService:
             "last_error": row["last_error"],
         }
 
-    def list_devices(self) -> list[dict[str, Any]]:
+    def list_devices(self, owner_key_id: int | None = None) -> list[dict[str, Any]]:
+        clause = "" if owner_key_id is None else " WHERE owner_key_id=?"
+        params: tuple[Any, ...] = () if owner_key_id is None else (int(owner_key_id),)
         with self.db.tx(write=False) as conn:
-            rows = conn.execute("SELECT * FROM devices ORDER BY active DESC, last_seen_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM devices" + clause + " ORDER BY active DESC, last_seen_at DESC", params
+            ).fetchall()
             return [self._sanitize_device(dict(r)) for r in rows]
 
-    def update_device(self, dev_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def update_device(self, dev_id: str, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
-            row = conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM devices WHERE id=? AND owner_key_id=?", (dev_id, owner)
+            ).fetchone()
             if not row:
                 raise KeyError("设备不存在")
             name = str(payload.get("name", row["name"]) or row["name"]).strip()[:60]
@@ -588,20 +986,26 @@ class PosterService:
             updated = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(updated)
 
-    def delete_device(self, dev_id: str) -> bool:
+    def delete_device(self, dev_id: str, owner_key_id: int | None = None) -> bool:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
-            cur = conn.execute("DELETE FROM devices WHERE id=?", (dev_id,))
+            cur = conn.execute(
+                "DELETE FROM devices WHERE id=? AND owner_key_id=?", (dev_id, owner)
+            )
             return cur.rowcount > 0
 
-    def unregister_device_by_endpoint(self, endpoint: str) -> bool:
+    def unregister_device_by_endpoint(self, endpoint: str, owner_key_id: int | None = None) -> bool:
         cleaned = str(endpoint or "").strip()
         if not cleaned:
             return False
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
-            cur = conn.execute("DELETE FROM devices WHERE endpoint=?", (cleaned,))
+            cur = conn.execute(
+                "DELETE FROM devices WHERE endpoint=? AND owner_key_id=?", (cleaned, owner)
+            )
             return cur.rowcount > 0
 
-    def unregister_apns_device(self, apns_token: str) -> bool:
+    def unregister_apns_device(self, apns_token: str, owner_key_id: int | None = None) -> bool:
         raw = str(apns_token or "").strip()
         if not raw:
             return False
@@ -609,47 +1013,203 @@ class PosterService:
             cleaned = normalize_apns_token(raw)
         except ValueError:
             return False
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
             cur = conn.execute(
-                "DELETE FROM devices WHERE channel_type='apns' AND apns_token=?",
-                (cleaned,),
+                "DELETE FROM devices WHERE channel_type='apns' AND apns_token=? AND owner_key_id=?",
+                (cleaned, owner),
             )
             return cur.rowcount > 0
+
+    # ---------- Live Activity (ActivityKit push tokens) ----------
+    def register_live_activity(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
+        """Bind a per-activity APNs push token to a Live Card, enabling background updates."""
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        token = normalize_apns_token(str(payload.get("apns_token") or ""))
+        card_key = _normalize_slug(str(payload.get("card_key") or ""), LIMITS["card_key"], lower=False)
+        if not card_key:
+            raise ValueError("card_key 不能为空")
+        env = normalize_apns_env(str(payload.get("apns_env") or ""), default=self._apns_config.default_env)
+        bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
+        device_id = str(payload.get("device_id") or "").strip()[:80]
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            existing = conn.execute(
+                "SELECT id FROM live_activity_tokens WHERE owner_key_id=? AND apns_token=? AND card_key=?",
+                (owner, token, card_key),
+            ).fetchone()
+            if existing:
+                token_id = str(existing["id"])
+                conn.execute(
+                    "UPDATE live_activity_tokens SET apns_env=?, bundle_id=?, device_id=?, active=1, "
+                    "last_seen_at=?, last_error='' WHERE id=?",
+                    (env, bundle_id, device_id, now, token_id),
+                )
+            else:
+                token_id = "lat_" + secrets.token_hex(6)
+                conn.execute(
+                    "INSERT INTO live_activity_tokens(id, owner_key_id, apns_token, apns_env, bundle_id, card_key, "
+                    "device_id, active, created_at, last_seen_at) VALUES (?,?,?,?,?,?,?,1,?,?)",
+                    (token_id, owner, token, env, bundle_id, card_key, device_id, now, now),
+                )
+            # ActivityKit 的 token 只对应一个活动；同一 token 改绑其它卡片时旧绑定失效。
+            conn.execute(
+                "UPDATE live_activity_tokens SET active=0 WHERE owner_key_id=? AND apns_token=? AND card_key<>?",
+                (owner, token, card_key),
+            )
+        return {"ok": True, "id": token_id, "card_key": card_key, "apns_env": env}
+
+    def unregister_live_activity(
+        self, apns_token: str, card_key: str = "", owner_key_id: int | None = None
+    ) -> bool:
+        raw = str(apns_token or "").strip()
+        if not raw:
+            return False
+        try:
+            token = normalize_apns_token(raw)
+        except ValueError:
+            return False
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        clean_key = _normalize_slug(str(card_key or ""), LIMITS["card_key"], lower=False)
+        with self.db.tx(write=True) as conn:
+            if clean_key:
+                cur = conn.execute(
+                    "DELETE FROM live_activity_tokens WHERE owner_key_id=? AND apns_token=? AND card_key=?",
+                    (owner, token, clean_key),
+                )
+            else:
+                cur = conn.execute(
+                    "DELETE FROM live_activity_tokens WHERE owner_key_id=? AND apns_token=?",
+                    (owner, token),
+                )
+            return cur.rowcount > 0
+
+    def _dispatch_live_activity_updates(
+        self, msg: dict[str, Any], *, sync_delivery: bool, owner_key_id: int | None = None
+    ) -> dict[str, Any]:
+        """Send silent Live Activity content-state updates to every registered token for this card."""
+        card_key = str(msg.get("card_key") or "")
+        if not card_key:
+            return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0}
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+
+        def work() -> dict[str, Any]:
+            with self.db.tx(write=False) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM live_activity_tokens WHERE owner_key_id=? AND card_key=? AND active=1",
+                    (owner, card_key),
+                ).fetchall()
+                tokens = [dict(r) for r in rows]
+            if not tokens:
+                return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0}
+
+            event = "end" if msg.get("delete") else "update"
+            payload = build_live_activity_payload(msg, event=event)
+            sent = failed = gone = 0
+            gone_tokens: list[str] = []
+            for row in tokens:
+                result = self._send_apns_push(
+                    device_token=str(row["apns_token"]),
+                    payload=payload,
+                    config=self._apns_config,
+                    apns_env=str(row.get("apns_env") or self._apns_config.default_env),
+                    bundle_id=str(row.get("bundle_id") or ""),
+                    push_type="liveactivity",
+                    priority=10 if event == "end" else 5,
+                    collapse_id=f"la-{card_key}",
+                )
+                if result.get("ok"):
+                    sent += 1
+                else:
+                    failed += 1
+                    if result.get("gone"):
+                        gone += 1
+                        gone_tokens.append(str(row["apns_token"]))
+            if gone_tokens:
+                with self.db.tx(write=True) as conn:
+                    conn.executemany(
+                        "UPDATE live_activity_tokens SET active=0, last_error='APNsGone' "
+                        "WHERE owner_key_id=? AND apns_token=?",
+                        [(owner, t) for t in gone_tokens],
+                    )
+            return {"dispatched": len(tokens), "sent": sent, "failed": failed, "gone": gone}
+
+        if sync_delivery:
+            return work()
+        fut = self._pool.submit(work)
+        fut.add_done_callback(self._log_future_error)
+        return {"queued": True}
 
     def register_mobile_client(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Bark-style server registration: auto-generate or reuse a random push key and optionally bind APNs token."""
         name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
         existing_key = str(payload.get("key") or "").strip()
         key_rec = self.verify_push_key(existing_key) if existing_key else None
+        reusing_key = key_rec is not None
         if not key_rec:
             key_rec = self.create_push_key(name=name, channel_scope=str(payload.get("channel_scope") or ""))
+        owner = int(key_rec["id"])
 
         device: dict[str, Any] | None = None
+        requires_proof = False
         if str(payload.get("apns_token") or "").strip():
-            dev_payload = dict(payload)
-            dev_payload["channel_type"] = "apns"
-            dev_payload.setdefault("name", name)
-            device = self._register_apns_device(dev_payload)
+            can_bind = True
+            if reusing_key:
+                # 复用已有 key 时，绑定新 APNs token 必须提供属于该 key 的证明：
+                # 要么 token 已属于该 key，要么提交已属于该 key 的客户端安装标识 device_id。
+                try:
+                    token = normalize_apns_token(str(payload.get("apns_token") or ""))
+                except ValueError:
+                    token = ""
+                device_id = str(payload.get("device_id") or "").strip()[:80]
+                with self.db.tx(write=False) as conn:
+                    token_owned = bool(token) and bool(
+                        conn.execute(
+                            "SELECT 1 FROM devices WHERE owner_key_id=? AND channel_type='apns' AND apns_token=?",
+                            (owner, token),
+                        ).fetchone()
+                    )
+                    device_owned = bool(device_id) and bool(
+                        conn.execute(
+                            "SELECT 1 FROM devices WHERE owner_key_id=? AND device_id=?",
+                            (owner, device_id),
+                        ).fetchone()
+                    )
+                can_bind = token_owned or device_owned
+            if can_bind:
+                dev_payload = dict(payload)
+                dev_payload["channel_type"] = "apns"
+                dev_payload.setdefault("name", name)
+                device = self._register_apns_device(dev_payload, owner_key_id=owner)
+            else:
+                requires_proof = True
 
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "key": key_rec["token"],
             "key_id": key_rec["id"],
             "device": device,
         }
+        if requires_proof:
+            result["device_binding_requires_proof"] = True
+        return result
 
     # ---------- Push / Upsert / Patch / Retract ----------
-    def unread_count(self, conn=None) -> int:
+    def unread_count(self, conn=None, *, owner_key_id: int | None = None) -> int:
         now = time.time()
         sql = (
             "SELECT COUNT(*) FROM messages m "
             "WHERE m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) "
             "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1"
         )
+        params: list[Any] = [now]
+        if owner_key_id is not None:
+            sql += " AND m.owner_key_id = ?"
+            params.append(owner_key_id)
         if conn is not None:
-            return int(conn.execute(sql, (now,)).fetchone()[0])
+            return int(conn.execute(sql, params).fetchone()[0])
         with self.db.tx(write=False) as c:
-            return int(c.execute(sql, (now,)).fetchone()[0])
+            return int(c.execute(sql, params).fetchone()[0])
 
     def _record_card_metrics(
         self,
@@ -658,10 +1218,12 @@ class PosterService:
         blocks: list[dict[str, Any]],
         now: float,
         *,
+        owner_key_id: int,
         only_keys: set[str] | None = None,
     ) -> None:
         if not card_key:
             return
+        owner = int(owner_key_id)
         for blk in blocks:
             if blk.get("type") != "metrics":
                 continue
@@ -675,23 +1237,29 @@ class PosterService:
                 if num is None:
                     continue
                 conn.execute(
-                    "INSERT INTO card_history(card_key, metric_key, value_num, recorded_at) VALUES (?,?,?,?)",
-                    (card_key, mkey, num, now),
+                    "INSERT INTO card_history(owner_key_id, card_key, metric_key, value_num, recorded_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (owner, card_key, mkey, num, now),
                 )
                 conn.execute(
-                    "DELETE FROM card_history WHERE card_key=? AND metric_key=? AND id NOT IN ("
-                    "SELECT id FROM card_history WHERE card_key=? AND metric_key=? ORDER BY recorded_at DESC, id DESC LIMIT 24)",
-                    (card_key, mkey, card_key, mkey),
+                    "DELETE FROM card_history WHERE owner_key_id=? AND card_key=? AND metric_key=? AND id NOT IN ("
+                    "SELECT id FROM card_history WHERE owner_key_id=? AND card_key=? AND metric_key=? "
+                    "ORDER BY recorded_at DESC, id DESC LIMIT 24)",
+                    (owner, card_key, mkey, owner, card_key, mkey),
                 )
 
-    def _load_card_histories(self, conn, card_keys: list[str]) -> dict[str, dict[str, list[float]]]:
+    def _load_card_histories(
+        self, conn, card_keys: list[str], *, owner_key_id: int | None = None
+    ) -> dict[str, dict[str, list[float]]]:
         if not card_keys:
             return {}
         placeholders = ",".join("?" for _ in card_keys)
+        clause = "" if owner_key_id is None else " AND owner_key_id=?"
+        params: list[Any] = list(card_keys) + ([] if owner_key_id is None else [int(owner_key_id)])
         rows = conn.execute(
             f"SELECT card_key, metric_key, value_num FROM card_history "
-            f"WHERE card_key IN ({placeholders}) ORDER BY recorded_at ASC, id ASC",
-            card_keys,
+            f"WHERE card_key IN ({placeholders}){clause} ORDER BY recorded_at ASC, id ASC",
+            params,
         ).fetchall()
         out: dict[str, dict[str, list[float]]] = {}
         for r in rows:
@@ -705,7 +1273,9 @@ class PosterService:
         sync_delivery: bool = False,
         channel_scope: str = "",
         source: str = "api",
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         p = normalize_push_payload(raw_payload, default_source=source)
         if channel_scope:
             p["channel"] = channel_scope
@@ -719,8 +1289,18 @@ class PosterService:
                 p["card_key"],
                 channel_scope=channel_scope,
                 sync_delivery=sync_delivery,
+                owner_key_id=owner,
             )
-            return {"ok": True, "deleted": deleted, "card_key": p["card_key"]}
+            live_activity = self._dispatch_live_activity_updates(
+                {"card_key": p["card_key"], "delete": True, "updatedAt": now},
+                sync_delivery=sync_delivery, owner_key_id=owner,
+            )
+            return {
+                "ok": True,
+                "deleted": deleted,
+                "card_key": p["card_key"],
+                "live_activity": live_activity,
+            }
 
         # Delayed / Scheduled Push (preserve channel_scope & source in envelope)
         if p["schedule_at"] > now + 1.0:
@@ -731,7 +1311,7 @@ class PosterService:
             if channel_scope:
                 sched_payload["channel"] = channel_scope
             envelope = {
-                "__poster_meta__": {"channel_scope": channel_scope, "source": source},
+                "__poster_meta__": {"channel_scope": channel_scope, "source": source, "owner_key_id": owner},
                 "payload": sched_payload,
             }
             with self.db.tx(write=True) as conn:
@@ -749,6 +1329,7 @@ class PosterService:
                 sync_delivery=sync_delivery,
                 channel_scope=channel_scope,
                 source=source,
+                owner_key_id=owner,
             )
 
         if p["timeline_append"]:
@@ -787,6 +1368,7 @@ class PosterService:
                 p["fallback"],
                 sync_delivery=sync_delivery,
                 channel_name=p["channel_display"],
+                owner_key_id=owner,
             )
             return {"ok": True, "archived": False, "delivery": delivery}
 
@@ -798,7 +1380,10 @@ class PosterService:
 
             existing = None
             if p["card_key"]:
-                existing = conn.execute("SELECT * FROM messages WHERE card_key=?", (p["card_key"],)).fetchone()
+                existing = conn.execute(
+                    "SELECT * FROM messages WHERE card_key=? AND owner_key_id=?",
+                    (p["card_key"], owner),
+                ).fetchone()
                 if existing and channel_scope and existing["channel_id"] != channel_scope:
                     raise PermissionError("密钥无权修改其他频道的卡片或消息")
 
@@ -860,13 +1445,14 @@ class PosterService:
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
-                        kind, card_key, channel_id, thread, title, subtitle, summary, body,
+                        owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, body,
                         blocks_json, actions_json, tags_json, icon, image, images_json,
                         url, copy_text, auto_copy, tone, level, privacy, pinned, is_read,
                         revision, expires_at, footer, raw_meta_json, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     """,
                     (
+                        owner,
                         p["kind"],
                         p["card_key"] or None,
                         p["channel"],
@@ -902,14 +1488,20 @@ class PosterService:
             msg = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
             self.db.sync_fts(conn, msg_id, msg)
             if msg["card_key"]:
-                self._record_card_metrics(conn, msg["card_key"], msg["blocks"], now)
-                msg["history"] = self._load_card_histories(conn, [msg["card_key"]]).get(msg["card_key"], {})
-            unread = self.unread_count(conn)
+                self._record_card_metrics(conn, msg["card_key"], msg["blocks"], now, owner_key_id=owner)
+                msg["history"] = self._load_card_histories(
+                    conn, [msg["card_key"]], owner_key_id=owner
+                ).get(msg["card_key"], {})
+            unread = self.unread_count(conn, owner_key_id=owner)
 
         if expires_at > 0 or ch.get("retention_days", 0) > 0:
             self._wake_bg()
 
-        self.hub.publish(event_name, {"message": msg, "unread": unread, "channels": self.list_channels()})
+        self.hub.publish(
+            event_name,
+            {"message": msg, "unread": unread, "channels": self.list_channels(owner_key_id=owner)},
+            owner_key_id=owner,
+        )
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
         if should_notify:
@@ -921,8 +1513,21 @@ class PosterService:
                 p["fallback"],
                 sync_delivery=sync_delivery,
                 channel_name=ch.get("name") or p["channel_display"],
+                owner_key_id=owner,
             )
-        return {"ok": True, "message": msg, "unread": unread, "notified": should_notify, "delivery": delivery}
+        live_activity = {"dispatched": 0}
+        if p["kind"] == "live_card" and msg.get("card_key"):
+            live_activity = self._dispatch_live_activity_updates(
+                msg, sync_delivery=sync_delivery, owner_key_id=owner
+            )
+        return {
+            "ok": True,
+            "message": msg,
+            "unread": unread,
+            "notified": should_notify,
+            "delivery": delivery,
+            "live_activity": live_activity,
+        }
 
     def patch_card(
         self,
@@ -932,8 +1537,10 @@ class PosterService:
         sync_delivery: bool = False,
         channel_scope: str = "",
         source: str = "api",
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
         """Data-only in-place incremental refresh for a Live Card (no duplicate message, silent by default)."""
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         if not isinstance(raw_patch, dict):
             raise ValueError("更新载荷必须为 JSON 对象")
         clean_key = _normalize_slug(card_key, LIMITS["card_key"], lower=False)
@@ -952,7 +1559,9 @@ class PosterService:
         need_create = False
 
         with self.db.tx(write=True) as conn:
-            row = conn.execute("SELECT * FROM messages WHERE card_key=?", (clean_key,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM messages WHERE card_key=? AND owner_key_id=?", (clean_key, owner)
+            ).fetchone()
             if not row or (row["expires_at"] > 0 and row["expires_at"] <= now):
                 if row and channel_scope and row["channel_id"] != channel_scope:
                     raise PermissionError("密钥无权操作其他频道的卡片")
@@ -1141,9 +1750,13 @@ class PosterService:
                 # Only record history for metrics actually updated (or all metrics if full blocks were replaced)
                 only_keys = None if full_blocks_replaced else set(changed_metric_keys)
                 if full_blocks_replaced or changed_metric_keys:
-                    self._record_card_metrics(conn, clean_key, updated["blocks"], now, only_keys=only_keys)
-                updated["history"] = self._load_card_histories(conn, [clean_key]).get(clean_key, {})
-                unread = self.unread_count(conn)
+                    self._record_card_metrics(
+                        conn, clean_key, updated["blocks"], now, owner_key_id=owner, only_keys=only_keys
+                    )
+                updated["history"] = self._load_card_histories(
+                    conn, [clean_key], owner_key_id=owner
+                ).get(clean_key, {})
+                unread = self.unread_count(conn, owner_key_id=owner)
 
         # Call push() outside the write transaction so SSE/WebPush never fire pre-COMMIT
         if need_create:
@@ -1155,14 +1768,18 @@ class PosterService:
             init_payload.setdefault("title", clean_key)
             if channel_scope:
                 init_payload["channel"] = channel_scope
-            return self.push(init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope, source=source)
+            return self.push(
+                init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope,
+                source=source, owner_key_id=owner,
+            )
 
         if expires_at > 0:
             self._wake_bg()
 
         self.hub.publish(
             "card_patch",
-            {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread, "channels": self.list_channels()},
+            {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread, "channels": self.list_channels(owner_key_id=owner)},
+            owner_key_id=owner,
         )
         effective_level = _normalize_level(
             raw_patch.get("level"),
@@ -1191,6 +1808,7 @@ class PosterService:
                 allow_fb,
                 sync_delivery=sync_delivery,
                 channel_name=ch.get("name") or updated["channel"],
+                owner_key_id=owner,
             )
         return {
             "ok": True,
@@ -1200,6 +1818,9 @@ class PosterService:
             "notified": should_notify,
             "message": updated,
             "delivery": delivery,
+            "live_activity": self._dispatch_live_activity_updates(
+                updated, sync_delivery=sync_delivery, owner_key_id=owner
+            ),
         }
 
     def delete_by_key_or_id(
@@ -1208,13 +1829,22 @@ class PosterService:
         *,
         channel_scope: str = "",
         sync_delivery: bool = False,
+        owner_key_id: int | None = None,
     ) -> bool:
+        owner_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
+        owner_tail: list[Any] = [] if owner_key_id is None else [owner_key_id]
         with self.db.tx(write=True) as conn:
             row = None
             if identifier.isdigit():
-                row = conn.execute("SELECT id, card_key, channel_id, kind FROM messages WHERE id=?", (int(identifier),)).fetchone()
+                row = conn.execute(
+                    "SELECT id, owner_key_id, card_key, channel_id, kind FROM messages WHERE id=?" + owner_clause,
+                    [int(identifier), *owner_tail],
+                ).fetchone()
             if row is None:
-                row = conn.execute("SELECT id, card_key, channel_id, kind FROM messages WHERE card_key=?", (identifier,)).fetchone()
+                row = conn.execute(
+                    "SELECT id, owner_key_id, card_key, channel_id, kind FROM messages WHERE card_key=?" + owner_clause,
+                    [identifier, *owner_tail],
+                ).fetchone()
             if not row:
                 return False
             if channel_scope and row["channel_id"] != channel_scope:
@@ -1223,14 +1853,18 @@ class PosterService:
             ck = str(row["card_key"] or "")
             ch_id = str(row["channel_id"] or "default")
             kind_val = str(row["kind"] or "message")
+            eff_owner = owner_key_id if owner_key_id is not None else int(row["owner_key_id"] or 0)
             conn.execute("DELETE FROM messages WHERE id=?", (msg_id,))
             conn.execute("DELETE FROM messages_fts WHERE rowid=?", (msg_id,))
             if ck:
-                conn.execute("DELETE FROM card_history WHERE card_key=?", (ck,))
-            unread = self.unread_count(conn)
+                conn.execute(
+                    "DELETE FROM card_history WHERE card_key=? AND owner_key_id=?", (ck, eff_owner)
+                )
+            unread = self.unread_count(conn, owner_key_id=eff_owner)
         self.hub.publish(
             "message_delete",
-            {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels()},
+            {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
+            owner_key_id=eff_owner,
         )
         # Dispatch silent Web Push retraction so mobile/desktop lockscreen notification closes automatically
         if kind_val == "message" or ck:
@@ -1242,7 +1876,7 @@ class PosterService:
                 "badge": unread,
                 "level": "passive",
             }
-            self._dispatch_push_async(retract_msg, [], False, sync_delivery=sync_delivery)
+            self._dispatch_push_async(retract_msg, [], False, sync_delivery=sync_delivery, owner_key_id=eff_owner)
         return True
 
     # ---------- Queries & Client Mutations ----------
@@ -1260,12 +1894,16 @@ class PosterService:
         limit: int = 30,
         offset: int = 0,
         lite: bool = False,
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(100, limit))
         offset = max(0, offset)
         now = time.time()
         where = ["(expires_at = 0 OR expires_at > ?)"]
         params: list[Any] = [now]
+        if owner_key_id is not None:
+            where.append("owner_key_id = ?")
+            params.append(owner_key_id)
 
         if not include_hidden and kind != "live_card":
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
@@ -1311,7 +1949,7 @@ class PosterService:
 
         where_sql = " AND ".join(where)
         select_cols = (
-            "id, kind, card_key, channel_id, thread, title, subtitle, summary, "
+            "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
             "CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
             "blocks_json, actions_json, tags_json, icon, image, images_json, url, copy_text, "
             "auto_copy, tone, level, privacy, pinned, starred, is_read, revision, expires_at, "
@@ -1335,7 +1973,7 @@ class PosterService:
                     m["blocks"] = slim_b
                     m["lite"] = True
             card_keys = [m["card_key"] for m in items if m["card_key"]]
-            histories = self._load_card_histories(conn, card_keys)
+            histories = self._load_card_histories(conn, card_keys, owner_key_id=owner_key_id)
             for m in items:
                 if m["card_key"]:
                     m["history"] = histories.get(m["card_key"], {})
@@ -1352,6 +1990,7 @@ class PosterService:
         query: str = "",
         limit: int = 30,
         offset: int = 0,
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
         """Server-side cross-page thread aggregation with accurate unread & total counts."""
         limit = max(1, min(100, limit))
@@ -1359,6 +1998,9 @@ class PosterService:
         now = time.time()
         where = ["(expires_at = 0 OR expires_at > ?)"]
         params: list[Any] = [now]
+        if owner_key_id is not None:
+            where.append("owner_key_id = ?")
+            params.append(owner_key_id)
 
         if not include_hidden:
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
@@ -1427,7 +2069,7 @@ class PosterService:
                 ph = ",".join("?" for _ in latest_ids)
                 m_rows = conn.execute(
                     f"""
-                    SELECT id, kind, card_key, channel_id, thread, title, subtitle, summary,
+                    SELECT id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary,
                            CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body,
                            blocks_json, actions_json, tags_json, icon, image, images_json, url, copy_text,
                            auto_copy, tone, level, privacy, pinned, starred, is_read, revision, expires_at,
@@ -1445,7 +2087,7 @@ class PosterService:
                     if m["card_key"]:
                         card_keys.append(m["card_key"])
                     msg_map[int(m["id"])] = m
-                histories = self._load_card_histories(conn, card_keys)
+                histories = self._load_card_histories(conn, card_keys, owner_key_id=owner_key_id)
                 for m in msg_map.values():
                     if m["card_key"]:
                         m["history"] = histories.get(m["card_key"], {})
@@ -1470,32 +2112,38 @@ class PosterService:
                 )
         return {"total": total, "items": out_items}
 
-    def get_message(self, msg_id: int) -> dict[str, Any] | None:
+    def get_message(self, msg_id: int, *, owner_key_id: int | None = None) -> dict[str, Any] | None:
         now = time.time()
+        owner_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
+        g_params: list[Any] = [msg_id, now] + ([] if owner_key_id is None else [owner_key_id])
         with self.db.tx(write=False) as conn:
             row = conn.execute(
-                "SELECT * FROM messages WHERE id=? AND (expires_at=0 OR expires_at>?)",
-                (msg_id, now),
+                "SELECT * FROM messages WHERE id=? AND (expires_at=0 OR expires_at>?)" + owner_clause,
+                g_params,
             ).fetchone()
             if not row:
                 return None
             msg = self.db.row_to_message(row)
             if msg["card_key"]:
-                msg["history"] = self._load_card_histories(conn, [msg["card_key"]]).get(msg["card_key"], {})
+                msg["history"] = self._load_card_histories(
+                    conn, [msg["card_key"]], owner_key_id=owner_key_id
+                ).get(msg["card_key"], {})
             return msg
 
-    def mutate_message(self, msg_id: int, action: str) -> dict[str, Any] | None:
+    def mutate_message(self, msg_id: int, action: str, *, owner_key_id: int | None = None) -> dict[str, Any] | None:
         now = time.time()
+        m_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
+        m_params: list[Any] = [msg_id, now] + ([] if owner_key_id is None else [owner_key_id])
         with self.db.tx(write=True) as conn:
             row = conn.execute(
-                "SELECT * FROM messages WHERE id=? AND (expires_at=0 OR expires_at>?)",
-                (msg_id, now),
+                "SELECT * FROM messages WHERE id=? AND (expires_at=0 OR expires_at>?)" + m_clause,
+                m_params,
             ).fetchone()
             if not row:
                 return None
             if action == "read":
                 conn.execute("UPDATE messages SET is_read=1 WHERE id=?", (msg_id,))
-                if hasattr(self, "_read_grace"):
+                with self._read_grace_lock:
                     self._read_grace[msg_id] = now
             elif action == "unread":
                 conn.execute("UPDATE messages SET is_read=0 WHERE id=?", (msg_id,))
@@ -1506,23 +2154,37 @@ class PosterService:
             else:
                 raise ValueError("未知操作")
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
-            unread = self.unread_count(conn)
-        self.hub.publish("message_update", {"message": updated, "unread": unread, "channels": self.list_channels()})
+            eff_owner = owner_key_id if owner_key_id is not None else int(row["owner_key_id"] or 0)
+            unread = self.unread_count(conn, owner_key_id=eff_owner)
+        self.hub.publish(
+            "message_update",
+            {"message": updated, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
+            owner_key_id=eff_owner,
+        )
         return {"message": updated, "unread": unread}
 
-    def mark_all_read(self, channel_id: str = "") -> dict[str, Any]:
+    def mark_all_read(self, channel_id: str = "", *, owner_key_id: int | None = None) -> dict[str, Any]:
+        # admin 全量视图（owner_key_id=None）不能清空所有信箱：默认只作用于默认信箱。
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        owner_tail: list[Any] = [owner]
         with self.db.tx(write=True) as conn:
             if channel_id:
                 cur = conn.execute(
-                    "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' AND channel_id=?",
-                    (channel_id,),
+                    "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' "
+                    "AND channel_id=? AND owner_key_id = ?",
+                    [channel_id, *owner_tail],
                 )
             else:
-                cur = conn.execute("UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message'")
-            unread = self.unread_count(conn)
+                cur = conn.execute(
+                    "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' AND owner_key_id = ?",
+                    owner_tail,
+                )
+            unread = self.unread_count(conn, owner_key_id=owner)
             count = cur.rowcount
         if count > 0:
-            self.hub.publish("badge_sync", {"unread": unread, "channel": channel_id, "channels": self.list_channels()})
+            # 走按 owner 分发的全局广播，确保每个设备订阅者收到按自己信箱计算的
+            # unread / channels，而不是只发给单一 owner 或全量混算的数据。
+            self._publish_owner_scoped("badge_sync", {"channel": channel_id})
         return {"ok": True, "updated": count, "unread": unread}
 
     def proxy_webhook_action(self, url: str, method: str = "POST") -> dict[str, Any]:
@@ -1578,10 +2240,17 @@ class PosterService:
         *,
         sync_delivery: bool = False,
         channel_name: str = "",
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         if sync_delivery:
-            return self._deliver_web_push(msg, target_devices, allow_fallback, channel_name=channel_name)
-        fut = self._pool.submit(self._deliver_web_push, msg, target_devices, allow_fallback, channel_name=channel_name)
+            return self._deliver_web_push(
+                msg, target_devices, allow_fallback, channel_name=channel_name, owner_key_id=owner
+            )
+        fut = self._pool.submit(
+            self._deliver_web_push, msg, target_devices, allow_fallback,
+            channel_name=channel_name, owner_key_id=owner,
+        )
         fut.add_done_callback(self._log_future_error)
         return {"queued": True}
 
@@ -1636,6 +2305,7 @@ class PosterService:
         allow_fallback: bool,
         *,
         channel_name: str = "",
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
         priv_pem = self.get_setting("vapid_private_pem")
         pub_b64 = self.get_setting("vapid_public_b64")
@@ -1645,7 +2315,15 @@ class PosterService:
         channel_id = msg.get("channel", "default")
 
         with self.db.tx(write=False) as conn:
-            rows = conn.execute("SELECT * FROM devices WHERE active=1 AND muted=0").fetchall()
+            # P0-1：定向投递只向本信箱注册的设备，绝不把内容推送到其它信箱的设备。
+            # owner_key_id=None 表示管理端全局视图（不额外过滤）。
+            if owner_key_id is None:
+                rows = conn.execute("SELECT * FROM devices WHERE active=1 AND muted=0").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM devices WHERE owner_key_id=? AND active=1 AND muted=0",
+                    (int(owner_key_id),),
+                ).fetchall()
             devices = [dict(r) for r in rows]
             if not channel_name:
                 ch_row = conn.execute("SELECT name FROM channels WHERE id=?", (channel_id,)).fetchone()
@@ -1777,11 +2455,20 @@ class PosterService:
 
         return {"sent": sent, "failed": failed, "pruned": pruned}
 
-    def send_device_test(self, dev_id: str) -> dict[str, Any]:
+    def send_device_test(self, dev_id: str, owner_key_id: int | None = None) -> dict[str, Any]:
+        # owner_key_id=None 表示管理端：可测试任意信箱的设备。
         ch_type = "webpush"
         with self.db.tx(write=False) as conn:
-            row = conn.execute("SELECT channel_type FROM devices WHERE id=?", (dev_id,)).fetchone()
-            if row and row["channel_type"]:
+            if owner_key_id is None:
+                row = conn.execute("SELECT channel_type FROM devices WHERE id=?", (dev_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT channel_type FROM devices WHERE id=? AND owner_key_id=?",
+                    (dev_id, int(owner_key_id)),
+                ).fetchone()
+            if not row:
+                raise KeyError("设备不存在")
+            if row["channel_type"]:
                 ch_type = str(row["channel_type"])
         summary = (
             "APNs 原生推送通道连接正常，点开可查看实时富文本与数据卡片。"
@@ -1796,9 +2483,9 @@ class PosterService:
             "summary": summary,
             "icon": "/assets/icon-192.png",
             "level": "active",
-            "badge": self.unread_count(),
+            "badge": self.unread_count(owner_key_id=owner_key_id),
         }
-        return self._deliver_web_push(test_msg, [dev_id], False)
+        return self._deliver_web_push(test_msg, [dev_id], False, owner_key_id=owner_key_id)
 
     # ---------- Background Scheduler, TTL, Retention & Orphan Media GC ----------
     def gc_orphan_media(
@@ -1855,7 +2542,8 @@ class PosterService:
                 mid = int(r["id"])
                 is_prot = bool(r["pinned"]) or bool(r["starred"])
                 is_unread = not bool(r["is_read"])
-                grace_start = self._read_grace.get(mid)
+                with self._read_grace_lock:
+                    grace_start = self._read_grace.get(mid)
                 in_read_grace = (grace_start is not None) and ((now - grace_start) < burn_after_read_seconds)
                 found: set[str] = set()
                 for col_val in (r["icon"], r["image"], r["images_json"], r["body"], r["blocks_json"]):
@@ -1875,8 +2563,9 @@ class PosterService:
                         referenced.add(fname)
                         protected.add(fname)
 
-        if len(self._read_grace) > 512:
-            self._read_grace = {k: v for k, v in self._read_grace.items() if (now - v) < 3600}
+        with self._read_grace_lock:
+            if len(self._read_grace) > 512:
+                self._read_grace = {k: v for k, v in self._read_grace.items() if (now - v) < 3600}
 
         removed = 0
         survivors: list[tuple[os.DirEntry[str], float, int]] = []
@@ -1934,7 +2623,17 @@ class PosterService:
             conn.execute("DELETE FROM messages WHERE id=?", (r["id"],))
             conn.execute("DELETE FROM messages_fts WHERE rowid=?", (r["id"],))
             if r["card_key"]:
-                conn.execute("DELETE FROM card_history WHERE card_key=?", (r["card_key"],))
+                try:
+                    owner = int(r["owner_key_id"] or 0)
+                except (IndexError, KeyError, TypeError, ValueError):
+                    owner = 0
+                if owner:
+                    conn.execute(
+                        "DELETE FROM card_history WHERE card_key=? AND owner_key_id=?",
+                        (r["card_key"], owner),
+                    )
+                else:
+                    conn.execute("DELETE FROM card_history WHERE card_key=?", (r["card_key"],))
             purged += 1
         return purged
 
@@ -1942,6 +2641,10 @@ class PosterService:
         now = time.time()
         dispatched = 0
         purged = 0
+        # 两阶段投递：同一事务把到期任务认领为 processing，事务外投递后再回写终态。
+        # 若进程在 push 前崩溃，重启后任务被恢复为 pending 重新投递（不丢任务）；
+        # 若在 push 后、回写 sent 前崩溃，则靠消息幂等检测避免重复通知。
+        claim = f"{_SCHED_CLAIM_PREFIX}{now}"
         with self.db.tx(write=True) as conn:
             due = conn.execute(
                 "SELECT * FROM scheduled_pushes WHERE status='pending' AND run_at<=? ORDER BY run_at ASC LIMIT 20",
@@ -1949,7 +2652,11 @@ class PosterService:
             ).fetchall()
             due_list = [dict(r) for r in due]
             for item in due_list:
-                conn.execute("UPDATE scheduled_pushes SET status='processing' WHERE id=?", (item["id"],))
+                conn.execute(
+                    "UPDATE scheduled_pushes SET status='processing', last_error=? WHERE id=?",
+                    (claim, item["id"]),
+                )
+
         for item in due_list:
             try:
                 raw_obj = json.loads(item["payload_json"])
@@ -1957,25 +2664,98 @@ class PosterService:
                     meta = raw_obj.get("__poster_meta__") or {}
                     scope = str(meta.get("channel_scope") or "")
                     sched_source = str(meta.get("source") or "scheduled")
+                    sched_owner = meta.get("owner_key_id")
                     payload = raw_obj["payload"]
                 else:
                     scope = ""
                     sched_source = "scheduled"
+                    sched_owner = None
                     payload = raw_obj
-                self.push(payload, channel_scope=scope, source=sched_source)
-                with self.db.tx(write=True) as conn:
-                    conn.execute("UPDATE scheduled_pushes SET status='sent' WHERE id=?", (item["id"],))
-                dispatched += 1
-            except Exception as exc:
+                # 旧版任务没有 __poster_meta__.owner_key_id：显式落到默认信箱并告警，
+                # 避免把历史任务误投递到全量视图 / 串到别的信箱。
+                try:
+                    owner = int(sched_owner) if sched_owner is not None else 0
+                except (TypeError, ValueError):
+                    owner = 0
+                if owner <= 0:
+                    owner = self.default_owner_key_id()
+                    logger.warning(
+                        "scheduled push %s has no __poster_meta__.owner_key_id (legacy payload); "
+                        "routing to default mailbox %s",
+                        item["id"], owner,
+                    )
+                if not isinstance(payload, dict):
+                    raise ValueError("scheduled payload must be a JSON object")
+
+                # 无 card_key 的任务注入 sched-<id> 并强制归档，确保消息落库、可被幂等检测。
+                has_card_key = any(
+                    payload.get(k) not in (None, "")
+                    for k in ("card_key", "collapse_key", "collapseKey", "id")
+                )
+                if not has_card_key:
+                    payload = dict(payload)
+                    payload["card_key"] = f"sched-{item['id']}"
+                    payload.pop("is_archive", None)
+                    payload["isArchive"] = True
+                final_card_key = _normalize_slug(
+                    str(
+                        payload.get("card_key")
+                        or payload.get("collapse_key")
+                        or payload.get("collapseKey")
+                        or payload.get("id")
+                        or ""
+                    ),
+                    LIMITS["card_key"],
+                    lower=False,
+                )
+
+                # 投递前检查 (owner_key_id, card_key) 是否已存在近期消息：
+                # 从崩溃中恢复的任务（可能有「push 成功但状态未落库」的歧义窗口），
+                # 以及注入了专属 sched-<id> 的新建任务，都靠该检测避免重复通知。
+                # 自带 card_key 的 upsert/patch 任务不检测：其目标消息往往在调度前
+                # 就已存在（例如延迟修改实时卡片），检测会误吞掉合法更新。
+                recovered = str(item.get("last_error") or "").startswith(_SCHED_CLAIM_PREFIX)
+                already_delivered = False
+                if final_card_key and (recovered or not has_card_key):
+                    with self.db.tx(write=False) as conn:
+                        already_delivered = conn.execute(
+                            "SELECT 1 FROM messages WHERE owner_key_id=? AND card_key=? "
+                            "AND updated_at >= ? LIMIT 1",
+                            (owner, final_card_key, float(item["run_at"]) - 2.0),
+                        ).fetchone() is not None
+                if already_delivered:
+                    logger.info(
+                        "scheduled push %s already delivered (message %s/%s exists); "
+                        "marking sent without re-notify",
+                        item["id"], owner, final_card_key,
+                    )
+                else:
+                    self.push(
+                        payload,
+                        channel_scope=scope,
+                        source=sched_source,
+                        owner_key_id=owner,
+                        sync_delivery=False,
+                    )
                 with self.db.tx(write=True) as conn:
                     conn.execute(
-                        "UPDATE scheduled_pushes SET status='failed', last_error=? WHERE id=?",
+                        "UPDATE scheduled_pushes SET status='sent', last_error='' "
+                        "WHERE id=? AND status='processing'",
+                        (item["id"],),
+                    )
+                dispatched += 1
+            except Exception as exc:
+                logger.warning("scheduled push %s failed: %s", item["id"], exc)
+                with self.db.tx(write=True) as conn:
+                    conn.execute(
+                        "UPDATE scheduled_pushes SET status='failed', last_error=? "
+                        "WHERE id=? AND status='processing'",
                         (str(exc)[:240], item["id"]),
                     )
 
         with self.db.tx(write=True) as conn:
             expired = conn.execute(
-                "SELECT id, card_key FROM messages WHERE expires_at > 0 AND expires_at <= ?",
+                "SELECT id, owner_key_id, card_key FROM messages WHERE expires_at > 0 AND expires_at <= ?",
                 (now,),
             ).fetchall()
             purged += self._delete_message_rows(conn, expired)
@@ -1986,19 +2766,20 @@ class PosterService:
             for ch in ret_channels:
                 cutoff = now - int(ch["retention_days"]) * 86400
                 stale = conn.execute(
-                    "SELECT id, card_key FROM messages WHERE channel_id=? AND kind='message' AND pinned=0 AND created_at <= ?",
+                    "SELECT id, owner_key_id, card_key FROM messages "
+                    "WHERE channel_id=? AND kind='message' AND pinned=0 AND created_at <= ?",
                     (ch["id"], cutoff),
                 ).fetchall()
                 purged += self._delete_message_rows(conn, stale)
 
+            # sent / failed 记录同样按 7 天保留期清理，避免失败任务永久堆积。
             conn.execute(
-                "DELETE FROM scheduled_pushes WHERE status IN ('sent', 'failed') AND created_at < ?",
+                "DELETE FROM scheduled_pushes WHERE status IN ('sent','failed') AND created_at < ?",
                 (now - 7 * 86400,),
             )
 
-            unread = self.unread_count(conn) if purged else -1
         if purged:
-            self.hub.publish("badge_sync", {"unread": unread, "channels": self.list_channels()})
+            self._publish_owner_scoped("badge_sync")
         if purged or (now - self._last_media_gc >= 600.0):
             self._last_media_gc = now
             self.gc_orphan_media()
@@ -2041,6 +2822,17 @@ class PosterService:
                 logger.exception("Background task loop error")
             if self._stop.is_set():
                 break
+            try:
+                self._recover_stuck_scheduled_pushes(stale_only=True)
+            except Exception:
+                logger.exception("Failed to recover stuck scheduled pushes in background loop")
+            now = time.time()
+            if now - self._last_revoked_prune >= _REVOKED_PRUNE_INTERVAL:
+                self._last_revoked_prune = now
+                try:
+                    self.prune_revoked_sessions()
+                except Exception:
+                    logger.exception("Failed to prune revoked sessions in background loop")
             delay = self._next_wakeup_delay()
             with self._bg_cond:
                 if not self._stop.is_set() and self._bg_gen == gen_before:

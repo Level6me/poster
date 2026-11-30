@@ -21,7 +21,7 @@ cd /home/ubuntu/poster
 docker compose up -d --build
 ```
 
-默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。
+默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`（否则容器启动时的 `/data` 可写性检查会直接报错并给出修复命令，避免 SQLite 静默失败）；APNs `.p8` 私钥建议 `chmod 400` 后放入该目录。经反向代理对外服务时，**必须**设置 `POSTER_TRUSTED_PROXIES`（见下表）。
 
 ### 本地 Python 运行
 
@@ -37,11 +37,26 @@ python3 -m poster
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
 | `POSTER_PORT` | `8095` | 监听端口 |
 | `POSTER_DB_PATH` | `./data/poster.db` | SQLite 数据库路径 |
-| `POSTER_ADMIN_PASSWORD` | 空 | 监听非本机地址时必填；用于管理界面登录及管理接口令牌认证 |
-| `POSTER_TRUSTED_PROXIES` | 空 | 可信反向代理地址或网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 与 `X-Forwarded-Proto` 会被信任，例如 `127.0.0.1,10.0.0.0/8` |
+| `POSTER_ADMIN_PASSWORD` | 空 | 监听非本机地址时必填；用于管理界面登录及管理接口令牌认证。设置后网页端登录即可查看全部信箱，App 仍通过自身密钥访问独立信箱 |
+| `POSTER_ALLOW_PUBLIC` | 空 | 设为 `1`/`true` 可显式允许「无管理密码 + 对外监听」，适用于纯推送网关或已由反向代理鉴权的场景；不设置时非本机监听强制要求管理密码 |
+| `POSTER_ALLOW_PUBLIC_WRITES` | 空 | **公开模式默认只读**：免密部署下匿名网页请求只能读默认信箱，所有写操作（标记已读、删除消息、设备/频道管理、Webhook 动作等）都需要有效设备密钥或管理会话。仅当设为 `1`/`true`/`yes`/`on` 时，才额外放行匿名对默认信箱的写操作。纯推送网关 / 已有上层鉴权的场景才建议开启；开启后任何人均可改写默认信箱数据 |
+| `POSTER_TRUSTED_PROXIES` | 空 | **反向代理部署必填**：可信代理地址或网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 与 `X-Forwarded-Proto` 会被信任，例如 `127.0.0.1,10.0.0.0/8`。留空时代理头全部忽略，Cookie 不会标记 `Secure`，登录/推送限流会按代理 IP 共用同一令牌桶，存在越权与拒绝服务风险 |
+| `POSTER_ALLOW_PRIVATE_WEBHOOKS` | 空 | **危险开关，默认勿开**：设为 `1`/`true`/`yes` 会跳过 Webhook 代理的 DNS 解析与私网地址拦截，使服务器可被用作访问内网/云元数据的 HTTP 代理。仅可在完全可信的隔离网络临时调试，生产环境严禁开启。注意 `/api/app/actions/webhook` 仍强制拒绝私网字面量 URL，不受此开关影响 |
+| `POSTER_ALLOW_LEGACY_SESSION_TOKENS` | 空 | 旧版 `exp.sig` 两段式会话令牌默认一律拒绝；仅当全局 `session_epoch` 仍为 `1` 且设为 `1`/`true`/`yes`/`on` 时才兼容接受。升级后如仍有旧客户端可临时开启，正常情况下保持关闭 |
 | `POSTER_DEFAULT_PUSH_KEY` | 自动生成 `pst_...` | 首次初始化时的默认推送密钥 |
 | `POSTER_VAPID_SUBJECT` | `mailto:noreply@poster.app` | Web Push VAPID 联系标识 |
 | `POSTER_CRITICAL_BARK_URL` | 空 | `level=critical` 紧急告警时的 Bark 响铃兜底地址 |
+
+## Bark 式信箱隔离
+
+每台设备添加服务器时都会通过 `POST /api/v1/register` 生成一把独立的 `pst_` 密钥，这把密钥既是**发件凭证**也是**收件边界**：
+
+- 推送到 `/p/<key>/标题/正文` 的消息只写入该密钥的信箱，**新设备永远是空收件箱**；
+- 客户端所有读请求与 SSE 通过 `X-Poster-Key: <key>` 声明身份，服务端按 `messages.owner_key_id` 过滤；
+- `bootstrap` 对设备只返回自己的密钥，不下发其他密钥、设备列表或含密钥的设置；SSE 事件按信箱定向投递；
+- 同名的 `card_key` 可在不同信箱并存（`UNIQUE(owner_key_id, card_key)`），不会互相顶掉；
+- 升级旧库时会重建 `messages` 表，并把全部历史消息归属到第一把推送密钥，网页端默认信箱因此保留历史数据；
+- **免密公开部署**：未携带密钥的网页端匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要网页端查看全部信箱，请设置 `POSTER_ADMIN_PASSWORD` 并在网页端登录（管理会话 = 全量视图）；Bark 注册接口始终开放，不影响新设备接入。
 
 ## iPhone (iOS 16.4+) 开启锁屏推送
 
@@ -107,7 +122,7 @@ python3 -m poster
    ```
 7. **`html`（双模式安全 HTML 排版块，`mode: "inline" | "sandbox"`，支持顶层 `html` 或 `format: "html"` 简写）**：
    - `inline`（默认）：双端白名单净化 + 安全内联样式（Flex/Grid/卡片配色），原生融合暗黑模式与图片灯箱，自动提取摘要与 FTS5 索引。
-   - `sandbox`：支持带 `<style>` 的完整静态 HTML 卡片，运行于无脚本沙箱 `iframe` + 内部严格 CSP，自动撑开高度。
+   - `sandbox`：支持带 `<style>` 的完整静态 HTML 卡片，运行于**空 `sandbox` 的 `iframe`**（无 `allow-scripts` / `allow-popups` / `allow-same-origin`、无 postMessage 桥、无 `<base target="_blank">`，不依赖 nonce/CSP 继承隔离脚本），采用**固定高度 + iframe 内部滚动**。服务端 `_sanitize_sandbox_css` 额外剔除 `position`/`inset`/`z-index`/`opacity`/`pointer-events` 等可用于覆盖点击的属性，`<a href>` 仅放行公网 https 链接、`<a href>`/`<img src>` 均禁止私网地址。
    ```json
    {"type": "html", "mode": "inline", "html": "<section style='display:grid;gap:10px'><h3>日报</h3><p>全量通过</p></section>"}
    ```
@@ -124,6 +139,8 @@ curl -X POST "https://your-domain/api/v1/media" \
 ```
 
 返回的 `/media/<id>` 可直接用于 `image`、`gallery`、Markdown `![图注](/media/...)` 或 HTML `<img src="/media/...">`。
+
+> **安全说明**：`/media/<id>` 属于 **capability URL**——SHA-256 哈希本身即访问凭证，读取接口目前**未做完整鉴权**，任何拿到链接的人都能取到图片，请勿用于敏感内容。响应已改为 `Cache-Control: private, no-store`（不再 `public, immutable`），避免被共享缓存 / CDN 长期留存；如需严格的访问控制，请在反向代理层追加签名或鉴权。
 
 ### 4. 三种标准交互动作 (`actions`，最多 8 项)
 
@@ -163,6 +180,8 @@ curl -X POST "https://your-domain/api/v1/push" \
   }'
 ```
 
+> **幂等推送**：携带 `Idempotency-Key: <任意字符串>` 请求头时，若 payload 未提供 `card_key`，服务端会用 `idem-<sha256(header)[:32]>` 作为 `card_key` 写入（原始 header 不进入业务），使重试天然按 `UNIQUE(owner_key_id, card_key)` upsert；同一 key 重放只产生一条消息、不重复投递。详见「与 x-bark-notifier 集成」。
+
 ### 3. 实时数据卡片原地静默刷新 (`PUT` / `PATCH /api/v1/cards/<key>`)
 
 ```bash
@@ -190,4 +209,23 @@ curl -X PATCH "https://your-domain/api/v1/cards/oil-beijing" \
 
 ## 与 `x-bark-notifier` 集成
 
-参见即插即用的客户端模板 [x_bark_notifier_poster_plugin.py](integrations/x_bark_notifier_poster_plugin.py)。
+参见即插即用的客户端模板 [x_bark_notifier_poster_plugin.py](integrations/x_bark_notifier_poster_plugin.py)。客户端内置有界重试（指数退避 + jitter），仅对网络错误、429 与 5xx 重试，4xx 参数错误会立即失败。
+
+**幂等重试**：客户端对每一次 `POST /api/v1/push` 都基于 `source + 规范化 payload` 的 sha256 生成稳定 `card_key`（`auto-<hex>`），并同时携带 `Idempotency-Key` 请求头；服务端在 payload 未提供 `card_key` 时，用 `idem-<sha256(Idempotency-Key)[:32]>` 作为 `card_key` 写入，使重试天然走 `UNIQUE(owner_key_id, card_key)` 的 upsert，且原始 header 内容不进入业务字段。因此同一逻辑消息重放只产生一条消息、不重复投递；换用不同的 `Idempotency-Key` 才是不同的消息。
+
+## 依赖与更新策略
+
+- `requirements.txt` 中的直接依赖已用 `==` 固定到具体版本（`cryptography==50.0.2`、`httpx[http2]==0.29.0`），与本地 `.venv`（Python 3.13.12）及 `Dockerfile` 基础镜像 `python:3.13-slim` 对齐，避免构建时漂移；README 与文档不再引用旧的 42.x / 0.27.x 版本。
+- **建议把镜像固定到 digest**（例如 `FROM python:3.13-slim@sha256:<digest>`）而非仅浮动 tag；部署时再生成包含全部传递依赖与哈希的完整锁文件，例如 `pip-compile --generate-hashes -o requirements.lock.txt requirements.txt`，并用 `pip install --require-hashes -r requirements.lock.txt` 安装。
+- **干净环境校验（CI / 本地，需联网，勿在生产服务器执行）**：按 `requirements.txt` 重建干净 venv 并跑全量测试，确认 pin 可复现：
+  ```bash
+  python3.13 -m venv .verify-venv
+  .verify-venv/bin/pip install -r requirements.txt
+  .verify-venv/bin/python -m unittest discover -s tests -q
+  .verify-venv/bin/python -m compileall -q poster integrations tests
+  node --check poster/web/assets/poster.js && node --check poster/web/sw.js && npm test
+  # 校验完成后可删除：rm -rf .verify-venv
+  ```
+  离线或无法重建时不强制联网，直接用仓库内 `.venv` 运行同样的测试命令即可。
+- 更新依赖时先在隔离环境解锁版本、跑完整测试（含跨信箱隔离回归），确认无 API/行为变化后再提交新的 pin；不要直接放宽为 `>=`。
+- 安全修复可单独提前升级，但需同步复核 `poster/outbound.py` 的 SSRF 校验、`poster/webpush.py` 的 RFC 8291/8292 实现是否仍兼容。

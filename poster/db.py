@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import sqlite3
 import threading
@@ -33,6 +34,17 @@ def default_db_path() -> Path:
     if raw:
         return Path(raw)
     return Path.cwd() / "data" / "poster.db"
+
+
+def env_default_push_key() -> str:
+    """POSTER_DEFAULT_PUSH_KEY 太短时视为弱密钥并忽略，避免弱口令成为默认信箱凭证。"""
+    raw = os.getenv("POSTER_DEFAULT_PUSH_KEY", "").strip()
+    if not raw:
+        return ""
+    if len(raw) < 16:
+        logger.warning("POSTER_DEFAULT_PUSH_KEY 长度不足 16，已忽略该弱密钥并生成随机密钥")
+        return ""
+    return raw
 
 
 class PosterDB:
@@ -247,6 +259,19 @@ class PosterDB:
                 self._release_conn(conn_pre)
             self._init_schema_tx()
 
+    @staticmethod
+    def _legacy_owner_id(conn: sqlite3.Connection) -> int:
+        """旧库统一归属到当前最小 id 的推送密钥；无密钥时先创建一个。"""
+        row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
+        if row:
+            return int(row[0])
+        conn.execute(
+            "INSERT OR IGNORE INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
+            ("默认密钥", env_default_push_key() or ("pst_" + secrets.token_urlsafe(18)), "", time.time()),
+        )
+        row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
+        return int(row[0]) if row else 0
+
     def _init_schema_tx(self) -> None:
         with self.tx(write=True) as conn:
             conn.execute(
@@ -285,14 +310,21 @@ class PosterDB:
                     token TEXT UNIQUE NOT NULL,
                     channel_scope TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
-                    last_used_at REAL NOT NULL DEFAULT 0
+                    last_used_at REAL NOT NULL DEFAULT 0,
+                    device_secret_hash TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 幂等迁移：旧库补上设备注册证明列。默认空串代表「旧密钥，尚无
+            # device_secret」，注册入口会走一次性的 device_id 升级路径。
+            pk_cols = {r[1] for r in conn.execute("PRAGMA table_info(push_keys)").fetchall()}
+            if "device_secret_hash" not in pk_cols:
+                conn.execute("ALTER TABLE push_keys ADD COLUMN device_secret_hash TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS devices (
                     id TEXT PRIMARY KEY,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
                     name TEXT NOT NULL,
                     platform TEXT NOT NULL DEFAULT '',
                     endpoint TEXT UNIQUE NOT NULL,
@@ -303,6 +335,7 @@ class PosterDB:
                     apns_env TEXT NOT NULL DEFAULT 'production',
                     bundle_id TEXT NOT NULL DEFAULT '',
                     app_version TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
                     subscribed_channels TEXT NOT NULL DEFAULT '',
                     muted INTEGER NOT NULL DEFAULT 0,
                     active INTEGER NOT NULL DEFAULT 1,
@@ -313,6 +346,9 @@ class PosterDB:
                 """
             )
             dev_cols = {r[1] for r in conn.execute("PRAGMA table_info(devices)").fetchall()}
+            dev_owner_added = "owner_key_id" not in dev_cols
+            if dev_owner_added:
+                conn.execute("ALTER TABLE devices ADD COLUMN owner_key_id INTEGER NOT NULL DEFAULT 0")
             if "channel_type" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN channel_type TEXT NOT NULL DEFAULT 'webpush'")
             if "apns_token" not in dev_cols:
@@ -323,6 +359,13 @@ class PosterDB:
                 conn.execute("ALTER TABLE devices ADD COLUMN bundle_id TEXT NOT NULL DEFAULT ''")
             if "app_version" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN app_version TEXT NOT NULL DEFAULT ''")
+            if "device_id" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+            if dev_owner_added:
+                conn.execute("UPDATE devices SET owner_key_id=? WHERE owner_key_id=0", (self._legacy_owner_id(conn),))
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_owner_active ON devices(owner_key_id, active, muted)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_devices_channel_type ON devices(channel_type, active)"
             )
@@ -330,11 +373,65 @@ class PosterDB:
                 "CREATE INDEX IF NOT EXISTS idx_devices_apns_token ON devices(apns_token)"
             )
             conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_devices_owner_device_id ON devices(owner_key_id, device_id)"
+            )
+            # Live Activity 的 APNs token 每次启动都会变化，与常规设备订阅分开存储，
+            # 避免污染 devices 表的设备计数与频道订阅逻辑。
+            _LA_SCHEMA = (
+                """
+                CREATE TABLE live_activity_tokens (
+                    id TEXT PRIMARY KEY,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
+                    apns_token TEXT NOT NULL,
+                    apns_env TEXT NOT NULL DEFAULT 'production',
+                    bundle_id TEXT NOT NULL DEFAULT '',
+                    card_key TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    UNIQUE(owner_key_id, apns_token, card_key)
+                )
+                """
+            )
+            la_sql_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='live_activity_tokens'"
+            ).fetchone()
+            la_sql_norm = re.sub(r"\s+", "", str(la_sql_row[0] if la_sql_row else "")).upper()
+            if la_sql_row is None:
+                conn.execute(_LA_SCHEMA)
+            elif "UNIQUE(OWNER_KEY_ID,APNS_TOKEN,CARD_KEY)" not in la_sql_norm:
+                # 旧表 UNIQUE(apns_token, card_key) 会让跨信箱共用 card_key 时串台，重建并迁移。
+                owner_id = self._legacy_owner_id(conn)
+                conn.execute("ALTER TABLE live_activity_tokens RENAME TO live_activity_tokens_legacy")
+                conn.execute(_LA_SCHEMA)
+                conn.execute(
+                    """
+                    INSERT INTO live_activity_tokens(
+                        id, owner_key_id, apns_token, apns_env, bundle_id, card_key, device_id,
+                        active, created_at, last_seen_at, last_error
+                    )
+                    SELECT id, ?, apns_token, apns_env, bundle_id, card_key, device_id,
+                           active, created_at, last_seen_at, last_error
+                    FROM live_activity_tokens_legacy
+                    """,
+                    (owner_id,),
+                )
+                conn.execute("DROP TABLE live_activity_tokens_legacy")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_activity_card ON live_activity_tokens(card_key, active)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_activity_owner_card ON live_activity_tokens(owner_key_id, card_key, active)"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
                     kind TEXT NOT NULL DEFAULT 'message',
-                    card_key TEXT UNIQUE,
+                    card_key TEXT,
                     channel_id TEXT NOT NULL DEFAULT 'default',
                     thread TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL DEFAULT '',
@@ -361,9 +458,83 @@ class PosterDB:
                     footer TEXT NOT NULL DEFAULT '',
                     raw_meta_json TEXT NOT NULL DEFAULT '{}',
                     created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    UNIQUE(owner_key_id, card_key)
                 )
                 """
+            )
+            # Bark 式信箱隔离：每条消息必须归属某个推送密钥。
+            # 旧库没有 owner_key_id，且 card_key 是全局 UNIQUE（跨密钥会互相顶掉），
+            # 因此重建表并把历史消息统一归属到现有默认密钥。FTS 是 contentless 虚表，
+            # rowid 与 messages.id 一致，重建后无需重新灌入。
+            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "owner_key_id" not in msg_cols:
+                owner_id = self._legacy_owner_id(conn)
+                conn.execute("ALTER TABLE messages RENAME TO messages_legacy")
+                conn.execute(
+                    """
+                    CREATE TABLE messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        owner_key_id INTEGER NOT NULL DEFAULT 0,
+                        kind TEXT NOT NULL DEFAULT 'message',
+                        card_key TEXT,
+                        channel_id TEXT NOT NULL DEFAULT 'default',
+                        thread TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        subtitle TEXT NOT NULL DEFAULT '',
+                        summary TEXT NOT NULL DEFAULT '',
+                        body TEXT NOT NULL DEFAULT '',
+                        blocks_json TEXT NOT NULL DEFAULT '[]',
+                        actions_json TEXT NOT NULL DEFAULT '[]',
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        icon TEXT NOT NULL DEFAULT '',
+                        image TEXT NOT NULL DEFAULT '',
+                        images_json TEXT NOT NULL DEFAULT '[]',
+                        url TEXT NOT NULL DEFAULT '',
+                        copy_text TEXT NOT NULL DEFAULT '',
+                        auto_copy INTEGER NOT NULL DEFAULT 0,
+                        tone TEXT NOT NULL DEFAULT 'accent',
+                        level TEXT NOT NULL DEFAULT 'active',
+                        privacy INTEGER NOT NULL DEFAULT 0,
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        starred INTEGER NOT NULL DEFAULT 0,
+                        is_read INTEGER NOT NULL DEFAULT 0,
+                        revision INTEGER NOT NULL DEFAULT 1,
+                        expires_at REAL NOT NULL DEFAULT 0,
+                        footer TEXT NOT NULL DEFAULT '',
+                        raw_meta_json TEXT NOT NULL DEFAULT '{}',
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        UNIQUE(owner_key_id, card_key)
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle,
+                        summary, body, blocks_json, actions_json, tags_json, icon, image,
+                        images_json, url, copy_text, auto_copy, tone, level, privacy,
+                        pinned, starred, is_read, revision, expires_at, footer,
+                        raw_meta_json, created_at, updated_at
+                    )
+                    SELECT
+                        id, ?, kind, NULLIF(card_key, ''), channel_id, thread, title, subtitle,
+                        summary, body, blocks_json, actions_json, tags_json, icon, image,
+                        images_json, url, copy_text, auto_copy, tone, level, privacy,
+                        pinned, starred, is_read, revision, expires_at, footer,
+                        raw_meta_json, created_at, updated_at
+                    FROM messages_legacy
+                    """,
+                    (owner_id,),
+                )
+                conn.execute("DROP TABLE messages_legacy")
+                logger.info(
+                    "Migrated %s existing messages to owner_key_id=%s",
+                    conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0], owner_id,
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_inbox ON messages(owner_key_id, pinned DESC, updated_at DESC, id DESC)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_channel_created ON messages(channel_id, created_at DESC)"
@@ -390,6 +561,7 @@ class PosterDB:
                 """
                 CREATE TABLE IF NOT EXISTS card_history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
                     card_key TEXT NOT NULL,
                     metric_key TEXT NOT NULL,
                     value_num REAL NOT NULL,
@@ -397,8 +569,42 @@ class PosterDB:
                 )
                 """
             )
+            hist_cols = {r[1] for r in conn.execute("PRAGMA table_info(card_history)").fetchall()}
+            hist_owner_added = "owner_key_id" not in hist_cols
+            if hist_owner_added:
+                conn.execute("ALTER TABLE card_history ADD COLUMN owner_key_id INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    "UPDATE card_history SET owner_key_id=? WHERE owner_key_id=0",
+                    (self._legacy_owner_id(conn),),
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_card_history_lookup ON card_history(card_key, metric_key, recorded_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_card_history_owner_lookup ON card_history(owner_key_id, card_key, metric_key, recorded_at DESC)"
+            )
+            # 半迁移数据（旧版本写入 / 迁移中断）可能残留 owner_key_id=0 的孤儿行，
+            # 每次启动都回填到当前默认信箱，保证这些数据对所属信箱可见。
+            owner_id = self._legacy_owner_id(conn)
+            conn.execute("UPDATE devices SET owner_key_id=? WHERE owner_key_id=0", (owner_id,))
+            conn.execute("UPDATE card_history SET owner_key_id=? WHERE owner_key_id=0", (owner_id,))
+            # live_activity_tokens 有 UNIQUE(owner_key_id, apns_token, card_key)，
+            # 与已有行冲突时忽略该行，避免半迁移导致启动失败。
+            conn.execute(
+                "UPDATE OR IGNORE live_activity_tokens SET owner_key_id=? WHERE owner_key_id=0",
+                (owner_id,),
+            )
+            # 会话撤销表与 epoch：logout 只需撤销当前 jti，不必轮换全局 session_secret。
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_sessions (
+                    jti TEXT PRIMARY KEY,
+                    revoked_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_revoked_sessions_at ON revoked_sessions(revoked_at)"
             )
             conn.execute(
                 """
@@ -432,6 +638,11 @@ class PosterDB:
                     "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
                     ("session_secret", secrets.token_hex(32), now),
                 )
+            if not conn.execute("SELECT 1 FROM settings WHERE key='session_epoch'").fetchone():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                    ("session_epoch", "1", now),
+                )
             # Ensure VAPID keypair exists
             if not conn.execute("SELECT 1 FROM settings WHERE key='vapid_private_pem'").fetchone():
                 priv_pem, pub_b64 = generate_vapid_keypair()
@@ -445,8 +656,7 @@ class PosterDB:
                 )
             # Ensure default push key exists
             if conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0] == 0:
-                env_token = os.getenv("POSTER_DEFAULT_PUSH_KEY", "").strip()
-                token = env_token or ("pst_" + secrets.token_urlsafe(18))
+                token = env_default_push_key() or ("pst_" + secrets.token_urlsafe(18))
                 conn.execute(
                     "INSERT OR IGNORE INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
                     ("默认密钥", token, "", now),
@@ -505,8 +715,15 @@ class PosterDB:
                 logger.warning("Corrupted JSON in messages.%s (id=%s): %s", col, row["id"], exc)
                 return fallback
 
+        # lite/threads 等查询用显式列清单，可能不含归属列，这里容错读取。
+        try:
+            owner_key_id = int(row["owner_key_id"] or 0)
+        except (IndexError, KeyError, ValueError, TypeError):
+            owner_key_id = 0
+
         return {
             "id": row["id"],
+            "owner_key_id": owner_key_id,
             "kind": row["kind"],
             "card_key": row["card_key"] or "",
             "channel": row["channel_id"],

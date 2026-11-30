@@ -167,6 +167,20 @@ _DANGEROUS_CSS_RE = re.compile(
     r"(?:url\s*\(|expression\s*\(|javascript\s*:|vbscript\s*:|@import|behavior\s*:|-moz-binding)",
     re.IGNORECASE,
 )
+# M1: 沙箱 iframe 内禁止一切可用于悬浮遮挡 / 点击劫持 / 视觉欺骗的 CSS 属性。
+# 典型组合：position:fixed/absolute/sticky + inset/top + z-index + opacity +
+# pointer-events 可在卡片上叠一层透明全屏元素劫持点击。连供应商前缀一并剔除。
+# 负向后顾 (?<![-\w]) 确保不误伤 background-position / margin-left 等带前缀属性。
+_SANDBOX_CSS_BANNED_PROP_RE = re.compile(
+    r"(?<![-\w])(?:(?:-webkit-|-moz-|-ms-|-o-)?(?:"
+    r"position|inset|inset-block|inset-inline|inset-block-start|inset-block-end|"
+    r"inset-inline-start|inset-inline-end|z-index|opacity|pointer-events|"
+    r"top|right|bottom|left|float|clear|transform|transform-origin|"
+    r"will-change|filter|backdrop-filter|mix-blend-mode|clip|clip-path|"
+    r"mask|mask-image|visibility|content-visibility"
+    r"))\s*:[^;{}]*;?",
+    re.IGNORECASE,
+)
 
 PUSH_SCHEMA_V1: dict[str, Any] = {
     "schema_version": PUSH_SCHEMA_VERSION,
@@ -270,8 +284,12 @@ def safe_http_url(url: Any, *, allow_private: bool | None = None) -> str:
     return raw
 
 
-def safe_media_url(url: Any) -> str:
-    """Allow safe http(s) URLs or local uploaded /media/<hash>.<ext> paths."""
+def safe_media_url(url: Any, *, allow_private: bool = True) -> str:
+    """Allow safe http(s) URLs or local uploaded /media/<hash>.<ext> paths.
+
+    Sandbox HTML passes allow_private=False: local /media paths stay allowed
+    (they are same-origin relative), but remote URLs must be public-only.
+    """
     if isinstance(url, dict):
         url = url.get("url") or url.get("src") or ""
     raw = _CTRL_SINGLE_RE.sub("", to_scalar_str(url, "")).strip()
@@ -279,7 +297,22 @@ def safe_media_url(url: Any) -> str:
         return ""
     if _LOCAL_MEDIA_PATH_RE.fullmatch(raw):
         return raw
-    return safe_http_url(raw, allow_private=True)
+    return safe_http_url(raw, allow_private=allow_private)
+
+
+def safe_sandbox_link(url: Any) -> str:
+    """M1/L4: sandbox <a href> must be public-only and prefer https.
+
+    allow_private=False rejects private/loopback literals and known internal
+    hostnames; an http:// link is upgraded to https:// so a sandbox card never
+    emits a cleartext navigation.
+    """
+    u = safe_http_url(url, allow_private=False)
+    if not u:
+        return ""
+    if u.lower().startswith("http://"):
+        u = "https://" + u[7:]
+    return u
 
 
 def _sanitize_inline_style(style_raw: str) -> str:
@@ -305,14 +338,51 @@ def _sanitize_inline_style(style_raw: str) -> str:
 
 
 def _sanitize_sandbox_css(css_raw: str) -> str:
+    """Whitelist sandbox CSS: only simple selectors and known-safe declarations survive.
+
+    A blacklist cannot reliably block ``url/*x*/(...)``, ``u\\72l(...)`` or future
+    CSS functions. We strip comments first, then rebuild each declaration block
+    from a property whitelist and reject any value containing escapes, function
+    syntax, ``@`` or dangerous tokens.
+    """
     if not css_raw:
         return ""
-    cleaned = re.sub(r"@import[^;]*;?", "", css_raw, flags=re.IGNORECASE)
-    cleaned = re.sub(r"expression\s*\([^)]*\)", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"javascript\s*:", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"vbscript\s*:", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"behavior\s*:[^;]*;?", "", cleaned, flags=re.IGNORECASE)
-    return cleaned[:50_000]
+    cleaned = re.sub(r"/\*.*?\*/", "", css_raw, flags=re.DOTALL)
+    cleaned = re.sub(r"@import[^;]*;?", "", cleaned, flags=re.IGNORECASE)
+    if _DANGEROUS_CSS_RE.search(cleaned):
+        # Drop at-rules and any block whose raw text contains a dangerous token;
+        # declarations are rebuilt below, so nothing user-supplied is copied verbatim.
+        cleaned = re.sub(r"@[a-z-]+[^;{]*[;{]", "", cleaned, flags=re.IGNORECASE)
+    safe_blocks: list[str] = []
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", cleaned):
+        selector = match.group(1).strip()
+        if not selector or "@" in selector or not re.fullmatch(r"[A-Za-z0-9_#.\-:>+~*,\s\[\]=\"']+", selector):
+            continue
+        decls: list[str] = []
+        for part in match.group(2).split(";"):
+            if ":" not in part:
+                continue
+            prop, val = part.split(":", 1)
+            p = prop.strip().lower()
+            v = _WS_COLLAPSE_RE.sub(" ", val).strip()
+            if not p or not v or p not in _SAFE_CSS_PROPS:
+                continue
+            if len(v) > 200 or "\\" in v or "(" in v or ")" in v or "@" in v or "<" in v or ">" in v:
+                continue
+            if _DANGEROUS_CSS_RE.search(v):
+                continue
+            if _SANDBOX_CSS_BANNED_PROP_RE.search(f"{p}:{v};"):
+                continue
+            if p == "display" and v.lower() not in _SAFE_DISPLAY_VALUES:
+                continue
+            decls.append(f"{p}:{v}")
+            if len(decls) >= 32:
+                break
+        if decls:
+            safe_blocks.append(f"{selector}{{{';'.join(decls)};}}")
+        if len("".join(safe_blocks)) >= 50_000:
+            break
+    return "".join(safe_blocks)[:50_000]
 
 
 class _SafeHTMLSanitizer(HTMLParser):
@@ -363,11 +433,13 @@ class _SafeHTMLSanitizer(HTMLParser):
                 if v.lower().startswith("mailto:"):
                     clean_attrs.append(f'href="{_html_mod.escape(v[:320], quote=True)}"')
                 else:
-                    u = safe_http_url(v, allow_private=True)
+                    # M1/L4：sandbox 链接禁私网且优先 https；inline 保持原行为。
+                    u = safe_sandbox_link(v) if self.mode == "sandbox" else safe_http_url(v, allow_private=True)
                     if u:
                         clean_attrs.append(f'href="{_html_mod.escape(u, quote=True)}"')
             elif k == "src" and t == "img":
-                u = safe_media_url(v)
+                # L4：sandbox <img> 同样禁止私网（本地 /media 仍允许）。
+                u = safe_media_url(v, allow_private=False) if self.mode == "sandbox" else safe_media_url(v)
                 if u:
                     clean_attrs.append(f'src="{_html_mod.escape(u, quote=True)}"')
             elif k in {"alt", "title", "dir", "lang", "align"}:
@@ -1569,6 +1641,48 @@ def build_apns_payload(
         poster_ext["media_urls"] = media_urls
 
     return {"aps": aps, "poster": poster_ext}
+
+
+# Swift Date 使用 2001-01-01 作为参考日期，APNs content-state 必须据此换算。
+APPLE_DATE_REFERENCE_OFFSET = 978307200
+
+
+def build_live_activity_payload(msg: dict[str, Any], *, event: str = "update") -> dict[str, Any]:
+    """Build an APNs Live Activity update whose content-state matches PosterCardActivity.ContentState."""
+    eff_event = event if event in {"update", "end"} else "update"
+    blocks = msg.get("blocks") if isinstance(msg.get("blocks"), list) else []
+    progress = next(
+        (b for b in blocks if isinstance(b, dict) and b.get("type") == "progress"),
+        {},
+    )
+    percent: float | None = None
+    if progress:
+        try:
+            raw_percent = float(progress.get("percent"))
+            percent = max(0.0, min(100.0, raw_percent))
+        except (TypeError, ValueError):
+            percent = None
+
+    try:
+        updated_epoch = float(msg.get("updatedAt") or msg.get("createdAt") or time.time())
+    except (TypeError, ValueError):
+        updated_epoch = time.time()
+
+    content_state: dict[str, Any] = {
+        "percent": percent,
+        "status": sanitize_single_line(progress.get("status") or "", 120),
+        "summary": sanitize_single_line(msg.get("summary") or "", 240),
+        # Swift 端 Date 使用 .deferredToDate（2001 参考日期），需减去 Unix→Apple 的秒差。
+        "updatedAt": updated_epoch - APPLE_DATE_REFERENCE_OFFSET,
+    }
+    aps: dict[str, Any] = {
+        "event": eff_event,
+        "timestamp": int(time.time()),
+        "content-state": content_state,
+    }
+    if eff_event == "end":
+        aps["dismissal-date"] = int(time.time()) + 30
+    return {"aps": aps}
 
 
 def build_bark_fallback_payload(msg: dict[str, Any], push_payload: dict[str, Any]) -> dict[str, Any]:
