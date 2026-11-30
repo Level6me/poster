@@ -485,6 +485,32 @@ class TestServerHardening(unittest.TestCase):
         self.assertFalse(self.svc.unregister_live_activity(tok_b, "shared", owner_key_id=id_a))
         self.assertTrue(self.svc.unregister_live_activity(tok_b, "shared", owner_key_id=id_b))
 
+    def test_device_key_can_self_create_independent_key(self) -> None:
+        """设备信箱持有者可自助创建全新密钥（新独立信箱），但不能借此读取他人信箱。
+
+        iOS 添加服务器只能拿到设备推送密钥、没有管理员会话；若不允许自助创建，
+        「新建密钥」入口对真机用户永远不可用（区块还会在 UI 层被 isAdmin 隐藏）。
+        """
+        key_a, id_a = self._register_key("A")
+        st, obj, _ = self.req(
+            "POST", "/api/app/keys", {"name": "自助接入"},
+            headers={"X-Poster-Key": key_a},
+        )
+        self.assertEqual(st, 200, obj)
+        self.assertNotIn("device_secret_hash", obj)
+        self.assertTrue(str(obj["token"]).startswith("pst_"))
+        new_id = int(obj["id"])
+        self.assertNotEqual(new_id, id_a)
+        # 新密钥是独立信箱：A 的可见列表里不会出现它，更读不到它的消息。
+        st, listing, _ = self.req("GET", "/api/app/keys", headers={"X-Poster-Key": key_a})
+        self.assertEqual(st, 200)
+        visible_ids = {int(k["id"]) for k in listing["items"]}
+        self.assertIn(id_a, visible_ids)
+        self.assertNotIn(new_id, visible_ids)
+        # 删除仍属跨信箱管理操作，设备视角不得删别人的 key。
+        st, _, _ = self.req("DELETE", f"/api/app/keys/{id_a}", headers={"X-Poster-Key": key_a})
+        self.assertEqual(st, 403)
+
     def test_public_mode_cannot_escalate_to_admin(self) -> None:
         key_a, id_a = self._register_key("A")
         default_id = self.svc.default_owner_key_id()
