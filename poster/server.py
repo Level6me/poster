@@ -1701,7 +1701,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/api/app/keys":
-                if not self._require_admin(is_admin):
+                # 设备信箱持有者可自助创建「全新独立信箱」的接入密钥：新 key 不继承调用方
+                # 的任何信箱可见性，也不会回写到当前信箱的 keys 列表，因此不扩大读权限。
+                # 匿名 / 公开模式仍禁止（沿用 _require_admin 的 403 语义）。
+                if not (is_admin or getattr(self, "_device_key_present", False)):
+                    self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限或有效的设备密钥"})
                     return
                 rec = self.svc.create_push_key(
                     str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
