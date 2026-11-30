@@ -4,6 +4,6 @@
   "private": true,
   "description": "Zero-dependency Node built-in tests for Poster's pure web client logic.",
   "scripts": {
-    "test": "node --test tests/web/poster_logic.test.js"
+    "test": "node --test tests/web/*.test.js"
   }
 }

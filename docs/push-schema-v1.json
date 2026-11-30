@@ -1,0 +1,1044 @@
+{
+  "action_limits": {
+    "copy_value": 4000,
+    "label": 48,
+    "max_actions": 8
+  },
+  "action_type_aliases": {
+    "url": "open_url"
+  },
+  "action_types": [
+    "open_url",
+    "copy",
+    "webhook"
+  ],
+  "actions_spec": {
+    "copy": {
+      "field_aliases": {
+        "value": [
+          "text"
+        ]
+      },
+      "max_length": 4000,
+      "optional": [
+        "tone"
+      ],
+      "required": [
+        "type",
+        "label",
+        "value"
+      ],
+      "tone_default": "neutral"
+    },
+    "open_url": {
+      "field_aliases": {
+        "url": [
+          "value"
+        ]
+      },
+      "optional": [
+        "tone"
+      ],
+      "required": [
+        "type",
+        "label",
+        "url"
+      ],
+      "tone_default": "neutral",
+      "url_policy": "http(s) only; private addresses allowed for in-app navigation"
+    },
+    "webhook": {
+      "default_method": "POST",
+      "field_aliases": {
+        "url": [
+          "value"
+        ]
+      },
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "optional": [
+        "method",
+        "tone"
+      ],
+      "required": [
+        "type",
+        "label",
+        "url"
+      ],
+      "tone_default": "neutral",
+      "url_policy": "public http(s) only; strict SSRF + DNS pinning validation"
+    }
+  },
+  "bark_aliases": {
+    "autoCopy": "auto_copy",
+    "collapseKey": "card_key",
+    "collapse_key": "card_key",
+    "color": "tone",
+    "copy_text": "copy",
+    "deviceKeys": "devices",
+    "group": "channel",
+    "id": "card_key",
+    "isArchive": "is_archive",
+    "scheduleAt": "schedule_at",
+    "timelineAppend": "timeline_append",
+    "topic": "thread"
+  },
+  "block_field_aliases": {
+    "bilingual": {
+      "original": [
+        "en",
+        "source"
+      ],
+      "translation": [
+        "zh",
+        "target"
+      ]
+    },
+    "gallery": {
+      "caption": [
+        "alt"
+      ],
+      "images": [
+        "urls"
+      ],
+      "url": [
+        "src"
+      ]
+    },
+    "html": {
+      "html": [
+        "content"
+      ]
+    },
+    "markdown": {
+      "text": [
+        "markdown",
+        "content"
+      ]
+    },
+    "metrics": {
+      "items": [
+        "data"
+      ]
+    },
+    "progress": {
+      "percent": [
+        "value"
+      ]
+    },
+    "timeline": {
+      "text": [
+        "message",
+        "desc"
+      ]
+    }
+  },
+  "block_limits": {
+    "bilingual": {
+      "lang": 16,
+      "original": 100000,
+      "translation": 100000
+    },
+    "gallery": {
+      "caption": 160,
+      "max_images": 16
+    },
+    "html": {
+      "html": 200000
+    },
+    "markdown": {
+      "text": 200000
+    },
+    "metrics": {
+      "delta": 32,
+      "key": 48,
+      "label": 64,
+      "max_items": 24,
+      "unit": 24,
+      "value": 120
+    },
+    "progress": {
+      "label": 80,
+      "percent_max": 100,
+      "percent_min": 0,
+      "status": 48
+    },
+    "timeline": {
+      "max_items": 30,
+      "text": 1000,
+      "time": 32,
+      "title": 120
+    }
+  },
+  "block_type_aliases": {
+    "kv": "metrics"
+  },
+  "block_types": [
+    "metrics",
+    "progress",
+    "bilingual",
+    "timeline",
+    "markdown",
+    "gallery",
+    "html"
+  ],
+  "blocks_spec": {
+    "bilingual": {
+      "field_aliases": {
+        "original": [
+          "en",
+          "source"
+        ],
+        "translation": [
+          "zh",
+          "target"
+        ]
+      },
+      "fields": [
+        "translation",
+        "original",
+        "lang"
+      ],
+      "limits": {
+        "lang": 16,
+        "original": 100000,
+        "translation": 100000
+      },
+      "note": "译文与原文都为空时整块丢弃",
+      "renderers": {
+        "ios_view": "BilingualBlockView",
+        "web_css_class": "bilingual-block"
+      },
+      "required": [
+        "type"
+      ],
+      "requires_any_of_content": [
+        "translation",
+        "original"
+      ],
+      "widget_supported": false
+    },
+    "gallery": {
+      "field_aliases": {
+        "caption": [
+          "alt"
+        ],
+        "images": [
+          "urls"
+        ],
+        "url": [
+          "src"
+        ]
+      },
+      "item_fields": [
+        "url",
+        "caption"
+      ],
+      "layouts": [
+        "grid",
+        "hero",
+        "stack"
+      ],
+      "limits": {
+        "caption": 160,
+        "max_images": 16
+      },
+      "optional": [
+        "layout"
+      ],
+      "renderers": {
+        "ios_view": "GalleryBlockView",
+        "web_css_class": "gallery-block"
+      },
+      "required": [
+        "type"
+      ],
+      "requires_any_of": [
+        "images",
+        "items",
+        "urls"
+      ],
+      "url_policy": "http(s) or local /media/<hash>.<ext>; invalid URLs dropped and de-duplicated",
+      "widget_supported": false
+    },
+    "html": {
+      "client_difference": "Web 区分 inline / sandbox；iOS 统一 WKWebView 且禁用 JavaScript",
+      "field_aliases": {
+        "html": [
+          "content"
+        ]
+      },
+      "limits": {
+        "html": 200000
+      },
+      "modes": [
+        "inline",
+        "sandbox"
+      ],
+      "optional": [
+        "mode"
+      ],
+      "renderers": {
+        "ios_view": "SafeHTMLBlockView",
+        "web_css_class": "rich-html-scope"
+      },
+      "required": [
+        "type",
+        "html"
+      ],
+      "whitelist_ref": "html_whitelist",
+      "widget_supported": false
+    },
+    "markdown": {
+      "field_aliases": {
+        "text": [
+          "markdown",
+          "content"
+        ]
+      },
+      "limits": {
+        "text": 200000
+      },
+      "renderers": {
+        "ios_view": "MarkdownBlockView",
+        "web_css_class": "md-body"
+      },
+      "required": [
+        "type",
+        "text"
+      ],
+      "supports": [
+        "标题",
+        "GFM 表格",
+        "任务清单",
+        "代码块",
+        "分割线",
+        "图片"
+      ],
+      "widget_supported": false
+    },
+    "metrics": {
+      "accepts": [
+        "list[object]",
+        "dict[str, scalar|object]"
+      ],
+      "extras": [
+        "history 顶层字段生成趋势火花线",
+        "PATCH 按 key 深度合并"
+      ],
+      "field_aliases": {
+        "items": [
+          "data"
+        ]
+      },
+      "item_fields": [
+        "key",
+        "label",
+        "value",
+        "unit",
+        "delta",
+        "tone"
+      ],
+      "limits": {
+        "delta": 32,
+        "key": 48,
+        "label": 64,
+        "max_items": 24,
+        "unit": 24,
+        "value": 120
+      },
+      "renderers": {
+        "ios_view": "MetricsBlockView",
+        "web_css_class": "metrics-grid"
+      },
+      "required": [
+        "type"
+      ],
+      "requires_any_of": [
+        "items",
+        "data"
+      ],
+      "type_aliases": [
+        "kv"
+      ],
+      "widget_supported": false
+    },
+    "progress": {
+      "accepts": [
+        "object",
+        "number"
+      ],
+      "extras": [
+        "7 种块中唯一进入 Widget / 灵动岛 / Live Activity"
+      ],
+      "field_aliases": {
+        "percent": [
+          "value"
+        ]
+      },
+      "limits": {
+        "label": 80,
+        "percent_max": 100,
+        "percent_min": 0,
+        "status": 48
+      },
+      "optional": [
+        "percent",
+        "label",
+        "status",
+        "tone"
+      ],
+      "renderers": {
+        "ios_view": "ProgressBlockView",
+        "web_css_class": "progress-block"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": true
+    },
+    "timeline": {
+      "accepts": [
+        "list[object]",
+        "list[str]",
+        "数字时间戳"
+      ],
+      "extras": [
+        "timeline_append 增量前插",
+        "PATCH 整块替换"
+      ],
+      "field_aliases": {
+        "text": [
+          "message",
+          "desc"
+        ]
+      },
+      "item_fields": [
+        "time",
+        "title",
+        "text",
+        "tone"
+      ],
+      "limits": {
+        "max_items": 30,
+        "text": 1000,
+        "time": 32,
+        "title": 120
+      },
+      "renderers": {
+        "ios_view": "TimelineBlockView",
+        "web_css_class": "timeline-block"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    }
+  },
+  "clients": {
+    "apns_notification_service": {
+      "blocks": [],
+      "fields": [
+        "title",
+        "body",
+        "icon",
+        "image",
+        "media_urls(<=8)",
+        "copy category",
+        "thread-id",
+        "badge"
+      ],
+      "max_bytes": 4096
+    },
+    "bark_fallback": {
+      "blocks": [],
+      "condition": "level=critical 且已配置 Bark 地址",
+      "fields": [
+        "纯文本"
+      ]
+    },
+    "ios_app_detail": {
+      "actions": [
+        "open_url",
+        "copy",
+        "webhook"
+      ],
+      "blocks": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "markdown",
+        "gallery",
+        "html"
+      ],
+      "html_modes": [
+        "inline",
+        "sandbox"
+      ],
+      "notes": [
+        "统一 WKWebView 且禁 JS",
+        "MarkdownUI 缺失时降级 AttributedString",
+        "外链仅 https"
+      ]
+    },
+    "web_push": {
+      "blocks": [],
+      "fields": [
+        "title",
+        "body",
+        "icon",
+        "badge",
+        "tag",
+        "image(单张)",
+        "copy",
+        "url"
+      ],
+      "max_bytes": 4096
+    },
+    "web_pwa_detail": {
+      "actions": [
+        "open_url",
+        "copy",
+        "webhook"
+      ],
+      "blocks": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "markdown",
+        "gallery",
+        "html"
+      ],
+      "html_modes": [
+        "inline",
+        "sandbox"
+      ],
+      "notes": [
+        "灯箱",
+        "Markdown 渲染",
+        "sandbox 空 sandbox iframe + CSP"
+      ]
+    },
+    "widget_live_activity": {
+      "blocks": [
+        "progress"
+      ],
+      "fields": [
+        "percent",
+        "status",
+        "summary"
+      ],
+      "filter": "pinned && !privacy 的前 20 张实时卡"
+    }
+  },
+  "endpoint_capabilities": {
+    "GET /api/app/messages?lite=1": {
+      "kept_blocks": [
+        "metrics",
+        "progress"
+      ],
+      "limitations": [
+        "其余 5 种块不下发，响应中标记 truncated=true；完整内容请用详情接口"
+      ],
+      "metrics_preview_items": 3,
+      "truncated_flag": true
+    },
+    "PATCH /api/v1/cards/<key>": {
+      "blocks_full_replace": true,
+      "incremental": [
+        "metrics (deep merge by key)",
+        "timeline_append (prepend, capped at 30)"
+      ],
+      "limitations": [
+        "gallery 与 markdown 没有顶层简写覆盖层，必须整体替换 blocks 数组",
+        "progress / bilingual / timeline / html 的顶层简写是替换或删除整块"
+      ],
+      "mode": "patch",
+      "shorthand_overlays": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "html"
+      ]
+    },
+    "POST /api/v1/push": {
+      "blocks": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "markdown",
+        "gallery",
+        "html"
+      ],
+      "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
+      "notes": "gallery / markdown 只能通过 blocks 数组传入",
+      "top_level_shorthands": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "html"
+      ]
+    },
+    "PUT /api/v1/cards/<key>": {
+      "blocks": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "markdown",
+        "gallery",
+        "html"
+      ],
+      "mode": "upsert",
+      "top_level_shorthands": [
+        "metrics",
+        "progress",
+        "bilingual",
+        "timeline",
+        "html"
+      ]
+    }
+  },
+  "format_html_shorthand": {
+    "condition": "format=html and body is non-empty",
+    "effect": "body 被转成 html 块并清空；mode 取 html_mode / htmlMode，默认 inline"
+  },
+  "gallery_layouts": [
+    "grid",
+    "hero",
+    "stack"
+  ],
+  "html_modes": [
+    "inline",
+    "sandbox"
+  ],
+  "html_whitelist": {
+    "dangerous_css_patterns": [
+      "url\\s*\\(",
+      "expression\\s*\\(",
+      "javascript\\s*:",
+      "vbscript\\s*:",
+      "@import",
+      "behavior\\s*:",
+      "-moz-binding"
+    ],
+    "drop_content_tags": [
+      "applet",
+      "embed",
+      "head",
+      "iframe",
+      "math",
+      "noscript",
+      "object",
+      "script",
+      "svg",
+      "template",
+      "textarea",
+      "title"
+    ],
+    "inline_allowed_tags": [
+      "a",
+      "article",
+      "aside",
+      "b",
+      "blockquote",
+      "br",
+      "caption",
+      "cite",
+      "code",
+      "col",
+      "colgroup",
+      "dd",
+      "del",
+      "details",
+      "div",
+      "dl",
+      "dt",
+      "em",
+      "figcaption",
+      "figure",
+      "footer",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "header",
+      "hr",
+      "i",
+      "img",
+      "ins",
+      "kbd",
+      "li",
+      "main",
+      "mark",
+      "nav",
+      "ol",
+      "p",
+      "pre",
+      "q",
+      "s",
+      "samp",
+      "section",
+      "small",
+      "span",
+      "strong",
+      "sub",
+      "summary",
+      "sup",
+      "table",
+      "tbody",
+      "td",
+      "tfoot",
+      "th",
+      "thead",
+      "time",
+      "tr",
+      "u",
+      "ul",
+      "wbr"
+    ],
+    "link_policy": {
+      "inline": "http(s) or local /media/<hash>.<ext>",
+      "rel": "noopener noreferrer",
+      "sandbox": "public https only; private/loopback hosts rejected"
+    },
+    "safe_css_properties": [
+      "align-content",
+      "align-items",
+      "align-self",
+      "aspect-ratio",
+      "background",
+      "background-color",
+      "background-image",
+      "border",
+      "border-bottom",
+      "border-collapse",
+      "border-color",
+      "border-left",
+      "border-radius",
+      "border-right",
+      "border-spacing",
+      "border-style",
+      "border-top",
+      "border-width",
+      "box-shadow",
+      "box-sizing",
+      "color",
+      "column-gap",
+      "display",
+      "flex",
+      "flex-basis",
+      "flex-direction",
+      "flex-grow",
+      "flex-shrink",
+      "flex-wrap",
+      "font-family",
+      "font-size",
+      "font-style",
+      "font-weight",
+      "gap",
+      "grid-auto-flow",
+      "grid-column",
+      "grid-row",
+      "grid-template-columns",
+      "grid-template-rows",
+      "height",
+      "justify-content",
+      "justify-items",
+      "justify-self",
+      "letter-spacing",
+      "line-height",
+      "list-style",
+      "list-style-type",
+      "margin",
+      "margin-bottom",
+      "margin-left",
+      "margin-right",
+      "margin-top",
+      "max-height",
+      "max-width",
+      "min-height",
+      "min-width",
+      "object-fit",
+      "object-position",
+      "opacity",
+      "outline",
+      "overflow",
+      "overflow-wrap",
+      "overflow-x",
+      "overflow-y",
+      "padding",
+      "padding-bottom",
+      "padding-left",
+      "padding-right",
+      "padding-top",
+      "place-content",
+      "place-items",
+      "row-gap",
+      "text-align",
+      "text-decoration",
+      "text-indent",
+      "text-overflow",
+      "text-transform",
+      "vertical-align",
+      "white-space",
+      "width",
+      "word-break"
+    ],
+    "safe_display_values": [
+      "block",
+      "contents",
+      "flex",
+      "grid",
+      "inline",
+      "inline-block",
+      "inline-flex",
+      "inline-grid",
+      "list-item",
+      "none",
+      "table",
+      "table-cell",
+      "table-row"
+    ],
+    "sandbox_banned_css_properties": [
+      "position",
+      "inset",
+      "inset-block",
+      "inset-inline",
+      "inset-block-start",
+      "inset-block-end",
+      "inset-inline-start",
+      "inset-inline-end",
+      "z-index",
+      "opacity",
+      "pointer-events",
+      "top",
+      "right",
+      "bottom",
+      "left",
+      "float",
+      "clear",
+      "transform",
+      "transform-origin",
+      "will-change",
+      "filter",
+      "backdrop-filter",
+      "mix-blend-mode",
+      "clip",
+      "clip-path",
+      "mask",
+      "mask-image",
+      "visibility",
+      "content-visibility"
+    ],
+    "sandbox_forbidden_tags": [
+      "applet",
+      "base",
+      "button",
+      "embed",
+      "form",
+      "frame",
+      "frameset",
+      "iframe",
+      "input",
+      "link",
+      "meta",
+      "object",
+      "script",
+      "select",
+      "textarea"
+    ],
+    "sandbox_iframe": {
+      "allow_popups": false,
+      "allow_same_origin": false,
+      "allow_scripts": false,
+      "sandbox": "",
+      "scrolling": "fixed height with internal scroll"
+    },
+    "void_tags": [
+      "br",
+      "hr",
+      "img",
+      "wbr"
+    ]
+  },
+  "kinds": [
+    "message",
+    "live_card"
+  ],
+  "level_aliases": {
+    "active": "active",
+    "critical": "critical",
+    "emergency": "critical",
+    "fatal": "critical",
+    "high": "timeSensitive",
+    "info": "active",
+    "low": "passive",
+    "normal": "active",
+    "passive": "passive",
+    "silent": "passive",
+    "time-sensitive": "timeSensitive",
+    "time_sensitive": "timeSensitive",
+    "timesensitive": "timeSensitive",
+    "urgent": "timeSensitive",
+    "warning": "timeSensitive"
+  },
+  "level_to_urgency": {
+    "active": "normal",
+    "critical": "high",
+    "passive": "very-low",
+    "timeSensitive": "high"
+  },
+  "levels": [
+    "passive",
+    "active",
+    "timeSensitive",
+    "critical"
+  ],
+  "limits": {
+    "action_copy": 4000,
+    "action_label": 48,
+    "auto_summary": 140,
+    "bilingual_text": 100000,
+    "body": 200000,
+    "card_key": 80,
+    "channel": 48,
+    "copy": 2000,
+    "footer": 240,
+    "html": 200000,
+    "image_caption": 160,
+    "max_actions": 8,
+    "max_images": 16,
+    "max_media_bytes": 5242880,
+    "max_metrics": 24,
+    "max_tags": 16,
+    "max_timeline": 30,
+    "meta_bytes": 4096,
+    "metric_delta": 32,
+    "metric_key": 48,
+    "metric_label": 64,
+    "metric_unit": 24,
+    "metric_value": 120,
+    "progress_label": 80,
+    "progress_status": 48,
+    "subtitle": 300,
+    "summary": 280,
+    "tag_len": 32,
+    "thread": 120,
+    "timeline_text": 1000,
+    "timeline_time": 32,
+    "timeline_title": 120,
+    "title": 300
+  },
+  "media_upload": {
+    "endpoint": "/api/v1/media",
+    "formats": [
+      "png",
+      "jpeg",
+      "webp",
+      "gif"
+    ],
+    "max_bytes": 5242880,
+    "url_pattern": "/media/<sha256>.<ext>"
+  },
+  "modes": [
+    "new",
+    "upsert",
+    "patch"
+  ],
+  "normalization": {
+    "entrypoint": "poster.schema.normalize_push_payload",
+    "stages": [
+      "resolve_body_field / 顶层字段别名",
+      "normalize_blocks（未知 type 丢弃、空块丢弃）",
+      "顶层简写键合并进 blocks",
+      "image / images / gallery 图片合并去重",
+      "normalize_actions（非法动作丢弃）",
+      "derive_summary / normalize_meta"
+    ]
+  },
+  "schema_version": 1,
+  "spec": "poster.push.v1",
+  "tones": [
+    "accent",
+    "success",
+    "warning",
+    "danger",
+    "indigo",
+    "purple",
+    "teal",
+    "pink",
+    "neutral"
+  ],
+  "top_level_field_aliases": {
+    "auto_copy": [
+      "autoCopy"
+    ],
+    "body": [
+      "content",
+      "markdown"
+    ],
+    "card_key": [
+      "id",
+      "collapse_key",
+      "collapseKey"
+    ],
+    "channel": [
+      "group"
+    ],
+    "copy": [
+      "copy_text"
+    ],
+    "devices": [
+      "device_keys",
+      "deviceKeys"
+    ],
+    "html_mode": [
+      "htmlMode"
+    ],
+    "is_archive": [
+      "isArchive"
+    ],
+    "mode": [
+      "update_mode"
+    ],
+    "schedule_at": [
+      "scheduleAt",
+      "delay"
+    ],
+    "thread": [
+      "topic"
+    ],
+    "timeline_append": [
+      "timelineAppend"
+    ],
+    "tone": [
+      "color"
+    ]
+  },
+  "top_level_shorthands": [
+    "metrics",
+    "progress",
+    "bilingual",
+    "timeline",
+    "html"
+  ],
+  "unknown_block_policy": "drop (后端 normalize_blocks 与两端渲染均静默丢弃)",
+  "versioning": {
+    "artifact": "docs/push-schema-v1.json",
+    "current": 1,
+    "endpoint": "GET /api/v1/schema",
+    "policy": "v1 内只做向后兼容的追加；字段语义变更 / 删除块类型必须升版本并更换 spec 名",
+    "regenerate": "python tools/export_push_schema.py"
+  }
+}
