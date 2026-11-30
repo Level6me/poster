@@ -12,6 +12,16 @@ Poster 是一款以 **PWA 优先 + 原生 Web Push (RFC 8291 / VAPID)** 为核�
 6. **兼容 Bark 推送参数与极简 URL**：支持 `/p/<key>/标题/内容`、`/bark/<key>/标题/副标题/内容` 及 `group`/`copy`/`autoCopy`/`icon`/`image`/`url`/`level`/`ttl`/`isArchive`/`id`/`delete`/`delay`/`privacy`/`sound`/`call`/`markdown` 等全套参数（同时兼容 `camelCase` 与 `snake_case`）。
 7. **内置可视化 API 生成器与协议自描述**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，或在 PWA「设置 › 测试与接入」中一键套用模板测试。
 
+## 文档导航（`poster.push.v1`）
+
+| 文档 | 内容 |
+| --- | --- |
+| [README §2 标准消息推送内容规范](#2-七种标准结构化数据块-blocks) | 顶层字段表、七块速查、各端能力差异、归一化示例 |
+| [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、两端渲染差异、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
+| [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
+| [契约导出脚本](tools/export_push_schema.py) | `python tools/export_push_schema.py` 重新导出、`--check` 在 CI 校验一致性 |
+| [跨端同步守卫](tests/web/push_schema_contract.test.js) | 锁定后端 / Web / iOS / 文档 / 契约 8 处类型清单一致 |
+
 ## 快速启动
 
 ### Docker Compose（推荐）
@@ -94,38 +104,68 @@ python3 -m poster
 
 ### 2. 七种标准结构化数据块 (`blocks`)
 
-顶层可直接传简写键（`metrics`、`progress`、`bilingual`、`timeline`、`html`），也可按任意顺序放入 `blocks` 数组实现「文-图-卡」自由混排；空块或未知 `type` 会被自动过滤：
+`blocks` 是**可任意混排**的富内容组件数组：一条消息可同时含「正文 + 指标卡 + 图片墙 + 时间线」。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`，不是第三种类型。除 `blocks` 外，详情页还会渲染顶层 `body`、`images`、`actions`、标签、`footer` 等字段，它们不占这 7 个名额。
 
-1. **`metrics`（指标卡，兼容 `type: "kv"` 别名，最多 24 项）**：
-   ```json
-   {"type": "metrics", "items": [{"key": "95", "label": "95#汽油", "value": "7.94", "unit": "元", "delta": "+0.09", "tone": "danger"}]}
-   ```
-2. **`progress`（进度条）**：
-   ```json
-   {"type": "progress", "label": "镜像同步", "percent": 75, "status": "3/4 层", "tone": "accent"}
-   ```
-3. **`bilingual`（双语对照，兼容 `zh`/`en` 别名）**：
-   ```json
-   {"type": "bilingual", "translation": "中文译文...", "original": "Original text...", "lang": "en"}
-   ```
-4. **`timeline`（时间线，最多 30 条；支持 `timeline_append` 增量追加）**：
-   ```json
-   {"type": "timeline", "items": [{"time": "16:30:00", "title": "灰度发布", "text": "节点 1/3 已就绪", "tone": "success"}]}
-   ```
-5. **`markdown`（独立富文本块，支持 `![图注](url)`、GFM 表格、`---` 分割线、任务清单与代码块）**：
-   ```json
-   {"type": "markdown", "text": "### 检查结果\n![趋势图](/media/xxx.png)\n| 项目 | 状态 |\n| --- | --- |\n| API | 正常 |"}
-   ```
-6. **`gallery`（原地混排画廊，最多 16 张，支持 `layout: "grid" | "hero" | "stack"` 与单图 `caption`）**：
-   ```json
-   {"type": "gallery", "layout": "hero", "items": [{"url": "https://example.com/1.jpg", "caption": "架构示意"}]}
-   ```
-7. **`html`（双模式安全 HTML 排版块，`mode: "inline" | "sandbox"`，支持顶层 `html` 或 `format: "html"` 简写）**：
-   - `inline`（默认）：双端白名单净化 + 安全内联样式（Flex/Grid/卡片配色），原生融合暗黑模式与图片灯箱，自动提取摘要与 FTS5 索引。
-   - `sandbox`：支持带 `<style>` 的完整静态 HTML 卡片，运行于**空 `sandbox` 的 `iframe`**（无 `allow-scripts` / `allow-popups` / `allow-same-origin`、无 postMessage 桥、无 `<base target="_blank">`，不依赖 nonce/CSP 继承隔离脚本），采用**固定高度 + iframe 内部滚动**。服务端 `_sanitize_sandbox_css` 额外剔除 `position`/`inset`/`z-index`/`opacity`/`pointer-events` 等可用于覆盖点击的属性，`<a href>` 仅放行公网 https 链接、`<a href>`/`<img src>` 均禁止私网地址。
-   ```json
-   {"type": "html", "mode": "inline", "html": "<section style='display:grid;gap:10px'><h3>日报</h3><p>全量通过</p></section>"}
-   ```
+> **完整规范**：[内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md)（逐块字段表、两端差异、错误示例、新增块 SOP）· [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）· [跨端同步守卫](tests/web/push_schema_contract.test.js)。
+
+#### 2.1 逐块字段速查
+
+| `type` | 必填 / 二选一 | 可选字段 | 字段与类型别名 | 上限 | 关键行为 |
+| --- | --- | --- | --- | --- | --- |
+| `metrics` | `items` 或 `data` | — | `type:"kv"`、`items→data`；每项 `key/label/value/unit/delta/tone` | 24 项；key 48、label 64、value 120、unit 24、delta 32 字 | 同 `key` 后写覆盖前写；配顶层 `history` 出趋势火花线；PATCH 可按 key 深度合并 |
+| `progress` | `percent`（也可直接传数字 `75`） | `label`、`status`、`tone` | `percent→value` | clamp 0–100；label 80、status 48 字 | **7 种里唯一进入 Widget / 灵动岛 / Live Activity**；`content-state` 只取 `percent/status/summary` |
+| `bilingual` | `translation`、`original` 至少一个非空 | `lang` | `translation→zh/target`、`original→en/source` | 各 100,000 字；`lang` 16 字 | 两段皆空则整块丢弃；iOS 可折叠原文并分别复制 |
+| `timeline` | `items` | — | `text→message/desc`；字符串项当 `text`；数字时间戳转 `HH:MM:SS`；每项 `time/title/text/tone` | 30 条；time 32、title 120、text 1,000 字 | 顶层 `timeline_append` 增量前插（超 30 截断）；PATCH 整块替换或删除 |
+| `markdown` | `text` | — | `text→markdown/content` | 200,000 字 | 标题、GFM 表格、`---`、任务清单、代码块、`![图注](url)`；可在正文任意位置插入多次 |
+| `gallery` | `images` / `items` / `urls` 任一 | `layout` | `images→urls`、单条 `url→src`、`caption→alt` | 16 张；caption 160 字 | `layout`：`grid`（默认）/ `hero` / `stack`；URL 仅 http(s) 或本地 `/media/<hash>.<ext>`，非法丢弃并去重 |
+| `html` | `html` | `mode` | `html→content` | 200,000 字 | `inline`（默认）白名单标签 + 安全内联 CSS；`sandbox` 空 `sandbox` iframe + CSP，固定高度内部滚动 |
+
+`blocks` 顺序原样保留；**空块与未知 `type` 在后端入库前即被静默丢弃**（不返回 4xx），`tone` 非法值统一回退 `accent`。完整别名表见契约的 `block_field_aliases` / `block_type_aliases` / `top_level_field_aliases`。
+
+#### 2.2 端点与各端能力差异
+
+| 场景 | 支持范围 |
+| --- | --- |
+| `POST /api/v1/push`、`PUT /cards/<key>` 顶层简写 | 仅 `metrics` / `progress` / `bilingual` / `timeline` / `html`（另有 `format=html` + `body`）；**`gallery`、`markdown` 必须放进 `blocks` 数组** |
+| `PATCH /api/v1/cards/<key>` | 支持整体替换 `blocks`；简写覆盖层同样只有上述 5 种，其中 `metrics` 按 key 深度合并、`timeline_append` 增量前插，其余为整块替换/删除。更新 `gallery` / `markdown` 请整体传 `blocks` |
+| `GET /api/app/messages?lite=1` | 仅保留 `metrics`（前 3 项）与 `progress`，其余 5 种不下发且标记 `truncated=true`；完整内容请用详情接口 |
+| Web PWA 详情页 | 7 块 + 3 动作 + 灯箱；HTML 区分 `inline`（内联渲染）与 `sandbox`（iframe） |
+| iOS App 详情页 | 7 块 + 3 动作；HTML **统一 WKWebView 且禁用 JavaScript**，不区分两种 mode；MarkdownUI 缺失时降级 `AttributedString`，外链仅 https |
+| 锁屏通知（Web Push / APNs NSE） | **不渲染任何块**，只有文本、图标、主图附件、`copy` category、thread/badge；载荷 ≤ 4096 B |
+| Widget / 灵动岛 | 仅 `progress` 的 `percent/status` + `summary`；取 `pinned && !privacy` 的前 20 张实时卡 |
+
+#### 2.3 七种块的最小示例（JSON Lines，每行一个合法块对象）
+
+```jsonl
+{"type": "metrics", "items": [{"key": "95", "label": "95#汽油", "value": "7.94", "unit": "元", "delta": "+0.09", "tone": "danger"}]}
+{"type": "progress", "label": "镜像同步", "percent": 75, "status": "3/4 层", "tone": "accent"}
+{"type": "bilingual", "translation": "中文译文...", "original": "Original text...", "lang": "en"}
+{"type": "timeline", "items": [{"time": "16:30:00", "title": "灰度发布", "text": "节点 1/3 已就绪", "tone": "success"}]}
+{"type": "markdown", "text": "### 检查结果\n![趋势图](/media/xxx.png)\n| 项目 | 状态 |\n| --- | --- |\n| API | 正常 |"}
+{"type": "gallery", "layout": "hero", "items": [{"url": "https://example.com/1.jpg", "caption": "架构示意"}]}
+{"type": "html", "mode": "inline", "html": "<section style='display:grid;gap:10px'><h3>日报</h3><p>全量通过</p></section>"}
+```
+
+`html.sandbox` 的安全约束：运行于**空 `sandbox` 的 iframe**（无 `allow-scripts` / `allow-popups` / `allow-same-origin`、无 postMessage 桥、无 `<base target="_blank">`），服务端额外剔除 `position`/`inset`/`z-index`/`opacity`/`pointer-events` 等可用于覆盖点击的 CSS 属性，`<a href>` 仅放行公网 https，`<a href>`/`<img src>` 均禁止私网地址。完整标签/CSS 白名单见契约 `html_whitelist`。
+
+#### 2.4 非法输入的归一化（不报错，静默清洗）
+
+```jsonc
+// 输入
+{"blocks": [
+  {"type": "kv", "data": {"95": "7.94"}},
+  {"type": "progress", "value": 180},
+  {"type": "bilingual"},
+  {"type": "unknown_block", "text": "x"}
+]}
+// 入库后的 blocks（节选）
+[
+  {"type": "metrics", "items": [{"key": "95", "label": "95", "value": "7.94", "unit": "", "delta": "", "tone": "accent"}]},
+  {"type": "progress", "label": "", "percent": 100, "tone": "accent"}
+]
+```
+
+`kv` 归一为 `metrics`、`value` 归一为 `percent` 并 clamp 到 100、空 `bilingual` 与未知块被丢弃。归一化失败不会返回 4xx；只有载荷不是 JSON 对象（`推送载荷必须为 JSON 对象`）、鉴权失败、URL 越权等才会返回错误响应。
 
 ### 3. 内置轻量图片上传 (`POST /api/v1/media`)
 
@@ -143,6 +183,14 @@ curl -X POST "https://your-domain/api/v1/media" \
 > **安全说明**：`/media/<id>` 属于 **capability URL**——SHA-256 哈希本身即访问凭证，读取接口目前**未做完整鉴权**，任何拿到链接的人都能取到图片，请勿用于敏感内容。响应已改为 `Cache-Control: private, no-store`（不再 `public, immutable`），避免被共享缓存 / CDN 长期留存；如需严格的访问控制，请在反向代理层追加签名或鉴权。
 
 ### 4. 三种标准交互动作 (`actions`，最多 8 项)
+
+| `type` | 必填 | 可选 | 别名 / 默认值 | URL 策略 |
+| --- | --- | --- | --- | --- |
+| `open_url` | `label`、`url` | `tone`（默认 `neutral`） | `type:"url"`、`url→value`；缺省 `type` 视为 `open_url` | http(s)，允许私网地址（应用内跳转） |
+| `copy` | `label`、`value` | `tone` | `value→text`；`value` ≤ 4,000 字 | — |
+| `webhook` | `label`、`url` | `method`、`tone` | `url→value`；`method` 仅 `GET`/`POST`，默认 `POST` | 仅公网 http(s)，严格 SSRF + DNS pinning 校验 |
+
+`label` ≤ 48 字；`label` 为空、URL 非法或 `copy` 内容为空的动作会被静默丢弃；未知 `type` 直接忽略。三种动作在 Web PWA 与 iOS App 详情页均支持。
 
 - **外链跳转**：`{"type": "open_url", "label": "查看原文 ↗", "url": "https://example.com", "tone": "accent"}`
 - **一键复制**：`{"type": "copy", "label": "复制验证码", "value": "839201", "tone": "neutral"}`

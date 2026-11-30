@@ -13,20 +13,20 @@ import urllib.parse
 
 PUSH_SCHEMA_VERSION = 1
 
-VALID_TONES: set[str] = {
-    "accent",
-    "success",
-    "warning",
-    "danger",
-    "indigo",
-    "purple",
-    "teal",
-    "pink",
-    "neutral",
-}
-VALID_LEVELS: set[str] = {"passive", "active", "timeSensitive", "critical"}
-VALID_MODES: set[str] = {"new", "upsert", "patch"}
-VALID_KINDS: set[str] = {"message", "live_card"}
+# 有序枚举：既派生运行时白名单集合，也是契约 JSON 的稳定输出顺序。
+TONE_ORDER: tuple[str, ...] = (
+    "accent", "success", "warning", "danger", "indigo", "purple", "teal", "pink", "neutral",
+)
+LEVEL_ORDER: tuple[str, ...] = ("passive", "active", "timeSensitive", "critical")
+MODE_ORDER: tuple[str, ...] = ("new", "upsert", "patch")
+KIND_ORDER: tuple[str, ...] = ("message", "live_card")
+HTML_MODE_ORDER: tuple[str, ...] = ("inline", "sandbox")
+GALLERY_LAYOUT_ORDER: tuple[str, ...] = ("grid", "hero", "stack")
+
+VALID_TONES: set[str] = set(TONE_ORDER)
+VALID_LEVELS: set[str] = set(LEVEL_ORDER)
+VALID_MODES: set[str] = set(MODE_ORDER)
+VALID_KINDS: set[str] = set(KIND_ORDER)
 VALID_BLOCK_TYPES: tuple[str, ...] = (
     "metrics",
     "progress",
@@ -36,8 +36,8 @@ VALID_BLOCK_TYPES: tuple[str, ...] = (
     "gallery",
     "html",
 )
-VALID_HTML_MODES: set[str] = {"inline", "sandbox"}
-VALID_GALLERY_LAYOUTS: set[str] = {"grid", "hero", "stack"}
+VALID_HTML_MODES: set[str] = set(HTML_MODE_ORDER)
+VALID_GALLERY_LAYOUTS: set[str] = set(GALLERY_LAYOUT_ORDER)
 VALID_ACTION_TYPES: tuple[str, ...] = ("open_url", "copy", "webhook")
 
 LEVEL_TO_URGENCY: dict[str, str] = {
@@ -163,35 +163,238 @@ _SAFE_DISPLAY_VALUES: set[str] = {
     "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
     "table", "table-row", "table-cell", "list-item", "none", "contents",
 }
+# 危险 CSS 片段：既是正则的构造来源，也是 PUSH_SCHEMA_V1.html_whitelist 的契约来源。
+_DANGEROUS_CSS_PATTERNS: tuple[str, ...] = (
+    r"url\s*\(",
+    r"expression\s*\(",
+    r"javascript\s*:",
+    r"vbscript\s*:",
+    r"@import",
+    r"behavior\s*:",
+    r"-moz-binding",
+)
 _DANGEROUS_CSS_RE = re.compile(
-    r"(?:url\s*\(|expression\s*\(|javascript\s*:|vbscript\s*:|@import|behavior\s*:|-moz-binding)",
+    r"(?:" + "|".join(_DANGEROUS_CSS_PATTERNS) + r")",
     re.IGNORECASE,
 )
 # M1: 沙箱 iframe 内禁止一切可用于悬浮遮挡 / 点击劫持 / 视觉欺骗的 CSS 属性。
 # 典型组合：position:fixed/absolute/sticky + inset/top + z-index + opacity +
 # pointer-events 可在卡片上叠一层透明全屏元素劫持点击。连供应商前缀一并剔除。
 # 负向后顾 (?<![-\w]) 确保不误伤 background-position / margin-left 等带前缀属性。
+_SANDBOX_CSS_BANNED_PROPS: tuple[str, ...] = (
+    "position", "inset", "inset-block", "inset-inline", "inset-block-start", "inset-block-end",
+    "inset-inline-start", "inset-inline-end", "z-index", "opacity", "pointer-events",
+    "top", "right", "bottom", "left", "float", "clear", "transform", "transform-origin",
+    "will-change", "filter", "backdrop-filter", "mix-blend-mode", "clip", "clip-path",
+    "mask", "mask-image", "visibility", "content-visibility",
+)
 _SANDBOX_CSS_BANNED_PROP_RE = re.compile(
     r"(?<![-\w])(?:(?:-webkit-|-moz-|-ms-|-o-)?(?:"
-    r"position|inset|inset-block|inset-inline|inset-block-start|inset-block-end|"
-    r"inset-inline-start|inset-inline-end|z-index|opacity|pointer-events|"
-    r"top|right|bottom|left|float|clear|transform|transform-origin|"
-    r"will-change|filter|backdrop-filter|mix-blend-mode|clip|clip-path|"
-    r"mask|mask-image|visibility|content-visibility"
-    r"))\s*:[^;{}]*;?",
+    + "|".join(re.escape(p) for p in _SANDBOX_CSS_BANNED_PROPS)
+    + r"))\s*:[^;{}]*;?",
     re.IGNORECASE,
 )
+
+# ---------------------------------------------------------------------------
+# 契约元数据（与归一化实现同源）
+#
+# 这些常量是 poster.push.v1 的「单一事实来源」：PUSH_SCHEMA_V1、运行时
+# GET /api/v1/schema、落盘 docs/push-schema-v1.json 三者都从这里派生。
+# 新增 / 修改块类型时请先改这里，再按 docs/CONTENT_BLOCKS_GUIDE.md 的 SOP
+# 同步 8 处实现与文档，并跑 npm test / python unittest 的跨端守卫。
+# ---------------------------------------------------------------------------
+
+BLOCK_TYPE_ALIASES: dict[str, str] = {"kv": "metrics"}
+ACTION_TYPE_ALIASES: dict[str, str] = {"url": "open_url"}
+
+# canonical_field -> 实际接受的别名（按块分组）
+BLOCK_FIELD_ALIASES: dict[str, dict[str, list[str]]] = {
+    "metrics": {"items": ["data"]},
+    "progress": {"percent": ["value"]},
+    "bilingual": {"translation": ["zh", "target"], "original": ["en", "source"]},
+    "timeline": {"text": ["message", "desc"]},
+    "markdown": {"text": ["markdown", "content"]},
+    "gallery": {"images": ["urls"], "url": ["src"], "caption": ["alt"]},
+    "html": {"html": ["content"]},
+}
+
+TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
+    "mode": ["update_mode"],
+    "card_key": ["id", "collapse_key", "collapseKey"],
+    "channel": ["group"],
+    "thread": ["topic"],
+    "tone": ["color"],
+    "body": ["content", "markdown"],
+    "copy": ["copy_text"],
+    "auto_copy": ["autoCopy"],
+    "is_archive": ["isArchive"],
+    "schedule_at": ["scheduleAt", "delay"],
+    "devices": ["device_keys", "deviceKeys"],
+    "timeline_append": ["timelineAppend"],
+    "html_mode": ["htmlMode"],
+}
+
+# 顶层简写键：不必写 blocks 数组即可生成对应块（gallery / markdown 只能放进 blocks）。
+TOP_LEVEL_SHORTHANDS: tuple[str, ...] = (
+    "metrics", "progress", "bilingual", "timeline", "html",
+)
+# PATCH /api/v1/cards/<key> 支持的简写覆盖层（gallery / markdown 需整体替换 blocks）。
+PATCH_SHORTHAND_BLOCKS: tuple[str, ...] = (
+    "metrics", "progress", "bilingual", "timeline", "html",
+)
+# lite=1 列表响应保留的预览块（其余 5 种被标记 truncated）。
+LIST_LITE_BLOCKS: tuple[str, ...] = ("metrics", "progress")
+
+ACTIONS_SPEC: dict[str, dict[str, Any]] = {
+    "open_url": {
+        "required": ["type", "label", "url"],
+        "optional": ["tone"],
+        "field_aliases": {"url": ["value"]},
+        "url_policy": "http(s) only; private addresses allowed for in-app navigation",
+        "tone_default": "neutral",
+    },
+    "copy": {
+        "required": ["type", "label", "value"],
+        "optional": ["tone"],
+        "field_aliases": {"value": ["text"]},
+        "max_length": LIMITS["action_copy"],
+        "tone_default": "neutral",
+    },
+    "webhook": {
+        "required": ["type", "label", "url"],
+        "optional": ["method", "tone"],
+        "field_aliases": {"url": ["value"]},
+        "methods": ["GET", "POST"],
+        "default_method": "POST",
+        "url_policy": "public http(s) only; strict SSRF + DNS pinning validation",
+        "tone_default": "neutral",
+    },
+}
+
+# 每种块实际消费的 LIMITS 键，避免规范里只有一张扁平上限表却无法对应到块。
+BLOCK_LIMITS_SPEC: dict[str, dict[str, int]] = {
+    "metrics": {
+        "max_items": LIMITS["max_metrics"], "key": LIMITS["metric_key"],
+        "label": LIMITS["metric_label"], "value": LIMITS["metric_value"],
+        "unit": LIMITS["metric_unit"], "delta": LIMITS["metric_delta"],
+    },
+    "progress": {"percent_min": 0, "percent_max": 100, "label": LIMITS["progress_label"], "status": LIMITS["progress_status"]},
+    "bilingual": {"translation": LIMITS["bilingual_text"], "original": LIMITS["bilingual_text"], "lang": 16},
+    "timeline": {"max_items": LIMITS["max_timeline"], "time": LIMITS["timeline_time"], "title": LIMITS["timeline_title"], "text": LIMITS["timeline_text"]},
+    "markdown": {"text": LIMITS["body"]},
+    "gallery": {"max_images": LIMITS["max_images"], "caption": LIMITS["image_caption"]},
+    "html": {"html": LIMITS["html"]},
+}
+
+ACTION_LIMITS_SPEC: dict[str, int] = {
+    "max_actions": LIMITS["max_actions"],
+    "label": LIMITS["action_label"],
+    "copy_value": LIMITS["action_copy"],
+}
+
+# 每种块在 Web CSS 与 iOS SwiftUI 的落地位置，供跨端同步守卫校验。
+BLOCK_RENDERER_MAP: dict[str, dict[str, str]] = {
+    "metrics": {"web_css_class": "metrics-grid", "ios_view": "MetricsBlockView"},
+    "progress": {"web_css_class": "progress-block", "ios_view": "ProgressBlockView"},
+    "bilingual": {"web_css_class": "bilingual-block", "ios_view": "BilingualBlockView"},
+    "timeline": {"web_css_class": "timeline-block", "ios_view": "TimelineBlockView"},
+    "markdown": {"web_css_class": "md-body", "ios_view": "MarkdownBlockView"},
+    "gallery": {"web_css_class": "gallery-block", "ios_view": "GalleryBlockView"},
+    "html": {"web_css_class": "rich-html-scope", "ios_view": "SafeHTMLBlockView"},
+}
+
+HTML_WHITELIST_SPEC: dict[str, Any] = {
+    "inline_allowed_tags": sorted(_HTML_INLINE_ALLOWED_TAGS),
+    "void_tags": sorted(_HTML_VOID_TAGS),
+    "drop_content_tags": sorted(_HTML_DROP_CONTENT_TAGS),
+    "sandbox_forbidden_tags": sorted(_HTML_SANDBOX_FORBIDDEN_TAGS),
+    "safe_css_properties": sorted(_SAFE_CSS_PROPS),
+    "safe_display_values": sorted(_SAFE_DISPLAY_VALUES),
+    "dangerous_css_patterns": list(_DANGEROUS_CSS_PATTERNS),
+    "sandbox_banned_css_properties": list(_SANDBOX_CSS_BANNED_PROPS),
+    "link_policy": {
+        "rel": "noopener noreferrer",
+        "inline": "http(s) or local /media/<hash>.<ext>",
+        "sandbox": "public https only; private/loopback hosts rejected",
+    },
+    "sandbox_iframe": {
+        "sandbox": "",
+        "allow_scripts": False,
+        "allow_same_origin": False,
+        "allow_popups": False,
+        "scrolling": "fixed height with internal scroll",
+    },
+}
+
+ENDPOINT_CAPABILITIES: dict[str, Any] = {
+    "POST /api/v1/push": {
+        "blocks": list(VALID_BLOCK_TYPES),
+        "top_level_shorthands": list(TOP_LEVEL_SHORTHANDS),
+        "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
+        "notes": "gallery / markdown 只能通过 blocks 数组传入",
+    },
+    "PUT /api/v1/cards/<key>": {
+        "mode": "upsert",
+        "blocks": list(VALID_BLOCK_TYPES),
+        "top_level_shorthands": list(TOP_LEVEL_SHORTHANDS),
+    },
+    "PATCH /api/v1/cards/<key>": {
+        "mode": "patch",
+        "blocks_full_replace": True,
+        "shorthand_overlays": list(PATCH_SHORTHAND_BLOCKS),
+        "incremental": ["metrics (deep merge by key)", "timeline_append (prepend, capped at 30)"],
+        "limitations": [
+            "gallery 与 markdown 没有顶层简写覆盖层，必须整体替换 blocks 数组",
+            "progress / bilingual / timeline / html 的顶层简写是替换或删除整块",
+        ],
+    },
+    "GET /api/app/messages?lite=1": {
+        "kept_blocks": list(LIST_LITE_BLOCKS),
+        "metrics_preview_items": 3,
+        "truncated_flag": True,
+        "limitations": ["其余 5 种块不下发，响应中标记 truncated=true；完整内容请用详情接口"],
+    },
+}
 
 PUSH_SCHEMA_V1: dict[str, Any] = {
     "schema_version": PUSH_SCHEMA_VERSION,
     "spec": "poster.push.v1",
-    "modes": ["new", "upsert", "patch"],
-    "kinds": ["message", "live_card"],
-    "levels": ["passive", "active", "timeSensitive", "critical"],
-    "tones": ["accent", "success", "warning", "danger", "indigo", "purple", "teal", "pink", "neutral"],
+    "modes": list(MODE_ORDER),
+    "kinds": list(KIND_ORDER),
+    "levels": list(LEVEL_ORDER),
+    "level_aliases": dict(sorted(_LEVEL_ALIASES.items())),
+    "level_to_urgency": dict(sorted(LEVEL_TO_URGENCY.items())),
+    "tones": list(TONE_ORDER),
+    "html_modes": list(HTML_MODE_ORDER),
+    "gallery_layouts": list(GALLERY_LAYOUT_ORDER),
     "block_types": list(VALID_BLOCK_TYPES),
+    "block_type_aliases": dict(BLOCK_TYPE_ALIASES),
+    "block_field_aliases": {k: {f: list(v) for f, v in fields.items()} for k, fields in BLOCK_FIELD_ALIASES.items()},
     "action_types": list(VALID_ACTION_TYPES),
-    "limits": LIMITS,
+    "action_type_aliases": dict(ACTION_TYPE_ALIASES),
+    "actions_spec": {k: dict(v) for k, v in ACTIONS_SPEC.items()},
+    "action_limits": dict(ACTION_LIMITS_SPEC),
+    "limits": dict(LIMITS),
+    "block_limits": {k: dict(v) for k, v in BLOCK_LIMITS_SPEC.items()},
+    "html_whitelist": dict(HTML_WHITELIST_SPEC),
+    "top_level_field_aliases": {k: list(v) for k, v in TOP_LEVEL_FIELD_ALIASES.items()},
+    "top_level_shorthands": list(TOP_LEVEL_SHORTHANDS),
+    "format_html_shorthand": {
+        "condition": "format=html and body is non-empty",
+        "effect": "body 被转成 html 块并清空；mode 取 html_mode / htmlMode，默认 inline",
+    },
+    "unknown_block_policy": "drop (后端 normalize_blocks 与两端渲染均静默丢弃)",
+    "normalization": {
+        "entrypoint": "poster.schema.normalize_push_payload",
+        "stages": [
+            "resolve_body_field / 顶层字段别名",
+            "normalize_blocks（未知 type 丢弃、空块丢弃）",
+            "顶层简写键合并进 blocks",
+            "image / images / gallery 图片合并去重",
+            "normalize_actions（非法动作丢弃）",
+            "derive_summary / normalize_meta",
+        ],
+    },
     "bark_aliases": {
         "group": "channel",
         "id": "card_key",
@@ -208,39 +411,110 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
     },
     "blocks_spec": {
         "metrics": {
-            "required": ["type", "items"],
+            "required": ["type"],
+            "requires_any_of": ["items", "data"],
             "item_fields": ["key", "label", "value", "unit", "delta", "tone"],
+            "field_aliases": BLOCK_FIELD_ALIASES["metrics"],
+            "type_aliases": ["kv"],
+            "accepts": ["list[object]", "dict[str, scalar|object]"],
+            "renderers": BLOCK_RENDERER_MAP["metrics"],
+            "limits": BLOCK_LIMITS_SPEC["metrics"],
+            "extras": ["history 顶层字段生成趋势火花线", "PATCH 按 key 深度合并"],
+            "widget_supported": False,
         },
         "progress": {
-            "required": ["type", "percent"],
-            "optional": ["label", "status", "tone"],
+            "required": ["type"],
+            "optional": ["percent", "label", "status", "tone"],
+            "field_aliases": BLOCK_FIELD_ALIASES["progress"],
+            "accepts": ["object", "number"],
+            "renderers": BLOCK_RENDERER_MAP["progress"],
+            "limits": BLOCK_LIMITS_SPEC["progress"],
+            "extras": ["7 种块中唯一进入 Widget / 灵动岛 / Live Activity"],
+            "widget_supported": True,
         },
         "bilingual": {
             "required": ["type"],
+            "requires_any_of_content": ["translation", "original"],
             "fields": ["translation", "original", "lang"],
+            "field_aliases": BLOCK_FIELD_ALIASES["bilingual"],
+            "renderers": BLOCK_RENDERER_MAP["bilingual"],
+            "limits": BLOCK_LIMITS_SPEC["bilingual"],
+            "note": "译文与原文都为空时整块丢弃",
+            "widget_supported": False,
         },
         "timeline": {
             "required": ["type", "items"],
             "item_fields": ["time", "title", "text", "tone"],
+            "field_aliases": BLOCK_FIELD_ALIASES["timeline"],
+            "accepts": ["list[object]", "list[str]", "数字时间戳"],
+            "renderers": BLOCK_RENDERER_MAP["timeline"],
+            "limits": BLOCK_LIMITS_SPEC["timeline"],
+            "extras": ["timeline_append 增量前插", "PATCH 整块替换"],
+            "widget_supported": False,
         },
         "markdown": {
             "required": ["type", "text"],
+            "field_aliases": BLOCK_FIELD_ALIASES["markdown"],
+            "renderers": BLOCK_RENDERER_MAP["markdown"],
+            "limits": BLOCK_LIMITS_SPEC["markdown"],
+            "supports": ["标题", "GFM 表格", "任务清单", "代码块", "分割线", "图片"],
+            "widget_supported": False,
         },
         "gallery": {
-            "required": ["type", "images"],
-            "optional": ["items", "layout"],
-            "layouts": ["grid", "hero", "stack"],
+            "required": ["type"],
+            "requires_any_of": ["images", "items", "urls"],
+            "optional": ["layout"],
+            "layouts": list(GALLERY_LAYOUT_ORDER),
+            "item_fields": ["url", "caption"],
+            "field_aliases": BLOCK_FIELD_ALIASES["gallery"],
+            "renderers": BLOCK_RENDERER_MAP["gallery"],
+            "limits": BLOCK_LIMITS_SPEC["gallery"],
+            "url_policy": "http(s) or local /media/<hash>.<ext>; invalid URLs dropped and de-duplicated",
+            "widget_supported": False,
         },
         "html": {
             "required": ["type", "html"],
             "optional": ["mode"],
-            "modes": ["inline", "sandbox"],
+            "modes": list(HTML_MODE_ORDER),
+            "field_aliases": BLOCK_FIELD_ALIASES["html"],
+            "renderers": BLOCK_RENDERER_MAP["html"],
+            "limits": BLOCK_LIMITS_SPEC["html"],
+            "whitelist_ref": "html_whitelist",
+            "client_difference": "Web 区分 inline / sandbox；iOS 统一 WKWebView 且禁用 JavaScript",
+            "widget_supported": False,
         },
+    },
+    "endpoint_capabilities": ENDPOINT_CAPABILITIES,
+    "clients": {
+        "web_pwa_detail": {
+            "blocks": list(VALID_BLOCK_TYPES),
+            "actions": list(VALID_ACTION_TYPES),
+            "html_modes": list(HTML_MODE_ORDER),
+            "notes": ["灯箱", "Markdown 渲染", "sandbox 空 sandbox iframe + CSP"],
+        },
+        "ios_app_detail": {
+            "blocks": list(VALID_BLOCK_TYPES),
+            "actions": list(VALID_ACTION_TYPES),
+            "html_modes": list(HTML_MODE_ORDER),
+            "notes": ["统一 WKWebView 且禁 JS", "MarkdownUI 缺失时降级 AttributedString", "外链仅 https"],
+        },
+        "web_push": {"blocks": [], "fields": ["title", "body", "icon", "badge", "tag", "image(单张)", "copy", "url"], "max_bytes": 4096},
+        "apns_notification_service": {"blocks": [], "fields": ["title", "body", "icon", "image", "media_urls(<=8)", "copy category", "thread-id", "badge"], "max_bytes": 4096},
+        "widget_live_activity": {"blocks": ["progress"], "fields": ["percent", "status", "summary"], "filter": "pinned && !privacy 的前 20 张实时卡"},
+        "bark_fallback": {"blocks": [], "fields": ["纯文本"], "condition": "level=critical 且已配置 Bark 地址"},
     },
     "media_upload": {
         "endpoint": "/api/v1/media",
         "max_bytes": LIMITS["max_media_bytes"],
         "formats": ["png", "jpeg", "webp", "gif"],
+        "url_pattern": "/media/<sha256>.<ext>",
+    },
+    "versioning": {
+        "current": PUSH_SCHEMA_VERSION,
+        "endpoint": "GET /api/v1/schema",
+        "artifact": "docs/push-schema-v1.json",
+        "regenerate": "python tools/export_push_schema.py",
+        "policy": "v1 内只做向后兼容的追加；字段语义变更 / 删除块类型必须升版本并更换 spec 名",
     },
 }
 
