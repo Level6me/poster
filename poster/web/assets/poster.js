@@ -39,7 +39,6 @@
     sse: null,
     sseRetryMs: 1200,
     sseTimer: null,
-    sseConnectedOnce: false,
     swListenerBound: false,
     builderInitialized: false,
     searchTimer: null,
@@ -106,14 +105,95 @@
     return state.channels.find((c) => c.id === cid) || { id: cid || 'default', name: cid || '综合', icon: '📌', color: 'accent' };
   }
 
-  function safeUrl(raw) {
-    const s = String(raw || '').trim();
+  // ---------- Pure, dependency-free helpers (also exercised by node:test) ----------
+  // 稳定序列化：对象键排序后递归，保证同一逻辑数据在不同键序下得到同一字符串。
+  function stableStringify(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value === undefined ? null : value);
+    if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  }
+
+  // 同步纯 JS 哈希（FNV-1a 变体 + xorshift 扩散），不依赖 crypto.subtle / 第三方库。
+  function fnvHashHex(str) {
+    const s = String(str == null ? '' : str);
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c + (h1 >>> 13)), 0x85ebca6b) >>> 0;
+    }
+    let x = (h1 ^ h2) >>> 0 || 0x6d2b79f5;
+    let out = '';
+    // 16 字节 -> 32 个 hex 字符，与服务端 idem-<sha256[:32]> 同形。
+    for (let i = 0; i < 16; i++) {
+      x ^= x << 13; x >>>= 0;
+      x ^= x >>> 17;
+      x ^= x << 5; x >>>= 0;
+      out += (x & 0xff).toString(16).padStart(2, '0');
+    }
+    return out;
+  }
+
+  // H1 客户端契约镜像：从 source + 规范化 payload 生成稳定的 idem-<hex> 幂等键。
+  // 与服务端「对 Idempotency-Key 取 sha256 摘要」同构——绝不把原始输入写进业务。
+  function deriveIdempotencyCardKey(source, payload) {
+    const canonical = stableStringify(payload == null ? {} : payload);
+    return `idem-${fnvHashHex(`${String(source || '')}\n${canonical}`).slice(0, 32)}`;
+  }
+
+  // URL 白名单（纯函数）：仅 http/https，默认拦截本机/私网字面量；opts.base 让
+  // Node 测试无需 window 也能解析相对 URL，opts.allowPrivate=true 放行私网。
+  function safeHttpUrl(raw, opts) {
+    const s = String(raw == null ? '' : raw).trim();
     if (!s) return '';
-    try {
-      const u = new URL(s, window.location.origin);
-      if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
-    } catch (_) {}
-    return '';
+    const base = (opts && opts.base) || 'https://poster.invalid';
+    let u;
+    try { u = new URL(s, base); } catch (_) { return ''; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const h = (u.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return '';
+    if (!(opts && opts.allowPrivate)) {
+      if (h === 'localhost' || h === '::1' || h === '0.0.0.0' || h === '::' ||
+          h.endsWith('.local') || h.endsWith('.internal')) return '';
+      if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)) return '';
+      const m = h.match(/^172\.(\d+)\./);
+      if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return '';
+    }
+    return u.href;
+  }
+
+  function safeUrl(raw) {
+    return safeHttpUrl(raw, {
+      base: (typeof window !== 'undefined' && window.location) ? window.location.origin : undefined,
+      allowPrivate: true,
+    });
+  }
+
+  // Stable, non-secret browser identifier used by the device-registration contract.
+  // It lets the server recognise the same browser when a push subscription is
+  // re-bound (e.g. a new APNs/Web Push token), without ever acting as a key.
+  const DEVICE_ID_KEY = 'poster_device_id_v1';
+
+  function randomHex(bytesLen) {
+    const bytes = new Uint8Array(bytesLen);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function getOrCreateDeviceId() {
+    let id = '';
+    try { id = localStorage.getItem(DEVICE_ID_KEY) || ''; } catch (_) {}
+    if (!/^[0-9a-f]{16,64}$/i.test(id)) {
+      id = randomHex(16);
+      try { localStorage.setItem(DEVICE_ID_KEY, id); } catch (_) {}
+    }
+    return id;
   }
 
   const _precachedMedia = new Set();
@@ -689,15 +769,22 @@
     }
   }
 
+  // M1: 沙箱 HTML 采用完全受限的空 sandbox —— 无 allow-scripts、无 allow-popups、
+  // 无 allow-same-origin、无 postMessage 桥。脚本能力被彻底移除，因此不再依赖
+  // nonce/CSP 继承来隔离脚本，也不会留下可覆盖点击的桥接脚本。高度改为固定值 +
+  // iframe 内部滚动（见 .rich-html-frame），不再动态撑高。
   function buildSandboxHtmlNode(htmlStr) {
     const wrap = document.createElement('div');
     wrap.className = 'rich-html-sandbox-wrap';
     const iframe = document.createElement('iframe');
     iframe.className = 'rich-html-frame';
-    // No allow-scripts: script execution is strictly blocked by both sandbox & inner CSP
-    iframe.setAttribute('sandbox', 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+    // 空字符串 = 启用全部沙箱限制：唯一(不透明)来源、禁脚本、禁弹窗、禁表单、
+    // 禁顶层导航。任何 allow-* 都不授予。
+    iframe.setAttribute('sandbox', '');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
     iframe.setAttribute('loading', 'lazy');
+    // 固定高度下由 iframe 自身滚动内容（脚本被禁用，无法再 postMessage 撑高）。
+    iframe.setAttribute('scrolling', 'yes');
 
     const rootStyle = getComputedStyle(document.documentElement);
     const textCol = rootStyle.getPropertyValue('--text').trim() || '#111827';
@@ -706,30 +793,11 @@
     const borderCol = rootStyle.getPropertyValue('--border-subtle').trim() || 'rgba(128,128,128,0.2)';
     const bgCol = rootStyle.getPropertyValue('--card').trim() || 'transparent';
 
-    const docHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; img-src https: http: data: 'self'; style-src 'unsafe-inline';"><base target="_blank"><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:${textCol};font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;font-size:14.5px;line-height:1.65;word-break:break-word}img{max-width:100%;height:auto;border-radius:10px;display:block}a{color:${accentCol};text-decoration:none}table{width:100%;border-collapse:collapse}th,td{border:1px solid ${borderCol};padding:6px 8px;text-align:left}blockquote{margin:8px 0;padding:6px 12px;border-left:3px solid ${accentCol};color:${secCol}}hr{border:none;border-top:1px solid ${borderCol};margin:12px 0}:root{--text:${textCol};--text-sec:${secCol};--accent:${accentCol};--border:${borderCol};--card:${bgCol}}</style></head><body>${String(htmlStr || '')}</body></html>`;
+    // 内层 CSP 不放行任何脚本（无 nonce / 无 script-src）；default-src 'none'
+    // 已阻断脚本、连接、嵌套等，仅按需放行图片与内联样式。
+    const csp = "default-src 'none'; img-src https: http: data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';";
+    const docHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;background:transparent;color:${textCol};font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC',sans-serif;font-size:14.5px;line-height:1.65;word-break:break-word}img{max-width:100%;height:auto;border-radius:10px;display:block}a{color:${accentCol};text-decoration:none}table{width:100%;border-collapse:collapse}th,td{border:1px solid ${borderCol};padding:6px 8px;text-align:left}blockquote{margin:8px 0;padding:6px 12px;border-left:3px solid ${accentCol};color:${secCol}}hr{border:none;border-top:1px solid ${borderCol};margin:12px 0}:root{--text:${textCol};--text-sec:${secCol};--accent:${accentCol};--border:${borderCol};--card:${bgCol}}</style></head><body>${String(htmlStr || '')}</body></html>`;
     iframe.srcdoc = docHtml;
-    const syncHeight = () => {
-      try {
-        const doc = iframe.contentDocument;
-        if (!doc || !doc.body) return;
-        const h = Math.max(doc.body.scrollHeight, doc.documentElement ? doc.documentElement.scrollHeight : 0);
-        if (h > 0) iframe.style.height = `${Math.min(h + 12, 4800)}px`;
-        doc.querySelectorAll('img').forEach((im) => {
-          if (im.dataset.lbBound) return;
-          im.dataset.lbBound = '1';
-          im.style.cursor = 'zoom-in';
-          im.addEventListener('load', syncHeight, { once: true });
-          im.addEventListener('click', () => {
-            const s = im.getAttribute('src');
-            if (s) openImageLightbox(s);
-          });
-        });
-      } catch (_) {}
-    };
-    iframe.addEventListener('load', () => {
-      syncHeight();
-      setTimeout(syncHeight, 180);
-    });
     wrap.appendChild(iframe);
     return wrap;
   }
@@ -1744,7 +1812,34 @@
     return card;
   }
 
-  function renderInboxList(appendOnly = false) {
+  // Keyed DOM diff: unchanged cards keep their nodes (and their listeners),
+  // only changed/new items are built. New nodes are batched in a fragment.
+  let _inboxNodes = new Map();
+
+  // M3: 用 JSON.stringify 编码，避免字段内含 "|" 时的键碰撞；并纳入所有参与
+  // 渲染的字段，任何内容变化都会改变 key -> 重建节点（连带刷新事件闭包），
+  // 从根上消除复用旧节点导致的陈旧闭包问题。
+  function inboxItemKey(item, isThreadMode) {
+    if (isThreadMode && item && item.is_thread) {
+      const l = item.latest || {};
+      return JSON.stringify([
+        't', item.channel || '', item.thread || '', item.count || 0, item.unread || 0,
+        item.updated_at || 0, l.id || '', l.title || '', l.summary || '', l.body || '',
+        l.updated_at || 0, l.is_read ? 1 : 0, l.image || '', l.blocks || [],
+      ]);
+    }
+    const m = (isThreadMode && item && item.latest) || item || {};
+    return JSON.stringify([
+      'm', m.id, m.card_key || '', m.is_read ? 1 : 0, m.kind || '',
+      m.starred ? 1 : 0, m.pinned ? 1 : 0, m.revision || 0,
+      m.title || '', m.subtitle || '', m.summary || '', m.body || '',
+      m.updated_at || 0, m.created_at || 0, m.level || '', m.channel || '',
+      m.thread || '', m.copy || '', m.image || '', m.icon || '',
+      m.auto_copy ? 1 : 0, m.blocks || [], m.tags || [], m.history || {},
+    ]);
+  }
+
+  function renderInboxList() {
     const list = $('inbox-list');
     const empty = $('inbox-empty');
     const pag = $('inbox-pagination');
@@ -1756,29 +1851,45 @@
 
     if (activeItems.length === 0) {
       list.textContent = '';
+      _inboxNodes = new Map();
       empty.hidden = false;
       if (pag) pag.textContent = '';
       return;
     }
     empty.hidden = true;
 
-    if (!appendOnly) {
-      list.textContent = '';
+    const available = new Map(_inboxNodes);
+    const desiredNodes = [];
+    const desiredKeys = [];
+    for (const item of activeItems) {
+      const key = inboxItemKey(item, isServerThreadMode);
+      let node = available.get(key);
+      if (node) {
+        available.delete(key);
+      } else {
+        node = isServerThreadMode
+          ? (item.is_thread && (item.count > 1 || item.thread)
+            ? buildThreadGroupCard(item)
+            : buildMessageCard(item.latest))
+          : buildMessageCard(item);
+      }
+      desiredKeys.push(key);
+      desiredNodes.push(node);
     }
 
-    const startIdx = appendOnly ? list.children.length : 0;
-    for (let idx = startIdx; idx < activeItems.length; idx++) {
-      const item = activeItems[idx];
-      if (isServerThreadMode) {
-        if (item.is_thread && (item.count > 1 || item.thread)) {
-          list.appendChild(buildThreadGroupCard(item));
-        } else if (item.latest) {
-          list.appendChild(buildMessageCard(item.latest));
-        }
-      } else {
-        list.appendChild(buildMessageCard(item));
-      }
+    const frag = document.createDocumentFragment();
+    for (const node of desiredNodes) {
+      if (!node.parentNode) frag.appendChild(node);
     }
+    if (frag.childNodes.length) list.appendChild(frag);
+    for (let i = 0; i < desiredNodes.length; i++) {
+      const want = desiredNodes[i];
+      if (list.children[i] !== want) list.insertBefore(want, list.children[i] || null);
+    }
+    while (list.children.length > desiredNodes.length) {
+      list.removeChild(list.lastChild);
+    }
+    _inboxNodes = new Map(desiredKeys.map((key, idx) => [key, desiredNodes[idx]]));
 
     if (pag) {
       pag.textContent = '';
@@ -2277,6 +2388,7 @@
         body: {
           name: devName,
           platform: meta.platform,
+          device_id: getOrCreateDeviceId(),
           subscription: sub.toJSON(),
         },
       });
@@ -2351,7 +2463,7 @@
           const res = await apiFetch(`/api/app/devices/${encodeURIComponent(dev.id)}/test`, { method: 'POST', body: {} });
           if (res.sent > 0) toast('测试通知已发送至推送网关', 'success');
           else toast(`发送未成功 (failed=${res.failed})`, 'warning');
-          refreshBootstrap();
+          refreshBootstrap().catch(() => {});
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -2368,7 +2480,7 @@
             body: { muted: !dev.muted },
           });
           toast(dev.muted ? '已恢复通知' : '设备已静音', 'info');
-          refreshBootstrap();
+          refreshBootstrap().catch(() => {});
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -2382,7 +2494,7 @@
         try {
           await apiFetch(`/api/app/devices/${encodeURIComponent(dev.id)}`, { method: 'DELETE' });
           toast('设备已移除', 'success');
-          refreshBootstrap();
+          refreshBootstrap().catch(() => {});
         } catch (err) {
           toast(err.message, 'error');
         }
@@ -2437,7 +2549,7 @@
             try {
               await apiFetch(`/api/app/keys/${k.id}`, { method: 'DELETE' });
               toast('密钥已删除', 'success');
-              refreshBootstrap();
+              refreshBootstrap().catch(() => {});
             } catch (err) {
               toast(err.message, 'error');
             }
@@ -2447,6 +2559,22 @@
         row.append(main, acts);
         list.appendChild(row);
       });
+      // Bark 式信箱隔离：网页端未登录管理密码时只看默认信箱，明确提示避免误解。
+      if (state.mailbox && !state.mailbox.is_admin) {
+        const note = document.createElement('div');
+        note.className = 'row-item';
+        const noteMain = document.createElement('div');
+        noteMain.className = 'row-item-main';
+        const noteTitle = document.createElement('div');
+        noteTitle.className = 'row-item-title';
+        noteTitle.textContent = '默认信箱视图';
+        const noteSub = document.createElement('div');
+        noteSub.className = 'row-item-sub';
+        noteSub.textContent = '当前只显示本信箱的消息与密钥；每台设备注册后拥有独立空收件箱。登录管理密码后可在网页端查看全部信箱。';
+        noteMain.append(noteTitle, noteSub);
+        note.appendChild(noteMain);
+        list.appendChild(note);
+      }
     }
 
     if ($('sys-vapid-pub')) $('sys-vapid-pub').value = state.vapidPublicKey || '';
@@ -2697,10 +2825,50 @@
   }
 
   // ---------- Instant Launch Snapshot Cache (Async IndexedDB + lightweight fallback) ----------
-  const SNAPSHOT_KEY = 'poster_boot_snapshot_v1';
+  // Snapshots are namespaced by mailbox so switching accounts never paints another
+  // mailbox's cached content. The global app-shell cache in the SW is intentionally
+  // left untouched so the PWA stays available offline.
+  const SNAPSHOT_PREFIX = 'poster_boot_snapshot_v1';
+  const NS_KEY = 'poster_mailbox_ns_v1';
   const IDB_NAME = 'poster_client_db';
   const IDB_STORE = 'snapshots';
   let _idbPromise = null;
+  let _mailboxNs = null;
+  let _mailboxGeneration = 0;
+  // M2: 快照「清空 -> 写入」串行队列。清空会删除全部快照键，任何写入都必须
+  // 排在它之后，避免旧信箱数据写入新命名空间或被后续删除误伤。
+  let _snapshotOpQueue = Promise.resolve();
+
+  function nsFromMailbox(mb) {
+    if (!mb) return 'public';
+    if (mb.is_admin) return 'admin';
+    if (mb.owner_key_id !== undefined && mb.owner_key_id !== null) return `k${mb.owner_key_id}`;
+    return 'public';
+  }
+
+  // 纯函数：按信箱命名空间生成快照键，供 node:test 直接验证分键隔离。
+  function buildSnapshotKey(prefix, ns) {
+    return `${prefix}::${ns || 'public'}`;
+  }
+
+  function nsFromHint() {
+    try { return localStorage.getItem(NS_KEY) || 'public'; } catch (_) { return 'public'; }
+  }
+
+  function currentMailboxNs() {
+    if (_mailboxNs) return _mailboxNs;
+    _mailboxNs = state.mailbox ? nsFromMailbox(state.mailbox) : nsFromHint();
+    return _mailboxNs;
+  }
+
+  function snapshotKey(ns) {
+    return buildSnapshotKey(SNAPSHOT_PREFIX, ns || currentMailboxNs());
+  }
+
+  function setMailboxNs(ns) {
+    _mailboxNs = ns || 'public';
+    try { localStorage.setItem(NS_KEY, _mailboxNs); } catch (_) {}
+  }
 
   function openPosterIdb() {
     if (_idbPromise) return _idbPromise;
@@ -2723,13 +2891,13 @@
     return _idbPromise;
   }
 
-  async function idbGetSnapshot() {
+  async function idbGetSnapshot(ns) {
     const db = await openPosterIdb();
     if (!db) return null;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_STORE, 'readonly');
-        const req = tx.objectStore(IDB_STORE).get(SNAPSHOT_KEY);
+        const req = tx.objectStore(IDB_STORE).get(snapshotKey(ns));
         req.onsuccess = () => resolve(req.result || null);
         req.onerror = () => resolve(null);
       } catch (_) {
@@ -2738,30 +2906,137 @@
     });
   }
 
-  async function idbSetSnapshot(snap) {
+  async function idbSetSnapshot(snap, ns, gen) {
+    // M2: 取号并等待此前排队的清空完成，且写入前复核 generation，避免旧信箱
+    // 的异步结果写进新命名空间。
+    const ticket = _snapshotOpQueue;
     const db = await openPosterIdb();
+    await ticket.catch(() => {});
+    if (gen !== undefined && gen !== _mailboxGeneration) return;
     if (!db) return;
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(snap, SNAPSHOT_KEY);
+      tx.objectStore(IDB_STORE).put(snap, snapshotKey(ns));
     } catch (_) {}
   }
 
-  async function idbClearSnapshot() {
+  async function idbClearAllSnapshots() {
     const db = await openPosterIdb();
     if (!db) return;
-    try {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).delete(SNAPSHOT_KEY);
-    } catch (_) {}
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        const prefix = `${SNAPSHOT_PREFIX}::`;
+        if (typeof store.getAllKeys === 'function') {
+          const req = store.getAllKeys();
+          req.onsuccess = () => {
+            (req.result || []).forEach((k) => {
+              // Include the pre-namespace key so old cross-mailbox snapshots go away.
+              if (typeof k === 'string' && (k === SNAPSHOT_PREFIX || k.indexOf(prefix) === 0)) {
+                store.delete(k);
+              }
+            });
+          };
+        } else {
+          const cur = store.openCursor();
+          cur.onsuccess = () => {
+            const c = cur.result;
+            if (!c) return;
+            if (typeof c.key === 'string' && c.key.indexOf(prefix) === 0) c.delete();
+            c.continue();
+          };
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
   }
 
+  // Drop every cached snapshot, not just the active namespace: on logout or
+  // mailbox switch we must not leave a stale namespace behind for the next user.
+  // M2: 把 IDB 清空排进串行队列并返回其 Promise；写入方取号等待，确保「删除
+  // 完成后才允许新写入」，不会与清空互相覆盖。
   function clearBootSnapshot() {
-    try { localStorage.removeItem(SNAPSHOT_KEY); } catch (_) {}
-    idbClearSnapshot();
+    try {
+      const doomed = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.indexOf(`${SNAPSHOT_PREFIX}::`) === 0) doomed.push(k);
+      }
+      doomed.forEach((k) => localStorage.removeItem(k));
+      localStorage.removeItem(SNAPSHOT_PREFIX);
+      localStorage.removeItem(NS_KEY);
+    } catch (_) {}
+    _snapshotOpQueue = _snapshotOpQueue
+      .catch(() => {})
+      .then(() => idbClearAllSnapshots())
+      .catch(() => {});
+    return _snapshotOpQueue;
+  }
+
+  // The SW owns the media cache; ask it to purge, and also clean up directly in
+  // case no worker is controlling the page. The shell cache is never touched.
+  function purgeMailboxMediaCache() {
+    const swCtrl = navigator.serviceWorker && navigator.serviceWorker.controller;
+    if (swCtrl) {
+      try { swCtrl.postMessage({ type: 'PURGE_MEDIA_CACHE' }); } catch (_) {}
+    }
+    if (typeof window.caches !== 'undefined' && window.caches.delete) {
+      window.caches
+        .keys()
+        .then((keys) => Promise.all(
+          (keys || [])
+            .filter((k) => k.indexOf('poster-media-') === 0)
+            .map((k) => window.caches.delete(k))
+        ))
+        .catch(() => {});
+    }
+    _precachedMedia.clear();
+  }
+
+  function clearMailboxScopedState() {
+    // M2: 一次性作废所有在途请求与快照 hydration，避免旧信箱数据回填。
+    _mailboxGeneration += 1;
+    // 递增序号使 loadMessages / loadMoreMessages 的响应 seq 检查立即失效。
+    state.msgReqSeq += 1;
+    if (state.msgAbort) {
+      try { state.msgAbort.abort(); } catch (_) {}
+      state.msgAbort = null;
+    }
+    clearBootSnapshot();
+    purgeMailboxMediaCache();
+    invalidateMsgCache();
+    state.allMessagesCache = [];
+    state.messages = [];
+    state.threadGroups = [];
+    state.totalMessages = 0;
+    state.liveCards = [];
+    state.lastSyncAt = 0;
+  }
+
+  // Called on every bootstrap. When the server reports a different mailbox than
+  // the one whose snapshot we hydrated from, discard all mailbox-scoped data.
+  function syncMailboxNamespace() {
+    const next = nsFromMailbox(state.mailbox);
+    const prev = _mailboxNs || nsFromHint();
+    if (next === prev) {
+      setMailboxNs(next);
+      return false;
+    }
+    clearMailboxScopedState();
+    setMailboxNs(next);
+    return true;
   }
 
   function saveBootSnapshot() {
+    // M2: 捕获 generation；异步写入与 localStorage 都复核，避免旧信箱数据
+    // 落到新命名空间。
+    const gen = _mailboxGeneration;
+    if (gen !== _mailboxGeneration) return;
     const safeMessages = (state.messages || []).slice(0, 25).map((m) => (
       m.privacy ? Object.assign({}, m, { body: '', summary: '私密消息', copy: '', blocks: [] }) : m
     ));
@@ -2773,10 +3048,12 @@
       totalMessages: state.totalMessages,
       liveCards: state.liveCards,
     };
-    idbSetSnapshot(snap);
+    const ns = currentMailboxNs();
+    idbSetSnapshot(snap, ns, gen);
     // Keep a tiny metadata-only shell in localStorage for synchronous 0ms channel bar paint, then drop old heavy blobs
     try {
-      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({
+      if (gen !== _mailboxGeneration) return;
+      localStorage.setItem(snapshotKey(ns), JSON.stringify({
         ts: snap.ts,
         unread: snap.unread,
         channels: snap.channels,
@@ -2805,11 +3082,14 @@
   }
 
   function hydrateFromBootSnapshot() {
+    const ns = currentMailboxNs();
+    const gen = _mailboxGeneration;
     try {
-      const raw = localStorage.getItem(SNAPSHOT_KEY);
+      const raw = localStorage.getItem(snapshotKey(ns));
       if (raw) applySnapshotObject(JSON.parse(raw));
     } catch (_) {}
-    idbGetSnapshot().then((snap) => {
+    idbGetSnapshot(ns).then((snap) => {
+      if (gen !== _mailboxGeneration) return;
       if (snap && state.lastSyncAt === 0) {
         applySnapshotObject(snap);
       }
@@ -2843,12 +3123,9 @@
   }
 
   function openLoginModal() {
-    clearBootSnapshot();
-    invalidateMsgCache();
-    state.allMessagesCache = [];
-    state.messages = [];
-    state.totalMessages = 0;
-    state.liveCards = [];
+    // Login / logout / 401 all cross a mailbox boundary: purge mailbox-scoped
+    // snapshots and media, but keep the shell cache for offline availability.
+    clearMailboxScopedState();
     renderInboxList();
     renderLiveCardsPage(null, null);
     if (state.sseTimer) {
@@ -2883,6 +3160,10 @@
 
   // ---------- Data Loading ----------
   function applyBootstrapData(data, includeFeed = false) {
+    state.mailbox = data.mailbox || null;
+    // A different mailbox means any hydrated snapshot/media belongs to the
+    // previous account; drop it before applying fresh data.
+    syncMailboxNamespace();
     state.vapidPublicKey = data.vapid_public_key || '';
     state.channels = data.channels || [];
     state.devices = data.devices || [];
@@ -2924,17 +3205,22 @@
     return false;
   }
 
-  async function refreshBootstrap(includeFeed = false) {
+  async function refreshBootstrap(includeFeed = false, expectedGen) {
+    // M2: 捕获 generation；网络返回后复核，旧信箱响应绝不写入新命名空间。
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
     const url = includeFeed
       ? `/api/app/bootstrap?include_feed=1&limit=${state.pageSize}`
       : '/api/app/bootstrap';
     const data = await apiFetch(url);
+    if (gen !== _mailboxGeneration) return;
     applyBootstrapData(data, includeFeed);
   }
 
-  async function refreshChannelsQuiet() {
+  async function refreshChannelsQuiet(expectedGen) {
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
     try {
       const res = await apiFetch('/api/app/channels');
+      if (gen !== _mailboxGeneration) return;
       state.channels = res.items || [];
       renderChannelCapsules();
       populateChannelSelects();
@@ -2942,7 +3228,10 @@
     } catch (_) {}
   }
 
-  async function loadMessages() {
+  async function loadMessages(expectedGen) {
+    // M2: 统一捕获 generation，所有异步提交点都复核。
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
+    if (gen !== _mailboxGeneration) return;
     state.page = 1;
     state.loadingMore = false;
     const isThreadMode = state.threadView && !state.thread;
@@ -2996,7 +3285,7 @@
     const endpoint = isThreadMode ? `/api/app/threads?${qs.toString()}` : `/api/app/messages?${qs.toString()}`;
     try {
       const res = await apiFetch(endpoint, ctrl ? { signal: ctrl.signal } : {});
-      if (seq !== state.msgReqSeq) return;
+      if (seq !== state.msgReqSeq || gen !== _mailboxGeneration) return;
       state.lastSyncAt = Date.now();
       const items = res.items || [];
       const total = res.total || 0;
@@ -3012,12 +3301,15 @@
       if (isDefaultUnfiltered) saveBootSnapshot();
     } catch (err) {
       if (err && err.name === 'AbortError') return;
-      if (seq !== state.msgReqSeq) return;
-      throw err;
+      if (seq !== state.msgReqSeq || gen !== _mailboxGeneration) return;
+      // M4: 内部兜底，不再向上抛出；裸调用不会产生未捕获的 Promise rejection。
+      console.warn('loadMessages failed:', err && err.message ? err.message : err);
     }
   }
 
-  async function loadMoreMessages() {
+  async function loadMoreMessages(expectedGen) {
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
+    if (gen !== _mailboxGeneration) return;
     if (state.loadingMore || !state.hasMore) return;
     const isThreadMode = state.threadView && !state.thread;
     const curList = isThreadMode ? state.threadGroups : state.messages;
@@ -3025,7 +3317,7 @@
     if (nextOffset >= state.totalMessages) return;
 
     state.loadingMore = true;
-    renderInboxList(true);
+    renderInboxList();
     const seq = state.msgReqSeq;
 
     const qs = new URLSearchParams();
@@ -3042,7 +3334,7 @@
     const endpoint = isThreadMode ? `/api/app/threads?${qs.toString()}` : `/api/app/messages?${qs.toString()}`;
     try {
       const res = await apiFetch(endpoint);
-      if (seq !== state.msgReqSeq) return;
+      if (seq !== state.msgReqSeq || gen !== _mailboxGeneration) return;
       const incoming = res.items || [];
       state.totalMessages = res.total || state.totalMessages;
       if (isThreadMode) {
@@ -3052,17 +3344,70 @@
         incoming.forEach((m) => { if (!seen.has(m.id)) state.messages.push(m); });
       }
     } catch (err) {
+      if (gen !== _mailboxGeneration) return;
       toast(err.message, 'error');
     } finally {
-      state.loadingMore = false;
-      renderInboxList();
+      if (gen === _mailboxGeneration) {
+        state.loadingMore = false;
+        renderInboxList();
+      }
     }
   }
 
-  async function loadLiveCards() {
-    const res = await apiFetch('/api/app/cards');
-    state.liveCards = res.items || [];
-    renderLiveCardsPage(null, null);
+  async function loadLiveCards(expectedGen) {
+    // M2/M4: 捕获 generation + 内部 .catch 兜底，裸调用安全。
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
+    try {
+      const res = await apiFetch('/api/app/cards');
+      if (gen !== _mailboxGeneration) return;
+      state.liveCards = res.items || [];
+      renderLiveCardsPage(null, null);
+    } catch (err) {
+      console.warn('loadLiveCards failed:', err && err.message ? err.message : err);
+    }
+  }
+
+  // M6: 断线补拉不整体回退到第一页。按已加载数量取 limit，把服务端最新列表
+  // 与本地已加载的更旧页合并，从而在补拉后仍保留用户翻到的分页深度。
+  async function resyncMessages(expectedGen) {
+    const gen = expectedGen === undefined ? _mailboxGeneration : expectedGen;
+    if (gen !== _mailboxGeneration) return;
+    const isThreadMode = state.threadView && !state.thread;
+    if (isThreadMode) {
+      // 话题分组由服务端计算，保持常规刷新即可。
+      await loadMessages(gen);
+      return;
+    }
+    const limit = Math.max(state.pageSize, (state.messages || []).length);
+    const qs = new URLSearchParams();
+    if (state.channel) qs.set('channel', state.channel);
+    if (state.thread) qs.set('thread', state.thread);
+    if (state.tag) qs.set('tag', state.tag);
+    if (state.query) qs.set('q', state.query);
+    if (state.unreadOnly) qs.set('unread', '1');
+    if (state.starredOnly) qs.set('starred', '1');
+    qs.set('lite', '1');
+    qs.set('limit', String(limit));
+    qs.set('offset', '0');
+    try {
+      const res = await apiFetch(`/api/app/messages?${qs.toString()}`);
+      if (gen !== _mailboxGeneration) return;
+      const incoming = res.items || [];
+      const byId = new Map();
+      incoming.forEach((m) => byId.set(m.id, m));
+      // 仅当服务端返回满页时才保留本地未覆盖的更旧页，避免把已删除消息复活。
+      if (incoming.length >= limit) {
+        (state.messages || []).forEach((m) => { if (!byId.has(m.id)) byId.set(m.id, m); });
+      }
+      state.messages = [...byId.values()];
+      state.totalMessages = res.total || state.messages.length;
+      state.allMessagesCache = state.messages.slice();
+      state.lastSyncAt = Date.now();
+      renderInboxList();
+      saveBootSnapshot();
+    } catch (err) {
+      console.warn('resyncMessages failed:', err && err.message ? err.message : err);
+    }
   }
 
   // ---------- SSE Live Stream ----------
@@ -3117,18 +3462,24 @@
     es.addEventListener('connected', (ev) => {
       state.sseRetryMs = 1200;
       setSseUi('live', '实时');
+      // M6: 只相信服务端 d.resync，不再因「曾经连过」而在每次重连都全量补拉。
+      let needsResync = false;
       try {
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
+        // 服务端根据 Last-Event-ID 判断这是断线重连，显式要求补拉。
+        if (d.resync === true) needsResync = true;
       } catch (err) {
         console.warn('SSE connected parse error:', err);
       }
-      if (state.sseConnectedOnce) {
-        loadMessages().catch(() => {});
-        loadLiveCards().catch(() => {});
-        refreshChannelsQuiet();
+      if (needsResync) {
+        // M2: SSE 补拉统一捕获/复核 generation，避免旧信箱响应回填新命名空间。
+        const gen = _mailboxGeneration;
+        invalidateMsgCache();
+        resyncMessages(gen).catch(() => {});
+        loadLiveCards(gen).catch(() => {});
+        refreshChannelsQuiet(gen);
       }
-      state.sseConnectedOnce = true;
     });
 
     es.addEventListener('message_new', (ev) => {
@@ -3240,7 +3591,8 @@
         const d = JSON.parse(ev.data || '{}');
         if (typeof d.unread === 'number') syncAppBadge(d.unread);
         const gotChannels = applyChannelsFromSse(d);
-        loadMessages();
+        // M4: 裸调用补上 .catch，杜绝未处理的 rejection。
+        loadMessages().catch(() => {});
         if (!gotChannels) refreshChannelsQuiet();
       } catch (err) {
         console.warn('SSE badge_sync error:', err);
@@ -3552,7 +3904,7 @@
         await apiFetch('/api/app/keys', { method: 'POST', body: { name, channel_scope: scope } });
         $('key-name-input').value = '';
         toast('新密钥已生成', 'success');
-        refreshBootstrap();
+        refreshBootstrap().catch(() => {});
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -3825,17 +4177,18 @@
     document.addEventListener('visibilitychange', healRealtimeOnResume);
     window.addEventListener('online', healRealtimeOnResume);
 
-    // Prevent iOS Safari pinch zoom gestures inside PWA (except inside zoomable lightbox)
+    // Native pinch zoom is allowed across the PWA. Only the lightbox, which has
+    // its own pinch/pan implementation, suppresses the iOS gesture event.
     document.addEventListener('gesturestart', (e) => {
-      if (e.target && e.target.closest && e.target.closest('#lightbox-modal')) return;
-      e.preventDefault();
+      if (e.target && e.target.closest && e.target.closest('#lightbox-modal')) {
+        e.preventDefault();
+      }
     }, { passive: false });
   }
 
   // ---------- Boot ----------
   async function bootAuthenticated() {
     await refreshBootstrap(true);
-    state.sseConnectedOnce = false;
     connectSSE();
     initServiceWorkerAndPush();
     if (navigator.storage && typeof navigator.storage.persist === 'function') {
@@ -3868,5 +4221,42 @@
     }
   }
 
-  document.addEventListener('DOMContentLoaded', boot);
+  // M4: 全局未处理 Promise rejection 兜底 + 节流 toast，避免静默失败刷屏。
+  // 关键网络函数已在内部 .catch 兜底，这里是最后一道防线。
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    let _lastRejectionToast = 0;
+    window.addEventListener('unhandledrejection', (event) => {
+      const reason = event && event.reason;
+      const msg = reason && reason.message ? reason.message : String(reason || '未知错误');
+      console.warn('unhandledrejection:', reason);
+      const now = Date.now();
+      if (now - _lastRejectionToast > 8000) {
+        _lastRejectionToast = now;
+        toast(`网络请求异常：${msg}`, 'error');
+      }
+    });
+  }
+
+  // 纯逻辑函数导出：供 Node 内置 node:test 脚手架直接 require 验证，无第三方依赖。
+  // 浏览器中不存在 module，因此不会有任何运行时影响。
+  const _pureApi = {
+    inboxItemKey,
+    nsFromMailbox,
+    buildSnapshotKey,
+    safeHttpUrl,
+    deriveIdempotencyCardKey,
+    stableStringify,
+    fnvHashHex,
+  };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = _pureApi;
+  }
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PosterPure = _pureApi;
+  }
+
+  // Node 中 require 本文件时没有 document，跳过 DOM 引导即可安全加载纯函数。
+  if (typeof document !== 'undefined') {
+    document.addEventListener('DOMContentLoaded', boot);
+  }
 })();
