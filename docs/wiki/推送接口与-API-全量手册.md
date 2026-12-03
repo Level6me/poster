@@ -113,11 +113,11 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 | --- | --- |
 | `GET /api/app/bootstrap` | 首屏聚合接口（参数 `include_feed=1&limit=30`），一次性返回 `channels`、`devices`、`keys`、`unread`、`apns`、`settings`、`vapid_public_key`、`mailbox` 及首批消息/实时卡 |
 | `GET /api/app/stream` | SSE 实时事件流（支持 `Last-Event-ID` 断线重连检测） |
-| `GET /api/app/messages` | 分页查询消息列表，支持 `channel`、`thread`、`tag`、`kind`、`unread=1`、`starred=1`、`include_hidden=1`、`q`（FTS5 全文检索）、`limit`、`offset`、`lite=1` |
-| `GET /api/app/threads` | 按话题线程聚合查询消息流（返回 `is_thread`、`count`、`unread`、`latest`） |
+| `GET /api/app/messages` | 分页查询消息列表，支持 `channel`（传父分类 ID 自动包含全部子分类）、`thread`、`tag`、`kind`、`unread=1`、`starred=1`、`include_hidden=1`、`q`（FTS5 全文检索）、`limit`、`offset`、`lite=1` |
+| `GET /api/app/threads` | 按话题线程聚合查询消息流（传父分类 `channel` 自动包含子分类；返回 `is_thread`、`count`、`unread`、`latest`） |
 | `GET /api/app/messages/<id>` | 获取单条完整消息（含全部未裁剪的 `blocks`、`body`、`history`） |
 | `GET /api/app/cards` | 获取全部实时数据卡片列表 |
-| `GET /api/app/channels` | 获取频道列表及未读/实时卡统计 |
+| `GET /api/app/channels` | 获取频道列表及父子层级统计（含 `parent_id`、`icon_locked`、聚合 `unread`/`total`/`live_cards` 与直属 `direct_unread` 等） |
 | `GET /api/app/devices` | 获取当前可见设备订阅列表 |
 | `GET /api/app/keys` | 获取推送密钥列表（设备视角仅返回自身密钥） |
 
@@ -126,9 +126,9 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 | 方法与路径 | 说明 |
 | --- | --- |
 | `POST /api/app/messages/<id>/(read\|unread\|star\|pin)` | 单条消息已读/未读/收藏/置顶变更，返回权威 `unread` 与 `channels` |
-| `POST /api/app/messages/read-all` | 一键全部已读（可选按 `channel` 限定） |
+| `POST /api/app/messages/read-all` | 一键全部已读（可选按 `channel` 限定；传父分类时同步将全部子分类消息标为已读） |
 | `DELETE /api/app/messages/<id_or_key>` | 删除消息或实时卡 |
-| `POST /api/app/channels` / `DELETE /api/app/channels/<id>` | 创建/更新频道（含免打扰 `quiet_start`/`quiet_end`、保留天数、收件箱可见性）或删除频道 |
+| `POST /api/app/channels` / `DELETE /api/app/channels/<id>` | 创建/更新频道（支持 `parent_id` 指定父分类、Emoji 或图片 URL `icon`、`icon_locked` 锁定图标防推送覆写、免打扰 `quiet_start`/`quiet_end`、保留天数、收件箱可见性）或删除频道（删父分类时子分类自动提升为顶级分类） |
 | `POST /api/app/devices` / `PUT / DELETE /api/app/devices/<id>` | 注册/修改/删除 Web Push 或 APNs 设备订阅 |
 | `POST /api/app/devices/unsubscribe` / `apns/unsubscribe` | 注销 Web Push 或 APNs 设备订阅 |
 | `POST /api/app/devices/live-activity` / `live-activity/unregister` | 绑定或注销 iOS 灵动岛 ActivityKit 推送令牌 |

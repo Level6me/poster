@@ -56,6 +56,7 @@
 
         <!-- Channel Capsules -->
         <div id="inbox-channels" class="channel-bar" role="tablist" aria-label="频道筛选"></div>
+        <div id="inbox-subchannels" class="channel-bar subchannel-bar" role="tablist" aria-label="子分类筛选" hidden></div>
 
         <!-- Search & Filters -->
         <div class="inbox-toolbar">
@@ -415,8 +416,14 @@
             <input type="text" id="ch-id" class="poster-input" placeholder="留空自动生成，如 finance" maxlength="48">
           </div>
           <div class="field">
-            <label class="field-label" for="ch-icon">图标 Emoji</label>
-            <input type="text" id="ch-icon" class="poster-input" value="📌" maxlength="8">
+            <label class="field-label" for="ch-parent">所属父分类</label>
+            <select id="ch-parent" class="poster-input">
+              <option value="">无（顶级分类）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="ch-icon">图标（Emoji 或图片 URL）</label>
+            <input type="text" id="ch-icon" class="poster-input" value="📌" placeholder="📌 或 https://... / /media/..." maxlength="512">
           </div>
           <div class="field">
             <label class="field-label" for="ch-color">主题色</label>
@@ -452,6 +459,13 @@
           <label class="field-label" for="ch-show-inbox" style="margin:0;cursor:pointer">在收件箱显示</label>
           <label class="switch accent">
             <input type="checkbox" id="ch-show-inbox" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <label class="field-label" for="ch-icon-follow" style="margin:0;cursor:pointer">允许推送自动更新图标</label>
+          <label class="switch accent">
+            <input type="checkbox" id="ch-icon-follow" checked>
             <span class="slider"></span>
           </label>
         </div>

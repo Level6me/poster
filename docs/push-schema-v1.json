@@ -996,6 +996,20 @@
     "channel": [
       "group"
     ],
+    "channel_color": [
+      "group_color",
+      "channelColor"
+    ],
+    "channel_icon": [
+      "group_icon",
+      "channelIcon",
+      "groupIcon"
+    ],
+    "channel_name": [
+      "group_name",
+      "channelName",
+      "groupName"
+    ],
     "copy": [
       "copy_text"
     ],
@@ -1015,6 +1029,11 @@
     "schedule_at": [
       "scheduleAt",
       "delay"
+    ],
+    "subchannel": [
+      "sub_channel",
+      "subcategory",
+      "sub_category"
     ],
     "thread": [
       "topic"
