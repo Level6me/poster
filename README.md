@@ -16,6 +16,7 @@ Poster 是一款以 **PWA 优先 + 原生 Web Push (RFC 8291 / VAPID)** 为核�
 
 | 文档 | 内容 |
 | --- | --- |
+| [服务端完整 Wiki](docs/wiki/Home.md) | 部署运维、全量环境变量、核心架构、API 手册、APNs/Web Push/SSE 机制、安全规范与排障（可直接同步至 GitHub Wiki） |
 | [README §2 标准消息推送内容规范](#2-七种标准结构化数据块-blocks) | 顶层字段表、七块速查、各端能力差异、归一化示例 |
 | [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、两端渲染差异、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
 | [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
