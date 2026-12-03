@@ -295,6 +295,8 @@ class PosterDB:
                     retention_days INTEGER NOT NULL DEFAULT 0,
                     show_in_inbox INTEGER NOT NULL DEFAULT 1,
                     sort_order INTEGER NOT NULL DEFAULT 0,
+                    parent_id TEXT NOT NULL DEFAULT '',
+                    icon_locked INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 )
                 """
@@ -302,6 +304,10 @@ class PosterDB:
             ch_cols = {r[1] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
             if "show_in_inbox" not in ch_cols:
                 conn.execute("ALTER TABLE channels ADD COLUMN show_in_inbox INTEGER NOT NULL DEFAULT 1")
+            if "parent_id" not in ch_cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''")
+            if "icon_locked" not in ch_cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN icon_locked INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS push_keys (

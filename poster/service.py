@@ -44,6 +44,7 @@ from .schema import (
     normalize_actions as _normalize_actions,
     normalize_bilingual_block as _normalize_bilingual_block,
     normalize_blocks as _normalize_blocks,
+    normalize_channel_icon as _normalize_channel_icon,
     normalize_gallery_images as _normalize_gallery_images,
     normalize_html_block as _normalize_html_block,
     normalize_level as _normalize_level,
@@ -653,17 +654,102 @@ class PosterService:
         return True
 
     # ---------- Channels ----------
-    def ensure_channel(self, conn, channel_id: str, display_name: str = "") -> dict[str, Any]:
+    @staticmethod
+    def _rollup_channel_stats(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach direct_unread/direct_total/direct_live_cards and roll up sub-channel counts into parents."""
+        by_id: dict[str, dict[str, Any]] = {}
+        out: list[dict[str, Any]] = []
+        for raw in items:
+            item = dict(raw)
+            item.setdefault("parent_id", "")
+            item.setdefault("icon_locked", 0)
+            u = int(item.get("unread") or 0)
+            t = int(item.get("total") or 0)
+            lc = int(item.get("live_cards") or 0)
+            item["direct_unread"] = u
+            item["direct_total"] = t
+            item["direct_live_cards"] = lc
+            item["unread"] = u
+            item["total"] = t
+            item["live_cards"] = lc
+            out.append(item)
+            by_id[str(item["id"])] = item
+        for item in out:
+            pid = str(item.get("parent_id") or "")
+            if pid and pid in by_id and pid != str(item["id"]):
+                parent = by_id[pid]
+                parent["unread"] += item["direct_unread"]
+                parent["total"] += item["direct_total"]
+                parent["live_cards"] += item["direct_live_cards"]
+        return out
+
+    def ensure_channel(
+        self,
+        conn,
+        channel_id: str,
+        display_name: str = "",
+        *,
+        parent_id: str = "",
+        parent_display: str = "",
+        icon: str = "",
+        icon_force: bool = False,
+        color: str = "",
+    ) -> dict[str, Any]:
+        clean_parent = ""
+        parent_row: dict[str, Any] | None = None
+        if parent_id and parent_id != channel_id and channel_id != "default":
+            clean_parent = _SAFE_SLUG_RE.sub("-", parent_id.strip()).strip("-").lower()[:48]
+            if clean_parent and clean_parent != channel_id:
+                parent_row = self.ensure_channel(conn, clean_parent, parent_display or clean_parent)
+                if str(parent_row.get("parent_id") or ""):
+                    # 最多两级分类：若父级本身已是子分类，回退其顶层父级。
+                    clean_parent = str(parent_row["parent_id"])
+                    parent_row = self.ensure_channel(conn, clean_parent, clean_parent)
+            else:
+                clean_parent = ""
+
+        norm_icon = _normalize_channel_icon(icon, default="") if icon else ""
+        norm_color = color if color in VALID_TONES else ""
+
         row = conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
         if row:
-            return dict(row)
+            rec = dict(row)
+            updates: list[str] = []
+            params: list[Any] = []
+            if clean_parent and not str(rec.get("parent_id") or "") and channel_id != "default":
+                updates.append("parent_id=?")
+                params.append(clean_parent)
+            if norm_icon and (icon_force or not int(rec.get("icon_locked") or 0)) and rec.get("icon") != norm_icon:
+                updates.append("icon=?")
+                params.append(norm_icon)
+                if icon_force:
+                    updates.append("icon_locked=0")
+            if updates:
+                params.append(channel_id)
+                conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id=?", params)
+                rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
+            # 子分类未配置免打扰时段时继承父分类免打扰配置。
+            if not rec.get("quiet_start") and not rec.get("quiet_end") and rec.get("parent_id"):
+                p_rec = parent_row or conn.execute("SELECT * FROM channels WHERE id=?", (rec["parent_id"],)).fetchone()
+                if p_rec:
+                    rec["effective_quiet_start"] = p_rec["quiet_start"]
+                    rec["effective_quiet_end"] = p_rec["quiet_end"]
+            return rec
+
         now = time.time()
         name = (display_name or channel_id).strip()[:48]
+        init_icon = norm_icon or "📌"
+        init_color = norm_color or (str(parent_row["color"]) if parent_row and parent_row.get("color") in VALID_TONES else "accent")
         conn.execute(
-            "INSERT OR IGNORE INTO channels(id, name, icon, color, sort_order, created_at) VALUES (?,?,?,?,?,?)",
-            (channel_id, name, "📌", "accent", 50, now),
+            "INSERT OR IGNORE INTO channels(id, name, icon, color, sort_order, parent_id, icon_locked, created_at) "
+            "VALUES (?,?,?,?,?,?,0,?)",
+            (channel_id, name, init_icon, init_color, 50, clean_parent, now),
         )
-        return dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
+        rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
+        if not rec.get("quiet_start") and not rec.get("quiet_end") and parent_row:
+            rec["effective_quiet_start"] = parent_row.get("quiet_start", "")
+            rec["effective_quiet_end"] = parent_row.get("quiet_end", "")
+        return rec
 
     def default_owner_key_id(self) -> int:
         """Mailbox owner used for admin-originated pushes and anonymous reads."""
@@ -732,7 +818,7 @@ class PosterService:
         )
 
         def build(stat_map: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
-            return [dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered]
+            return self._rollup_channel_stats([dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered])
 
         return {
             "unread": {o: unread_by_owner.get(o, 0) for o in wanted},
@@ -778,7 +864,7 @@ class PosterService:
                 """,
                 ch_params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            return self._rollup_channel_stats([dict(r) for r in rows])
 
     def upsert_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_id = str(payload.get("id") or payload.get("name") or "").strip()
@@ -786,7 +872,7 @@ class PosterService:
         if not cid:
             cid = "ch-" + secrets.token_hex(3)
         name = str(payload.get("name") or cid).strip()[:48]
-        icon = str(payload.get("icon") or "📌").strip()[:8]
+        icon = _normalize_channel_icon(payload.get("icon"), default="📌")
         color = str(payload.get("color") or "accent").strip()
         if color not in VALID_TONES:
             color = "accent"
@@ -808,19 +894,58 @@ class PosterService:
                 show_in_inbox = 0 if str(raw_show).strip().lower() in {"0", "false", "no", "off", ""} else 1
         else:
             show_in_inbox = 1
+
+        has_parent_field = "parent_id" in payload
+        raw_parent = str(payload.get("parent_id") or "").strip()
+        parent_id = _SAFE_SLUG_RE.sub("-", raw_parent).strip("-").lower()[:48] if raw_parent else ""
+        if parent_id == cid or cid == "default":
+            parent_id = ""
+
+        has_icon_locked_field = "icon_locked" in payload
+        icon_locked_explicit = _to_bool(payload.get("icon_locked"), False) if has_icon_locked_field else None
+
         now = time.time()
         with self.db.tx(write=True) as conn:
-            if "show_in_inbox" not in payload:
-                existing_ch = conn.execute("SELECT show_in_inbox FROM channels WHERE id=?", (cid,)).fetchone()
-                if existing_ch is not None:
-                    show_in_inbox = int(existing_ch["show_in_inbox"])
+            existing_ch = conn.execute(
+                "SELECT show_in_inbox, parent_id, icon, icon_locked FROM channels WHERE id=?",
+                (cid,),
+            ).fetchone()
+            if "show_in_inbox" not in payload and existing_ch is not None:
+                show_in_inbox = int(existing_ch["show_in_inbox"])
+            if not has_parent_field and existing_ch is not None:
+                parent_id = str(existing_ch["parent_id"] or "")
+
+            if parent_id:
+                parent_row = conn.execute("SELECT id, parent_id FROM channels WHERE id=?", (parent_id,)).fetchone()
+                if parent_row is None:
+                    raise ValueError("指定的父分类不存在")
+                if str(parent_row["parent_id"] or ""):
+                    raise ValueError("子分类下不能再嵌套三级子分类")
+                # 若当前频道已有子分类，不允许将其降级为子分类（防止形成三级树）。
+                has_children = conn.execute(
+                    "SELECT 1 FROM channels WHERE parent_id=? LIMIT 1", (cid,)
+                ).fetchone()
+                if has_children is not None:
+                    raise ValueError("该分类下已有子分类，无法设为其他分类的子分类")
+
+            if icon_locked_explicit is not None:
+                icon_locked = 1 if icon_locked_explicit else 0
+            elif "icon" in payload and (existing_ch is None or str(existing_ch["icon"] or "") != icon):
+                # 客户端显式修改了频道图标，锁定以防后续外部推送覆盖。
+                icon_locked = 1
+            elif existing_ch is not None:
+                icon_locked = int(existing_ch["icon_locked"] or 0)
+            else:
+                icon_locked = 0
+
             conn.execute(
-                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, parent_id, icon_locked, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, "
                 "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days, "
-                "show_in_inbox=excluded.show_in_inbox, sort_order=excluded.sort_order",
-                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, now),
+                "show_in_inbox=excluded.show_in_inbox, sort_order=excluded.sort_order, parent_id=excluded.parent_id, "
+                "icon_locked=excluded.icon_locked",
+                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, parent_id, icon_locked, now),
             )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
         if retention > 0:
@@ -832,6 +957,8 @@ class PosterService:
         if channel_id == "default":
             raise ValueError("不能删除默认综合频道")
         with self.db.tx(write=True) as conn:
+            # 删除父分类时将其下子分类自动提升为一级分类，不误删子分类及其消息。
+            conn.execute("UPDATE channels SET parent_id='' WHERE parent_id=?", (channel_id,))
             conn.execute("UPDATE messages SET channel_id='default' WHERE channel_id=?", (channel_id,))
             cur = conn.execute("DELETE FROM channels WHERE id=?", (channel_id,))
             deleted = cur.rowcount > 0
@@ -1278,7 +1405,10 @@ class PosterService:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         p = normalize_push_payload(raw_payload, default_source=source)
         if channel_scope:
-            p["channel"] = channel_scope
+            # 密钥限定到父分类时，允许推送至该父分类及其任意子分类；否则回退到限定频道本身。
+            if p["channel"] != channel_scope and p.get("parent_channel") != channel_scope:
+                p["channel"] = channel_scope
+                p["parent_channel"] = ""
         now = time.time()
 
         # Retract / Delete existing message by card_key / id
@@ -1373,9 +1503,20 @@ class PosterService:
             return {"ok": True, "archived": False, "delivery": delivery}
 
         with self.db.tx(write=True) as conn:
-            ch = self.ensure_channel(conn, p["channel"], p["channel_display"])
+            ch = self.ensure_channel(
+                conn,
+                p["channel"],
+                p["channel_display"],
+                parent_id=p.get("parent_channel", ""),
+                parent_display=p.get("parent_channel_display", ""),
+                icon=p.get("channel_icon", ""),
+                icon_force=bool(p.get("channel_icon_force")),
+                color=p.get("channel_color", ""),
+            )
             effective_level = p["level"]
-            if effective_level == "active" and _in_quiet_window(ch["quiet_start"], ch["quiet_end"], now):
+            q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
+            q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
+            if effective_level == "active" and _in_quiet_window(q_start, q_end, now):
                 effective_level = "passive"
 
             existing = None
@@ -1908,8 +2049,8 @@ class PosterService:
         if not include_hidden and kind != "live_card":
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
         if channel:
-            where.append("channel_id = ?")
-            params.append(channel)
+            where.append("(channel_id = ? OR channel_id IN (SELECT id FROM channels WHERE parent_id = ?))")
+            params.extend([channel, channel])
         if thread:
             clean_thread = _normalize_thread(thread)
             if clean_thread:
@@ -2005,8 +2146,8 @@ class PosterService:
         if not include_hidden:
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
         if channel:
-            where.append("channel_id = ?")
-            params.append(channel)
+            where.append("(channel_id = ? OR channel_id IN (SELECT id FROM channels WHERE parent_id = ?))")
+            params.extend([channel, channel])
         if unread_only:
             where.append("is_read = 0")
         if starred_only:
@@ -2171,8 +2312,9 @@ class PosterService:
             if channel_id:
                 cur = conn.execute(
                     "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' "
-                    "AND channel_id=? AND owner_key_id = ?",
-                    [channel_id, *owner_tail],
+                    "AND (channel_id=? OR channel_id IN (SELECT id FROM channels WHERE parent_id=?)) "
+                    "AND owner_key_id = ?",
+                    [channel_id, channel_id, *owner_tail],
                 )
             else:
                 cur = conn.execute(

@@ -1018,6 +1018,46 @@
   }
 
   // ---------- Render Channels Bar & Channel Management ----------
+  function isImageIcon(val) {
+    return Boolean(val && /^(https?:\/\/|\/media\/)/i.test(String(val).trim()));
+  }
+
+  function channelDisplayPath(ch) {
+    if (!ch) return '综合';
+    if (ch.parent_id) {
+      const parent = state.channels.find((c) => c.id === ch.parent_id);
+      if (parent) return `${parent.name} / ${ch.name}`;
+    }
+    return ch.name || ch.id || '综合';
+  }
+
+  function buildChannelIconNode(icon, imgClass, fallbackEmoji = '📌') {
+    const raw = String(icon || '').trim();
+    if (isImageIcon(raw)) {
+      const url = safeUrl(raw);
+      if (url) {
+        const img = document.createElement('img');
+        img.className = imgClass || 'ch-ico-img';
+        img.alt = '';
+        img.loading = 'lazy';
+        setImgSrc(img, url);
+        img.addEventListener(
+          'error',
+          () => {
+            const fb = document.createElement('span');
+            fb.textContent = fallbackEmoji;
+            img.replaceWith(fb);
+          },
+          { once: true }
+        );
+        return img;
+      }
+    }
+    const span = document.createElement('span');
+    span.textContent = raw || fallbackEmoji;
+    return span;
+  }
+
   function isChannelShownInInbox(channelId) {
     if (!channelId) return true;
     const ch = state.channels.find((c) => c.id === channelId);
@@ -1026,20 +1066,27 @@
 
   function renderChannelCapsules() {
     const bar = $('inbox-channels');
+    const subBar = $('inbox-subchannels');
     if (!bar) return;
     if (state.channel && !isChannelShownInInbox(state.channel)) {
       state.channel = '';
     }
     bar.textContent = '';
 
-    const makeCap = (id, icon, label, unreadCount) => {
+    const activeCh = state.channel ? state.channels.find((c) => c.id === state.channel) : null;
+    const activeParentId = activeCh ? (activeCh.parent_id || activeCh.id) : '';
+
+    const makeCap = (id, icon, label, unreadCount, isActive) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'ch-capsule' + (state.channel === id ? ' active' : '');
+      btn.className = 'ch-capsule' + (isActive ? ' active' : '');
       btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', state.channel === id ? 'true' : 'false');
+      btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      if (icon) {
+        btn.appendChild(buildChannelIconNode(icon, 'ch-ico-img', '📌'));
+      }
       const txt = document.createElement('span');
-      txt.textContent = `${icon ? icon + ' ' : ''}${label}`;
+      txt.textContent = label;
       btn.appendChild(txt);
       if (unreadCount > 0) {
         const c = document.createElement('span');
@@ -1056,11 +1103,39 @@
       return btn;
     };
 
-    bar.appendChild(makeCap('', '✨', '全部', state.unread));
+    bar.appendChild(makeCap('', '✨', '全部', state.unread, state.channel === ''));
+    const topLevelIds = new Set(state.channels.filter((c) => !c.parent_id).map((c) => c.id));
     state.channels.forEach((ch) => {
       if (ch.show_in_inbox === 0 || ch.show_in_inbox === false) return;
-      bar.appendChild(makeCap(ch.id, ch.icon, ch.name, ch.unread || 0));
+      if (ch.parent_id && topLevelIds.has(ch.parent_id)) return;
+      const isSelected = state.channel === ch.id || (activeCh && activeCh.parent_id === ch.id);
+      bar.appendChild(makeCap(ch.id, ch.icon, ch.name, ch.unread || 0, Boolean(isSelected)));
     });
+
+    if (subBar) {
+      subBar.textContent = '';
+      const subChannels = activeParentId
+        ? state.channels.filter((c) => c.parent_id === activeParentId && c.show_in_inbox !== 0 && c.show_in_inbox !== false)
+        : [];
+      if (activeParentId && subChannels.length > 0) {
+        const parentCh = state.channels.find((c) => c.id === activeParentId);
+        subBar.hidden = false;
+        subBar.appendChild(
+          makeCap(
+            activeParentId,
+            '',
+            `全部${parentCh ? ' ' + parentCh.name : ''}`,
+            parentCh?.unread || 0,
+            state.channel === activeParentId
+          )
+        );
+        subChannels.forEach((sub) => {
+          subBar.appendChild(makeCap(sub.id, sub.icon, sub.name, sub.unread || 0, state.channel === sub.id));
+        });
+      } else {
+        subBar.hidden = true;
+      }
+    }
   }
 
   function populateChannelSelects() {
@@ -1072,7 +1147,8 @@
       state.channels.forEach((ch) => {
         const opt = document.createElement('option');
         opt.value = ch.id;
-        opt.textContent = `${ch.icon || ''} ${ch.name} (${ch.id})`;
+        const icoTxt = isImageIcon(ch.icon) ? '🖼️' : (ch.icon || '');
+        opt.textContent = `${icoTxt ? icoTxt + ' ' : ''}${channelDisplayPath(ch)} (${ch.id})`;
         bCh.appendChild(opt);
       });
       bCh.value = state.channels.some((c) => c.id === prev) ? prev : (state.channels[0]?.id || 'default');
@@ -1087,7 +1163,7 @@
       state.channels.forEach((ch) => {
         const opt = document.createElement('option');
         opt.value = ch.id;
-        opt.textContent = `仅限 ${ch.name}`;
+        opt.textContent = `仅限 ${channelDisplayPath(ch)}`;
         kScope.appendChild(opt);
       });
       kScope.value = prev;
@@ -1101,9 +1177,38 @@
     if (!grid) return;
     grid.textContent = '';
 
+    const childrenByParent = new Map();
+    const topLevel = [];
+    const topIds = new Set();
     state.channels.forEach((ch) => {
+      if (!ch.parent_id) {
+        topLevel.push(ch);
+        topIds.add(ch.id);
+      }
+    });
+    state.channels.forEach((ch) => {
+      if (ch.parent_id && topIds.has(ch.parent_id)) {
+        if (!childrenByParent.has(ch.parent_id)) childrenByParent.set(ch.parent_id, []);
+        childrenByParent.get(ch.parent_id).push(ch);
+      } else if (ch.parent_id) {
+        topLevel.push(ch);
+      }
+    });
+
+    const ordered = [];
+    topLevel.forEach((ch) => {
+      ordered.push(ch);
+      const kids = childrenByParent.get(ch.id) || [];
+      kids.forEach((k) => ordered.push(k));
+    });
+
+    ordered.forEach((ch) => {
+      const isSub = Boolean(ch.parent_id);
+      const parentCh = isSub ? state.channels.find((c) => c.id === ch.parent_id) : null;
+      const kids = childrenByParent.get(ch.id) || [];
+
       const card = document.createElement('div');
-      card.className = 'channel-card';
+      card.className = 'channel-card' + (isSub ? ' is-subchannel' : '');
 
       const head = document.createElement('div');
       head.className = 'channel-card-head';
@@ -1111,14 +1216,14 @@
       idBox.className = 'channel-card-id';
       const ico = document.createElement('div');
       ico.className = 'channel-ico';
-      ico.textContent = ch.icon || '📌';
+      ico.appendChild(buildChannelIconNode(ch.icon, 'channel-ico-img', '📌'));
       const nameWrap = document.createElement('div');
       const nameEl = document.createElement('div');
       nameEl.style.fontWeight = '700';
-      nameEl.textContent = ch.name;
+      nameEl.textContent = isSub ? `↳ ${ch.name}` : ch.name;
       const slugEl = document.createElement('div');
       slugEl.className = 'muted-hint mono';
-      slugEl.textContent = ch.id;
+      slugEl.textContent = parentCh ? `${parentCh.name} · ${ch.id}` : (kids.length ? `${ch.id} · ${kids.length} 个子分类` : ch.id);
       nameWrap.append(nameEl, slugEl);
       idBox.append(ico, nameWrap);
 
@@ -1172,6 +1277,15 @@
         acts.append(cardsBtn);
       }
 
+      if (!isSub) {
+        const addSubBtn = document.createElement('button');
+        addSubBtn.type = 'button';
+        addSubBtn.className = 'pill-btn sm';
+        addSubBtn.textContent = '+ 子分类';
+        addSubBtn.addEventListener('click', () => openChannelModal(null, ch.id));
+        acts.append(addSubBtn);
+      }
+
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'pill-btn sm';
@@ -1185,9 +1299,12 @@
         delBtn.className = 'pill-btn sm danger-soft';
         delBtn.textContent = '删除';
         delBtn.addEventListener('click', async () => {
+          const confirmMsg = kids.length > 0
+            ? `删除频道「${ch.name}」？历史消息将归入「综合」，其下 ${kids.length} 个子分类将自动提升为顶级分类。`
+            : `删除频道「${ch.name}」？频道下的历史消息将自动归入「综合」频道。`;
           const ok = window.AUI && window.AUI.confirm
-            ? await window.AUI.confirm(`删除频道「${ch.name}」？频道下的历史消息将自动归入「综合」频道。`, { title: '确认删除频道', confirmText: '删除', danger: true })
-            : window.confirm(`删除频道「${ch.name}」？`);
+            ? await window.AUI.confirm(confirmMsg, { title: '确认删除频道', confirmText: '删除', danger: true })
+            : window.confirm(confirmMsg);
           if (!ok) return;
           try {
             await apiFetch(`/api/app/channels/${encodeURIComponent(ch.id)}`, { method: 'DELETE' });
@@ -1601,7 +1718,7 @@
     const left = document.createElement('div');
     left.className = 'msg-head-left';
 
-    const iconUrl = safeUrl(msg.icon);
+    const iconUrl = safeUrl(msg.icon) || (isImageIcon(ch.icon) ? safeUrl(ch.icon) : '');
     if (iconUrl) {
       const img = document.createElement('img');
       img.className = 'msg-avatar';
@@ -1707,7 +1824,7 @@
 
     const chTag = document.createElement('span');
     chTag.className = `tag ${ch.color || 'accent'}`;
-    chTag.textContent = ch.name;
+    chTag.textContent = channelDisplayPath(ch);
     pills.appendChild(chTag);
 
     if (msg.pinned) {
@@ -1993,10 +2110,10 @@
   function renderDetailModal(msg) {
     const ch = channelById(msg.channel);
     const iconImg = $('detail-icon-img');
-    const safeIcon = safeUrl(msg.icon);
+    const safeIcon = safeUrl(msg.icon) || (isImageIcon(ch.icon) ? safeUrl(ch.icon) : '');
     if (iconImg) {
       if (safeIcon) {
-        iconImg.src = safeIcon;
+        setImgSrc(iconImg, safeIcon);
         iconImg.hidden = false;
       } else {
         iconImg.hidden = true;
@@ -2006,7 +2123,12 @@
     const chPill = $('detail-channel-pill');
     if (chPill) {
       chPill.className = `tag ${ch.color || 'accent'}`;
-      chPill.textContent = `${ch.icon || ''} ${ch.name}`;
+      chPill.textContent = '';
+      if (ch.icon) {
+        chPill.appendChild(buildChannelIconNode(ch.icon, 'ch-ico-img', '📌'));
+        chPill.appendChild(document.createTextNode(' '));
+      }
+      chPill.appendChild(document.createTextNode(channelDisplayPath(ch)));
     }
 
     const livePill = $('detail-live-pill');
@@ -2783,26 +2905,49 @@
   }
 
   // ---------- Channel Modal ----------
-  function openChannelModal(ch) {
-    $('ch-modal-title').textContent = ch ? `编辑频道 · ${ch.name}` : '新建频道';
+  function openChannelModal(ch, defaultParentId = '') {
+    $('ch-modal-title').textContent = ch ? `编辑频道 · ${ch.name}` : (defaultParentId ? '新建子分类' : '新建频道');
     $('ch-edit-original-id').value = ch ? ch.id : '';
     $('ch-name').value = ch ? ch.name : '';
     $('ch-id').value = ch ? ch.id : '';
     $('ch-id').disabled = Boolean(ch);
+    const parentSel = $('ch-parent');
+    if (parentSel) {
+      parentSel.textContent = '';
+      const noneOpt = document.createElement('option');
+      noneOpt.value = '';
+      noneOpt.textContent = '无（顶级分类）';
+      parentSel.appendChild(noneOpt);
+      const hasChildren = Boolean(ch && state.channels.some((c) => c.parent_id === ch.id));
+      state.channels.forEach((item) => {
+        if (item.parent_id) return;
+        if (ch && item.id === ch.id) return;
+        const opt = document.createElement('option');
+        opt.value = item.id;
+        opt.textContent = `${item.name} (${item.id})`;
+        parentSel.appendChild(opt);
+      });
+      parentSel.value = ch ? (ch.parent_id || '') : (defaultParentId || '');
+      parentSel.disabled = Boolean((ch && ch.id === 'default') || hasChildren);
+    }
     $('ch-icon').value = ch ? (ch.icon || '📌') : '📌';
     $('ch-color').value = ch ? (ch.color || 'accent') : 'accent';
     $('ch-quiet-start').value = ch ? (ch.quiet_start || '') : '';
     $('ch-quiet-end').value = ch ? (ch.quiet_end || '') : '';
     $('ch-retention').value = ch ? String(ch.retention_days || 0) : '0';
     $('ch-show-inbox').checked = ch ? (ch.show_in_inbox !== 0 && ch.show_in_inbox !== false) : true;
+    const iconFollow = $('ch-icon-follow');
+    if (iconFollow) iconFollow.checked = ch ? !ch.icon_locked : true;
     window.AUI.openModal('channel-modal');
   }
 
   async function saveChannelModal() {
     const payload = {
       id: ($('ch-edit-original-id').value || $('ch-id').value || '').trim(),
+      parent_id: ($('ch-parent')?.value || '').trim(),
       name: ($('ch-name').value || '').trim(),
       icon: ($('ch-icon').value || '📌').trim(),
+      icon_locked: $('ch-icon-follow') ? !$('ch-icon-follow').checked : false,
       color: $('ch-color').value || 'accent',
       quiet_start: ($('ch-quiet-start').value || '').trim(),
       quiet_end: ($('ch-quiet-end').value || '').trim(),

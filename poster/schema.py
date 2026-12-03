@@ -222,6 +222,10 @@ TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
     "mode": ["update_mode"],
     "card_key": ["id", "collapse_key", "collapseKey"],
     "channel": ["group"],
+    "subchannel": ["sub_channel", "subcategory", "sub_category"],
+    "channel_icon": ["group_icon", "channelIcon", "groupIcon"],
+    "channel_name": ["group_name", "channelName", "groupName"],
+    "channel_color": ["group_color", "channelColor"],
     "thread": ["topic"],
     "tone": ["color"],
     "body": ["content", "markdown"],
@@ -1513,6 +1517,52 @@ def normalize_meta(
     return meta
 
 
+def normalize_channel_icon(raw: Any, *, default: str = "") -> str:
+    """Normalize a channel icon: supports Emoji (<=16 chars), HTTPS URL, or /media/<hash>.<ext> (<=512 chars)."""
+    text = sanitize_single_line(raw, 512)
+    if not text:
+        return default
+    lower = text.lower()
+    if lower.startswith(("http://", "https://", "/media/")):
+        return safe_media_url(text) or default
+    return text[:16]
+
+
+def parse_channel_hierarchy(
+    channel_raw: Any,
+    subchannel_raw: Any = "",
+) -> tuple[str, str, str, str]:
+    """Parse 1- or 2-level channel spec (e.g. 'ops/prod' or channel='ops' + subchannel='prod').
+
+    Returns (channel_id, channel_display, parent_channel_id, parent_display).
+    Sub-channel IDs use dot notation ('ops.prod') so URL paths never trip reverse-proxy %2F rules.
+    """
+    ch_text = sanitize_single_line(channel_raw or "default", LIMITS["channel"] * 2) or "default"
+    sub_text = sanitize_single_line(subchannel_raw or "", LIMITS["channel"])
+
+    parent_part = ""
+    child_part = ""
+    if sub_text:
+        parent_part = ch_text.split("/", 1)[0].strip()
+        child_part = sub_text.split("/", 1)[0].strip()
+    elif "/" in ch_text:
+        parts = [seg.strip() for seg in ch_text.split("/") if seg.strip()]
+        if len(parts) >= 2:
+            parent_part, child_part = parts[0], parts[1]
+        elif len(parts) == 1:
+            ch_text = parts[0]
+
+    if parent_part and child_part:
+        p_slug = normalize_slug(parent_part, 32, lower=True)
+        c_slug = normalize_slug(child_part, 32, lower=True)
+        if p_slug and c_slug and p_slug != c_slug:
+            combined = f"{p_slug}.{c_slug}"[: LIMITS["channel"]]
+            return combined, child_part[: LIMITS["channel"]], p_slug, parent_part[: LIMITS["channel"]]
+
+    cid = normalize_slug(ch_text, LIMITS["channel"], lower=True) or "default"
+    return cid, ch_text[: LIMITS["channel"]], "", ""
+
+
 def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") -> dict[str, Any]:
     """Normalize Bark-compatible camelCase/snake_case and Poster structured push payloads into canonical v1 form."""
     if not isinstance(raw, dict):
@@ -1524,9 +1574,26 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
                 return raw[k]
         return default
 
-    channel_raw = sanitize_single_line(pick("channel", "group", default="default"), LIMITS["channel"]) or "default"
-    channel_id = normalize_slug(channel_raw, LIMITS["channel"], lower=True) or "default"
-    channel_display = channel_raw[: LIMITS["channel"]]
+    channel_id, channel_display, parent_channel_id, parent_channel_display = parse_channel_hierarchy(
+        pick("channel", "group", default="default"),
+        pick("subchannel", "sub_channel", "subcategory", "sub_category", default=""),
+    )
+    explicit_ch_name = sanitize_single_line(
+        pick("channel_name", "group_name", "channelName", "groupName", default=""),
+        LIMITS["channel"],
+    )
+    if explicit_ch_name:
+        channel_display = explicit_ch_name
+    channel_icon = normalize_channel_icon(
+        pick("channel_icon", "group_icon", "channelIcon", "groupIcon", default=""),
+        default="",
+    )
+    channel_icon_force = to_bool(pick("channel_icon_force", "channelIconForce", default=False), False)
+    raw_ch_color = sanitize_single_line(
+        pick("channel_color", "group_color", "channelColor", default=""),
+        24,
+    ).lower()
+    channel_color = raw_ch_color if raw_ch_color in VALID_TONES else ""
 
     card_key_raw = sanitize_single_line(
         pick("card_key", "collapse_key", "collapseKey", "id", default=""),
@@ -1674,6 +1741,11 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         "card_key": card_key,
         "channel": channel_id,
         "channel_display": channel_display,
+        "parent_channel": parent_channel_id,
+        "parent_channel_display": parent_channel_display,
+        "channel_icon": channel_icon,
+        "channel_icon_force": channel_icon_force,
+        "channel_color": channel_color,
         "thread": thread,
         "title": title,
         "subtitle": subtitle,
