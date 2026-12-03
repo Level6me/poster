@@ -1124,7 +1124,7 @@
           makeCap(
             activeParentId,
             '',
-            `全部${parentCh ? ' ' + parentCh.name : ''}`,
+            'ALL',
             parentCh?.unread || 0,
             state.channel === activeParentId
           )
@@ -1839,7 +1839,22 @@
       starTag.textContent = '★';
       pills.appendChild(starTag);
     }
-    if (msg.thread) {
+    const normPillKey = (v) => String(v || '').trim().replace(/^#+/, '').toLowerCase();
+    const seenPillKeys = new Set();
+    const addSeenKey = (v) => {
+      const k = normPillKey(v);
+      if (k) seenPillKeys.add(k);
+    };
+    addSeenKey(ch.name);
+    addSeenKey(ch.id);
+    if (ch.id && ch.id.includes('.')) addSeenKey(ch.id.split('.').pop());
+    if (ch.parent_id) {
+      const parentCh = state.channels.find((c) => c.id === ch.parent_id);
+      if (parentCh) addSeenKey(parentCh.name);
+    }
+
+    if (msg.thread && !seenPillKeys.has(normPillKey(msg.thread))) {
+      addSeenKey(msg.thread);
       const thBtn = document.createElement('button');
       thBtn.type = 'button';
       thBtn.className = 'chip-btn';
@@ -1852,7 +1867,15 @@
       });
       pills.appendChild(thBtn);
     }
-    (msg.tags || []).slice(0, 3).forEach((tg) => {
+    const dedupTags = [];
+    for (const tg of msg.tags || []) {
+      const key = normPillKey(tg);
+      if (!key || seenPillKeys.has(key)) continue;
+      seenPillKeys.add(key);
+      dedupTags.push(tg);
+      if (dedupTags.length >= 3) break;
+    }
+    dedupTags.forEach((tg) => {
       const tBtn = document.createElement('button');
       tBtn.type = 'button';
       tBtn.className = 'chip-btn';
