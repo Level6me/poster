@@ -408,31 +408,47 @@ class TestPosterHTTPServer(unittest.TestCase):
             self.assertGreaterEqual(boot["cards"]["total"], 1)
 
     def test_integration_plugin_client(self) -> None:
-        from integrations.x_bark_notifier_poster_plugin import PosterClient
+        from integrations.poster_client import PosterClient
 
-        client = PosterClient(self.base, self.push_key)
-        r1 = client.push_bilingual_tweet(
-            author_name="OpenAI",
-            author_handle="OpenAI",
-            translation="全新模型正式发布。",
-            original="New model is out today.",
-            tweet_url="https://x.com/OpenAI/status/123",
-            images=["https://example.com/a.jpg"],
+        client = PosterClient(self.base, self.push_key, source="test-app")
+        r1 = client.push_text(
+            "部署完成",
+            "生产集群发布成功",
+            channel="ops",
+            subtitle="us-east-1",
+            url="https://example.com/deploy/123",
+            tone="success",
+            tags=["deploy", "ops"],
         )
         self.assertTrue(r1["ok"])
-        self.assertEqual(r1["message"]["channel"], "social")
-        self.assertEqual(r1["message"]["thread"], "@OpenAI")
+        self.assertEqual(r1["message"]["channel"], "ops")
+        self.assertEqual(r1["message"]["title"], "部署完成")
 
         r2 = client.upsert_live_card(
             "oil-plugin",
             {"channel": "market", "title": "插件油价卡", "metrics": [{"key": "92", "label": "92#", "value": "7.50"}]},
         )
         self.assertEqual(r2["message"]["revision"], 1)
-        r3 = client.patch_live_card("oil-plugin", metrics={"92": {"value": "7.42", "delta": "-0.08"}})
+        r3 = client.patch_live_card(
+            "oil-plugin",
+            metrics={"92": {"value": "7.42", "delta": "-0.08"}},
+            live_status="live",
+        )
         self.assertEqual(r3["revision"], 2)
         self.assertFalse(r3["notified"])
         r4 = client.delete_card("oil-plugin")
         self.assertTrue(r4["deleted"])
+
+        # 验证 delete_message 与 upload_media
+        r5 = client.delete_message(r1["message"]["id"])
+        self.assertTrue(r5["deleted"])
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        media = client.upload_media(png_1x1)
+        self.assertTrue(media["url"].startswith("/media/"))
 
 
 class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):

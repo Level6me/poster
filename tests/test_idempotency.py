@@ -216,7 +216,7 @@ class TestCsrfGuard(unittest.TestCase):
 
 class TestIntegrationStableCardKey(unittest.TestCase):
     def test_push_always_injects_stable_card_key(self) -> None:
-        from integrations.x_bark_notifier_poster_plugin import PosterClient
+        from integrations.poster_client import PosterClient
 
         client = PosterClient("http://127.0.0.1:1", "pst_test")
         p1 = {"title": "同一条", "body": "内容", "channel": "ops"}

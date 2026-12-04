@@ -48,7 +48,7 @@ flowchart LR
 - **通道、安全与排障**
   - [实时推送、APNs 与 SSE 机制](实时推送、APNs-与-SSE-机制.md) — APNs `.p8` 配置、Web Push VAPID、SSE 断线补同步、免打扰时段与灵动岛
   - [安全架构与最佳实践](安全架构与最佳实践.md) — 权限边界、SSRF 防护、HTML 消毒、媒体安全与设备绑定证明
-  - [集成指南与常见问题](集成指南与常见问题.md) — Python / Shell / GitHub Actions / `x-bark-notifier` 接入示例与高频故障排查
+  - [集成指南与常见问题](集成指南与常见问题.md) — Python / Node.js / Shell / GitHub Actions 轻量化客户端接入示例与高频故障排查
 
 ---
 
