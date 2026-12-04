@@ -1879,6 +1879,28 @@ class PosterService:
                     summary = _derive_summary(body=body, blocks=blocks, images=images) or msg["summary"]
 
                 merged_meta = _normalize_meta(raw_patch, default_source=source, existing_meta=msg.get("meta"))
+                # 过程型卡片：进度达到 100% 且未显式指定状态时，自动流转为 completed 并记录结束时间。
+                has_explicit_state = any(
+                    k in raw_patch and raw_patch[k] is not None for k in ("card_state", "cardState")
+                )
+                if (
+                    merged_meta.get("card_mode") == "process"
+                    and not has_explicit_state
+                    and str(merged_meta.get("card_state") or "live") == "live"
+                ):
+                    for blk in blocks:
+                        if blk.get("type") == "progress" and float(blk.get("percent") or 0) >= 100:
+                            merged_meta["card_state"] = "completed"
+                            merged_meta["finished_at"] = round(now, 3)
+                            break
+                # 终态自动过期：配置了 complete_ttl 且本次未显式传 ttl 时，在 completed 后定时清理。
+                if (
+                    str(merged_meta.get("card_state") or "") == "completed"
+                    and int(merged_meta.get("complete_ttl") or 0) > 0
+                    and ("ttl" not in raw_patch or raw_patch["ttl"] is None)
+                    and expires_at <= 0
+                ):
+                    expires_at = now + int(merged_meta["complete_ttl"])
                 new_rev = int(msg["revision"]) + 1
                 conn.execute(
                     """

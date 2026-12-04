@@ -1477,6 +1477,10 @@ def extract_blocks_search_text(blocks: list[dict[str, Any]] | None) -> str:
     return "\n".join(c for c in chunks if c)
 
 
+VALID_CARD_MODES: tuple[str, ...] = ("persistent", "process")
+VALID_CARD_STATES: tuple[str, ...] = ("live", "paused", "completed", "failed")
+
+
 def normalize_meta(
     raw: dict[str, Any],
     *,
@@ -1500,6 +1504,65 @@ def normalize_meta(
             meta["call"] = True
         else:
             meta.pop("call", None)
+
+    def _pick_meta(*keys: str) -> tuple[bool, Any]:
+        for k in keys:
+            if k in raw and raw[k] is not None:
+                return True, raw[k]
+        return False, None
+
+    has_cm, raw_cm = _pick_meta("card_mode", "cardMode")
+    if has_cm:
+        cm = sanitize_single_line(raw_cm, 16).lower()
+        if cm in VALID_CARD_MODES:
+            meta["card_mode"] = cm
+
+    has_cs, raw_cs = _pick_meta("card_state", "cardState")
+    if has_cs:
+        cs = sanitize_single_line(raw_cs, 16).lower()
+        if cs in VALID_CARD_STATES:
+            prev_cs = str(meta.get("card_state") or "live")
+            meta["card_state"] = cs
+            if cs in {"completed", "failed"}:
+                if prev_cs not in {"completed", "failed"} or not meta.get("finished_at"):
+                    meta["finished_at"] = round(time.time(), 3)
+            elif cs == "live":
+                meta.pop("finished_at", None)
+
+    has_sl, raw_sl = _pick_meta("state_label", "stateLabel")
+    if has_sl:
+        sl = sanitize_single_line(raw_sl, 24)
+        if sl:
+            meta["state_label"] = sl
+        else:
+            meta.pop("state_label", None)
+
+    has_sa, raw_sa = _pick_meta("stale_after", "staleAfter")
+    if has_sa:
+        sa = max(0, to_int(raw_sa, 0))
+        if sa > 0:
+            meta["stale_after"] = sa
+        else:
+            meta.pop("stale_after", None)
+
+    has_au, raw_au = _pick_meta("auto_unpin_after", "autoUnpinAfter")
+    if has_au:
+        au = max(0, to_int(raw_au, 0))
+        if au > 0:
+            meta["auto_unpin_after"] = au
+        else:
+            meta.pop("auto_unpin_after", None)
+
+    has_ct, raw_ct = _pick_meta("complete_ttl", "completeTtl")
+    if has_ct:
+        ct = max(0, to_int(raw_ct, 0))
+        if ct > 0:
+            meta["complete_ttl"] = ct
+        else:
+            meta.pop("complete_ttl", None)
+
+    if meta.get("card_mode") == "process" and not meta.get("started_at"):
+        meta["started_at"] = round(time.time(), 3)
 
     if isinstance(raw.get("meta"), dict):
         ext: dict[str, Any] = {}

@@ -727,11 +727,22 @@ class PosterDB:
         except (IndexError, KeyError, ValueError, TypeError):
             owner_key_id = 0
 
+        meta = _loads("raw_meta_json", row["raw_meta_json"], {})
+        if not isinstance(meta, dict):
+            meta = {}
+
         return {
             "id": row["id"],
             "owner_key_id": owner_key_id,
             "kind": row["kind"],
             "card_key": row["card_key"] or "",
+            "card_mode": str(meta.get("card_mode") or "persistent"),
+            "card_state": str(meta.get("card_state") or "live"),
+            "state_label": str(meta.get("state_label") or ""),
+            "stale_after": int(meta.get("stale_after") or 0),
+            "auto_unpin_after": int(meta.get("auto_unpin_after") or 0),
+            "started_at": float(meta.get("started_at") or 0.0),
+            "finished_at": float(meta.get("finished_at") or 0.0),
             "channel": row["channel_id"],
             "thread": row["thread"] or "",
             "title": row["title"] or "",
@@ -756,7 +767,7 @@ class PosterDB:
             "revision": row["revision"],
             "expires_at": row["expires_at"],
             "footer": row["footer"] or "",
-            "meta": _loads("raw_meta_json", row["raw_meta_json"], {}),
+            "meta": meta,
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }

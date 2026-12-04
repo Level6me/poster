@@ -149,6 +149,50 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertEqual(self.svc.list_messages(channel="default", kind="message")["total"], 1)
         self.assertEqual(res_parent["unread"], 1)
 
+    def test_live_card_modes_and_states(self):
+        # 1. 常驻型卡片（金价）支持 stale_after 与 paused 休市状态
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "card_key": "gold-price",
+                "card_mode": "persistent",
+                "card_state": "live",
+                "stale_after": 600,
+                "title": "实时金价",
+            }
+        )
+        res_pause = self.svc.patch_card(
+            "gold-price",
+            {"card_state": "paused", "state_label": "已休市"},
+        )
+        self.assertEqual(res_pause["message"]["card_mode"], "persistent")
+        self.assertEqual(res_pause["message"]["card_state"], "paused")
+        self.assertEqual(res_pause["message"]["state_label"], "已休市")
+        self.assertEqual(res_pause["message"]["stale_after"], 600)
+
+        # 2. 过程型卡片：进度到 100% 自动流转为 completed 并触发 complete_ttl
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "card_key": "deploy-job",
+                "card_mode": "process",
+                "auto_unpin_after": 300,
+                "complete_ttl": 3600,
+                "title": "构建发布",
+                "progress": {"label": "编译中", "percent": 40},
+            }
+        )
+        res_done = self.svc.patch_card(
+            "deploy-job",
+            {"progress": {"label": "发布完成", "percent": 100}},
+        )
+        msg = res_done["message"]
+        self.assertEqual(msg["card_mode"], "process")
+        self.assertEqual(msg["card_state"], "completed")
+        self.assertGreater(msg["started_at"], 0)
+        self.assertGreater(msg["finished_at"], 0)
+        self.assertGreater(msg["expires_at"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
