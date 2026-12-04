@@ -229,7 +229,7 @@ curl -X POST "https://your-domain/api/v1/push" \
   }'
 ```
 
-> **幂等推送**：携带 `Idempotency-Key: <任意字符串>` 请求头时，若 payload 未提供 `card_key`，服务端会用 `idem-<sha256(header)[:32]>` 作为 `card_key` 写入（原始 header 不进入业务），使重试天然按 `UNIQUE(owner_key_id, card_key)` upsert；同一 key 重放只产生一条消息、不重复投递。详见「与 x-bark-notifier 集成」。
+> **幂等推送**：携带 `Idempotency-Key: <任意字符串>` 请求头时，若 payload 未提供 `card_key`，服务端会用 `idem-<sha256(header)[:32]>` 作为 `card_key` 写入（原始 header 不进入业务），使重试天然按 `UNIQUE(owner_key_id, card_key)` upsert；同一 key 重放只产生一条消息、不重复投递。详见「轻量化客户端接入」。
 
 ### 3. 实时数据卡片原地静默刷新 (`PUT` / `PATCH /api/v1/cards/<key>`)
 
@@ -256,9 +256,9 @@ curl -X PATCH "https://your-domain/api/v1/cards/oil-beijing" \
   }'
 ```
 
-## 与 `x-bark-notifier` 集成
+## 轻量化客户端接入
 
-参见即插即用的客户端模板 [x_bark_notifier_poster_plugin.py](integrations/x_bark_notifier_poster_plugin.py)。客户端内置有界重试（指数退避 + jitter），仅对网络错误、429 与 5xx 重试，4xx 参数错误会立即失败。
+参见即拷即用、零第三方依赖的单文件客户端：Python 版 [poster_client.py](integrations/poster_client.py) 与 Node.js 版 [poster_client.mjs](integrations/poster_client.mjs)（说明见 [integrations/README.md](integrations/README.md)）。客户端内置有界重试（指数退避 + jitter），仅对网络错误、429 与 5xx 重试，4xx 参数错误会立即失败。
 
 **幂等重试**：客户端对每一次 `POST /api/v1/push` 都基于 `source + 规范化 payload` 的 sha256 生成稳定 `card_key`（`auto-<hex>`），并同时携带 `Idempotency-Key` 请求头；服务端在 payload 未提供 `card_key` 时，用 `idem-<sha256(Idempotency-Key)[:32]>` 作为 `card_key` 写入，使重试天然走 `UNIQUE(owner_key_id, card_key)` 的 upsert，且原始 header 内容不进入业务字段。因此同一逻辑消息重放只产生一条消息、不重复投递；换用不同的 `Idempotency-Key` 才是不同的消息。
 

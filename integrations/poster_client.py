@@ -1,12 +1,19 @@
-"""x-bark-notifier -> Poster 标准消息推送协议 (v1) 适配客户端。
+"""Poster 轻量级 Python 推送客户端（poster.push.v1）。
 
-可直接放入 x-bark-notifier 或任何 Python 自动化脚本中使用，零额外第三方依赖（仅用标准库 urllib）。
+单文件、零第三方依赖（仅使用 Python 标准库），可直接拷贝到任意 Python 项目中使用。
+内置功能：
+- 指数退避 + jitter 有界重试（仅重试 408/425/429/5xx 与网络异常，遵循 Retry-After）
+- 自动生成确定性幂等 card_key 与 Idempotency-Key，避免网络重试产生重复消息
+- 本机/私有网段自动绕过系统代理
+- 支持标准推送、极简文本推送、实时数据卡片（含 live_status/live_mode）、撤回与图片上传
 """
 from __future__ import annotations
 
 import hashlib
 import ipaddress
 import json
+import mimetypes
+from pathlib import Path
 import random
 import re
 import socket
@@ -17,14 +24,13 @@ import urllib.parse
 import urllib.request
 
 
-# Transient conditions only; 4xx (except 408/425/429) is a client error and
-# retrying it would just hammer the server with the same invalid request.
+# 仅对瞬时故障重试；其余 4xx 属于参数/鉴权错误，应立即失败。
 _RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 _CARD_PATH_RE = re.compile(r"/api/v1/cards/([^/?]+)")
 
 
 class PosterPushError(RuntimeError):
-    """请求失败，携带是否可重试的语义，便于调用方决定是否上层再试。"""
+    """推送请求失败异常，携带 HTTP 状态码与是否可重试语义。"""
 
     def __init__(self, message: str, *, status: int | None = None, retryable: bool = False):
         super().__init__(message)
@@ -43,15 +49,31 @@ def _is_local_target(base_url: str) -> bool:
         return False
 
 
+def _detect_image_content_type(data: bytes, filename: str = "") -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if filename:
+        guessed, _ = mimetypes.guess_type(filename)
+        if guessed:
+            return guessed
+    return "application/octet-stream"
+
+
 class PosterClient:
-    """轻量级 Poster 标准 v1 API 客户端，支持富文本推送、双语推文卡与实时数据卡原地刷新。"""
+    """轻量级 Poster 标准 v1 HTTP 客户端。"""
 
     def __init__(
         self,
         base_url: str,
         push_key: str,
         *,
-        source: str = "x-bark-notifier",
+        source: str = "poster-client",
         timeout: float = 10.0,
         bypass_proxy: bool | None = None,
         max_retries: int = 3,
@@ -74,7 +96,7 @@ class PosterClient:
 
     @staticmethod
     def _card_key_for(path: str, payload: dict[str, Any] | None) -> str:
-        """幂等键取业务 card_key，而不是随机值，保证同一张卡的重试可去重。"""
+        """优先提取业务 card_key 作为幂等键，保证同一卡片的重试可去重。"""
         if payload:
             for key in ("card_key", "collapse_key", "collapseKey", "id"):
                 value = payload.get(key)
@@ -84,12 +106,7 @@ class PosterClient:
         return urllib.parse.unquote(match.group(1)) if match else ""
 
     def _stable_card_key(self, payload: dict[str, Any]) -> str:
-        """H1：基于 source + 规范化 payload 的稳定幂等键。
-
-        对每一次 push 都生成确定性 card_key（内容 sha256），使重试天然走服务端
-        upsert，而不再只依赖可能丢失的 Idempotency-Key 请求头。规范化采用排序键
-        与紧凑分隔符，保证同一逻辑消息在字典序/空白差异下仍得到同一键。
-        """
+        """基于 source + 规范化 payload 生成确定性幂等 card_key（auto-<sha256[:32]>）。"""
         canonical = json.dumps(
             payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
         )
@@ -97,7 +114,6 @@ class PosterClient:
         return f"auto-{digest[:32]}"
 
     def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
-        # Exponential backoff with 0.5x~1x jitter; honour a numeric Retry-After.
         delay = min(self.backoff_max, self.backoff_base * (2 ** attempt))
         delay *= random.uniform(0.5, 1.0)
         if retry_after:
@@ -107,20 +123,27 @@ class PosterClient:
                 pass
         return delay
 
-    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _send_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | None = None,
+        content_type: str = "application/json; charset=utf-8",
+        idempotency_key: str = "",
+    ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        card_key = self._card_key_for(path, payload)
         attempts = self.max_retries + 1
         last_error: PosterPushError | None = None
 
         for attempt in range(attempts):
             req = urllib.request.Request(url, data=data, method=method)
             req.add_header("Authorization", f"Bearer {self.push_key}")
-            req.add_header("Content-Type", "application/json; charset=utf-8")
-            req.add_header("User-Agent", "PosterClient/1.0")
-            if card_key:
-                req.add_header("Idempotency-Key", f"{self.source}:{card_key}")
+            if data is not None and content_type:
+                req.add_header("Content-Type", content_type)
+            req.add_header("User-Agent", "PosterClient/1.1")
+            if idempotency_key:
+                req.add_header("Idempotency-Key", idempotency_key)
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     raw = resp.read().decode("utf-8")
@@ -140,75 +163,56 @@ class PosterClient:
                     raise last_error from None
                 time.sleep(self._retry_delay(attempt))
             except (ValueError, UnicodeDecodeError) as exc:
-                # A malformed success body is not transient: retrying could
-                # duplicate a push that the server already accepted.
                 raise PosterPushError(f"响应解析失败: {exc}") from None
 
         raise last_error or PosterPushError("请求失败")
 
-    def push(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """发送符合 Poster v1 规范的富文本/结构化消息。
+    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        card_key = self._card_key_for(path, payload)
+        idem = f"{self.source}:{card_key}" if card_key else ""
+        return self._send_raw(method, path, data=data, idempotency_key=idem)
 
-        所有 push 都携带稳定 card_key（基于 source + 规范化 payload 的 sha256），
-        即便 Idempotency-Key 请求头在重试中丢失，服务端仍会按 card_key upsert，
-        不会产生重复消息。
-        """
+    def push(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """发送符合 Poster v1 规范的富文本/结构化消息（自动注入幂等 card_key）。"""
         body = dict(payload)
-        stable_key = ""
         if not any(str(body.get(k) or "").strip() for k in ("card_key", "id", "collapse_key", "collapseKey")):
-            stable_key = self._stable_card_key(body)
-            body["card_key"] = stable_key
+            body["card_key"] = self._stable_card_key(body)
         body.setdefault("source", self.source)
         return self._request("POST", "/api/v1/push", body)
 
-    def push_bilingual_tweet(
+    def push_text(
         self,
+        title: str,
+        body: str = "",
         *,
-        author_name: str,
-        author_handle: str,
-        translation: str,
-        original: str,
-        tweet_url: str = "",
-        avatar_url: str = "",
-        images: list[str] | None = None,
-        channel: str = "social",
-        thread: str = "",
-        tags: list[str] | None = None,
+        channel: str = "",
+        subtitle: str = "",
+        url: str = "",
         level: str = "active",
+        tone: str = "",
+        tags: list[str] | None = None,
+        card_key: str = "",
+        **extra: Any,
     ) -> dict[str, Any]:
-        """推送标准双语对照推文卡（无 4KB 字符限制，自动整合画廊缩略图与一键跳原文）。"""
-        clean_handle = author_handle.strip().lstrip("@")
-        clean_zh = translation.strip()
-        clean_orig = original.strip()
-        imgs = [u.strip() for u in (images or []) if u and u.strip()]
-
-        actions: list[dict[str, Any]] = []
-        if tweet_url:
-            actions.append({"type": "open_url", "label": "查看原推 ↗", "url": tweet_url, "tone": "accent"})
-        if clean_zh:
-            actions.append({"type": "copy", "label": "复制译文", "value": clean_zh})
-
-        clean_tags = [t.strip().lstrip("#") for t in (tags or ["X", clean_handle]) if t and t.strip().lstrip("#")]
-
-        return self.push(
-            {
-                "channel": channel,
-                "thread": thread or f"@{clean_handle}",
-                "title": f"{author_name.strip()} (@{clean_handle})" if clean_handle else author_name.strip(),
-                "subtitle": "X 社媒动态",
-                "summary": (clean_zh or clean_orig)[:140],
-                "icon": avatar_url,
-                "images": imgs,
-                "url": tweet_url,
-                "tags": clean_tags,
-                "bilingual": {
-                    "translation": clean_zh,
-                    "original": clean_orig,
-                },
-                "actions": actions,
-                "level": level,
-            }
-        )
+        """极简文本推送快捷方法。"""
+        payload: dict[str, Any] = {"title": title, "level": level}
+        if body:
+            payload["body"] = body
+        if channel:
+            payload["channel"] = channel
+        if subtitle:
+            payload["subtitle"] = subtitle
+        if url:
+            payload["url"] = url
+        if tone:
+            payload["tone"] = tone
+        if tags:
+            payload["tags"] = list(tags)
+        if card_key:
+            payload["card_key"] = card_key
+        payload.update(extra)
+        return self.push(payload)
 
     def upsert_live_card(self, card_key: str, payload: dict[str, Any]) -> dict[str, Any]:
         """创建或全量更新实时数据卡片（默认静默不弹打扰通知）。"""
@@ -228,10 +232,13 @@ class PosterClient:
         subtitle: str | None = None,
         footer: str | None = None,
         tone: str | None = None,
+        live_status: str | None = None,
+        live_mode: str | None = None,
         notify: bool = False,
         level: str = "active",
+        **extra: Any,
     ) -> dict[str, Any]:
-        """原地静默增量刷新实时卡片（仅 Deep Merge 变化指标，记录趋势曲线，不新增历史记录）。"""
+        """原地增量刷新实时卡片（Deep Merge 变化指标，记录趋势曲线，不新增历史记录）。"""
         patch: dict[str, Any] = {"notify": notify, "level": level, "source": self.source}
         if metrics is not None:
             patch["metrics"] = metrics
@@ -247,8 +254,36 @@ class PosterClient:
             patch["footer"] = footer
         if tone is not None:
             patch["tone"] = tone
+        if live_status is not None:
+            patch["live_status"] = live_status
+        if live_mode is not None:
+            patch["live_mode"] = live_mode
+        patch.update(extra)
         return self._request("PATCH", f"/api/v1/cards/{urllib.parse.quote(card_key, safe='')}", patch)
 
     def delete_card(self, card_key: str) -> dict[str, Any]:
-        """撤回/删除指定卡片或消息。"""
+        """撤回并删除指定实时卡片。"""
         return self._request("DELETE", f"/api/v1/cards/{urllib.parse.quote(card_key, safe='')}")
+
+    def delete_message(self, message_id_or_card_key: str | int) -> dict[str, Any]:
+        """按消息 ID 或 card_key 撤回并删除普通消息。"""
+        return self._request(
+            "DELETE", f"/api/v1/messages/{urllib.parse.quote(str(message_id_or_card_key), safe='')}"
+        )
+
+    def upload_media(
+        self,
+        data_or_path: bytes | str | Path,
+        *,
+        content_type: str = "",
+    ) -> dict[str, Any]:
+        """上传图片（PNG/JPEG/WebP/GIF，<= 5MB）到 /api/v1/media，返回包含 url 的字典。"""
+        filename = ""
+        if isinstance(data_or_path, (str, Path)):
+            path = Path(data_or_path)
+            filename = path.name
+            raw = path.read_bytes()
+        else:
+            raw = bytes(data_or_path)
+        mime = content_type.strip() or _detect_image_content_type(raw, filename)
+        return self._send_raw("POST", "/api/v1/media", data=raw, content_type=mime)
