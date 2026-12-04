@@ -1170,6 +1170,8 @@
     }
   }
 
+  const expandedChannelParents = new Set();
+
   function renderChannelsPage() {
     const grid = $('channels-grid');
     const badge = $('channels-count-badge');
@@ -1195,129 +1197,159 @@
       }
     });
 
-    const ordered = [];
-    topLevel.forEach((ch) => {
-      ordered.push(ch);
-      const kids = childrenByParent.get(ch.id) || [];
-      kids.forEach((k) => ordered.push(k));
-    });
+    const openChannel = (ch) => {
+      const hiddenInInbox = ch.show_in_inbox === 0 || ch.show_in_inbox === false;
+      if (!hiddenInInbox) {
+        state.channel = ch.id;
+        state.page = 1;
+        renderChannelCapsules();
+        window.AUI.switchPage('p-inbox', '收件箱');
+        loadMessages();
+      } else if ((ch.live_cards || 0) > 0) {
+        window.AUI.switchPage('p-cards', '实时卡');
+      }
+    };
 
-    ordered.forEach((ch) => {
-      const isSub = Boolean(ch.parent_id);
-      const parentCh = isSub ? state.channels.find((c) => c.id === ch.parent_id) : null;
-      const kids = childrenByParent.get(ch.id) || [];
+    const deleteChannelItem = async (ch, kidsCount) => {
+      const confirmMsg = kidsCount > 0
+        ? `删除频道「${ch.name}」？历史消息将归入「综合」，其下 ${kidsCount} 个子分类将自动提升为顶级分类。`
+        : `删除频道「${ch.name}」？频道下的历史消息将自动归入「综合」频道。`;
+      const ok = window.AUI && window.AUI.confirm
+        ? await window.AUI.confirm(confirmMsg, { title: '确认删除频道', confirmText: '删除', danger: true })
+        : window.confirm(confirmMsg);
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/app/channels/${encodeURIComponent(ch.id)}`, { method: 'DELETE' });
+        toast('频道已删除', 'success');
+        await refreshBootstrap();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
 
-      const card = document.createElement('div');
-      card.className = 'channel-card' + (isSub ? ' is-subchannel' : '');
+    const buildRow = (ch, isSub, kids) => {
+      const hasKids = !isSub && kids.length > 0;
+      const isExpanded = hasKids && expandedChannelParents.has(ch.id);
+      const hiddenInInbox = ch.show_in_inbox === 0 || ch.show_in_inbox === false;
 
-      const head = document.createElement('div');
-      head.className = 'channel-card-head';
+      const row = document.createElement('div');
+      row.className = 'channel-row' + (isSub ? ' is-subchannel' : '') + (hasKids ? ' has-children' : '');
+
       const idBox = document.createElement('div');
       idBox.className = 'channel-card-id';
       const ico = document.createElement('div');
-      ico.className = 'channel-ico';
+      ico.className = 'channel-ico' + (isSub ? ' sm' : '');
       ico.appendChild(buildChannelIconNode(ch.icon, 'channel-ico-img', '📌'));
+
       const nameWrap = document.createElement('div');
-      const nameEl = document.createElement('div');
+      nameWrap.className = 'channel-row-meta';
+      const titleLine = document.createElement('div');
+      titleLine.className = 'channel-row-title';
+      const nameEl = document.createElement('span');
       nameEl.style.fontWeight = '700';
-      nameEl.textContent = isSub ? `↳ ${ch.name}` : ch.name;
-      const slugEl = document.createElement('div');
-      slugEl.className = 'muted-hint mono';
-      slugEl.textContent = parentCh ? `${parentCh.name} · ${ch.id}` : (kids.length ? `${ch.id} · ${kids.length} 个子分类` : ch.id);
-      nameWrap.append(nameEl, slugEl);
+      nameEl.textContent = ch.name;
+      titleLine.appendChild(nameEl);
+
+      if (hasKids) {
+        const expPill = document.createElement('span');
+        expPill.className = 'channel-sub-toggle';
+        expPill.textContent = `${kids.length} 子类 ${isExpanded ? '▾' : '▸'}`;
+        titleLine.appendChild(expPill);
+      }
+
+      const subLine = document.createElement('div');
+      subLine.className = 'muted-hint mono channel-row-sub';
+      let statText = `${ch.id} · 消息 ${ch.total || 0}`;
+      if (ch.live_cards > 0) statText += ` · 实时卡 ${ch.live_cards}`;
+      if (ch.quiet_start && ch.quiet_end) statText += ` · 🌙 ${ch.quiet_start}-${ch.quiet_end}`;
+      if (ch.retention_days > 0) statText += ` · 留存${ch.retention_days}天`;
+      subLine.textContent = statText;
+      nameWrap.append(titleLine, subLine);
       idBox.append(ico, nameWrap);
 
-      const hiddenInInbox = ch.show_in_inbox === 0 || ch.show_in_inbox === false;
+      const right = document.createElement('div');
+      right.className = 'channel-row-right';
+
       const unreadTag = document.createElement('span');
       if (hiddenInInbox) {
         unreadTag.className = 'tag neutral';
-        unreadTag.textContent = '收件箱已隐藏';
+        unreadTag.textContent = '已隐藏';
       } else {
         unreadTag.className = `tag ${ch.unread > 0 ? (ch.color || 'accent') : 'neutral'} tabular`;
         unreadTag.textContent = ch.unread > 0 ? `${ch.unread} 未读` : '已读完';
       }
-      head.append(idBox, unreadTag);
-      card.appendChild(head);
-
-      const stats = document.createElement('div');
-      stats.className = 'channel-stats';
-      stats.textContent = `消息 ${ch.total || 0} · 实时卡 ${ch.live_cards || 0}`;
-      if (ch.quiet_start && ch.quiet_end) {
-        stats.textContent += ` · 🌙 ${ch.quiet_start}-${ch.quiet_end}`;
-      }
-      if (ch.retention_days > 0) {
-        stats.textContent += ` · 保留${ch.retention_days}天`;
-      }
-      card.appendChild(stats);
+      right.appendChild(unreadTag);
 
       const acts = document.createElement('div');
-      acts.className = 'channel-card-actions';
-
-      if (!hiddenInInbox) {
-        const viewBtn = document.createElement('button');
-        viewBtn.type = 'button';
-        viewBtn.className = 'pill-btn sm';
-        viewBtn.textContent = '查看消息';
-        viewBtn.addEventListener('click', () => {
-          state.channel = ch.id;
-          state.page = 1;
-          renderChannelCapsules();
-          window.AUI.switchPage('p-inbox', '收件箱');
-          loadMessages();
-        });
-        acts.append(viewBtn);
-      } else if ((ch.live_cards || 0) > 0) {
-        const cardsBtn = document.createElement('button');
-        cardsBtn.type = 'button';
-        cardsBtn.className = 'pill-btn sm';
-        cardsBtn.textContent = '查看实时卡';
-        cardsBtn.addEventListener('click', () => {
-          window.AUI.switchPage('p-cards', '实时卡');
-        });
-        acts.append(cardsBtn);
-      }
+      acts.className = 'channel-row-actions';
+      acts.addEventListener('click', (e) => e.stopPropagation());
 
       if (!isSub) {
         const addSubBtn = document.createElement('button');
         addSubBtn.type = 'button';
         addSubBtn.className = 'pill-btn sm';
-        addSubBtn.textContent = '+ 子分类';
+        addSubBtn.textContent = '+ 子类';
         addSubBtn.addEventListener('click', () => openChannelModal(null, ch.id));
-        acts.append(addSubBtn);
+        acts.appendChild(addSubBtn);
       }
-
       const editBtn = document.createElement('button');
       editBtn.type = 'button';
       editBtn.className = 'pill-btn sm';
       editBtn.textContent = '编辑';
       editBtn.addEventListener('click', () => openChannelModal(ch));
+      acts.appendChild(editBtn);
 
-      acts.append(editBtn);
       if (ch.id !== 'default') {
         const delBtn = document.createElement('button');
         delBtn.type = 'button';
         delBtn.className = 'pill-btn sm danger-soft';
         delBtn.textContent = '删除';
-        delBtn.addEventListener('click', async () => {
-          const confirmMsg = kids.length > 0
-            ? `删除频道「${ch.name}」？历史消息将归入「综合」，其下 ${kids.length} 个子分类将自动提升为顶级分类。`
-            : `删除频道「${ch.name}」？频道下的历史消息将自动归入「综合」频道。`;
-          const ok = window.AUI && window.AUI.confirm
-            ? await window.AUI.confirm(confirmMsg, { title: '确认删除频道', confirmText: '删除', danger: true })
-            : window.confirm(confirmMsg);
-          if (!ok) return;
-          try {
-            await apiFetch(`/api/app/channels/${encodeURIComponent(ch.id)}`, { method: 'DELETE' });
-            toast('频道已删除', 'success');
-            await refreshBootstrap();
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        });
+        delBtn.addEventListener('click', () => deleteChannelItem(ch, kids.length));
         acts.appendChild(delBtn);
       }
-      card.appendChild(acts);
-      grid.appendChild(card);
+      right.appendChild(acts);
+      row.append(idBox, right);
+
+      row.addEventListener('click', () => {
+        if (hasKids) {
+          if (expandedChannelParents.has(ch.id)) expandedChannelParents.delete(ch.id);
+          else expandedChannelParents.add(ch.id);
+          renderChannelsPage();
+        } else {
+          openChannel(ch);
+        }
+      });
+
+      return row;
+    };
+
+    topLevel.forEach((ch) => {
+      const kids = childrenByParent.get(ch.id) || [];
+      const group = document.createElement('div');
+      group.className = 'channel-group-card';
+      group.appendChild(buildRow(ch, false, kids));
+
+      if (kids.length > 0 && expandedChannelParents.has(ch.id)) {
+        const subList = document.createElement('div');
+        subList.className = 'channel-sublist';
+        kids.forEach((sub) => {
+          subList.appendChild(buildRow(sub, true, []));
+        });
+        const foot = document.createElement('div');
+        foot.className = 'channel-sublist-foot';
+        const hiddenInInbox = ch.show_in_inbox === 0 || ch.show_in_inbox === false;
+        if (!hiddenInInbox) {
+          const viewAllBtn = document.createElement('button');
+          viewAllBtn.type = 'button';
+          viewAllBtn.className = 'link-btn';
+          viewAllBtn.textContent = `查看全部「${ch.name}」消息 ›`;
+          viewAllBtn.addEventListener('click', () => openChannel(ch));
+          foot.appendChild(viewAllBtn);
+        }
+        subList.appendChild(foot);
+        group.appendChild(subList);
+      }
+      grid.appendChild(group);
     });
   }
 
