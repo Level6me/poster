@@ -968,6 +968,36 @@ class PosterService:
             )
         return deleted
 
+    def clear_channel_messages(
+        self,
+        channel_id: str,
+        *,
+        owner_key_id: int | None = None,
+        include_live_cards: bool = False,
+    ) -> dict[str, Any]:
+        """清空指定频道（若为父分类则同步清空其下子分类）在当前信箱中的消息内容。"""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            raise ValueError("缺少频道标识")
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        with self.db.tx(write=True) as conn:
+            ch_row = conn.execute("SELECT id FROM channels WHERE id=?", (cid,)).fetchone()
+            if not ch_row:
+                raise ValueError("频道不存在")
+            kind_clause = "" if include_live_cards else "AND kind='message'"
+            rows = conn.execute(
+                f"SELECT id, card_key, owner_key_id FROM messages "
+                f"WHERE (channel_id=? OR channel_id IN (SELECT id FROM channels WHERE parent_id=?)) "
+                f"AND owner_key_id=? {kind_clause}",
+                (cid, cid, owner),
+            ).fetchall()
+            deleted = self._delete_message_rows(conn, rows)
+            unread = self.unread_count(conn, owner_key_id=owner)
+        channels = self.list_channels(owner_key_id=owner)
+        if deleted > 0:
+            self._publish_owner_scoped("badge_sync", {"channel": cid, "cleared": deleted})
+        return {"ok": True, "channel": cid, "deleted": deleted, "unread": unread, "channels": channels}
+
     # ---------- Devices (Web Push & APNs Subscriptions) ----------
     def register_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
