@@ -3478,7 +3478,6 @@
     if (state.query) qs.set('q', state.query);
     if (state.unreadOnly) qs.set('unread', '1');
     if (state.starredOnly) qs.set('starred', '1');
-    if (!isThreadMode) qs.set('lite', '1');
     qs.set('limit', String(state.pageSize));
     qs.set('offset', '0');
 
@@ -3527,7 +3526,6 @@
     if (state.query) qs.set('q', state.query);
     if (state.unreadOnly) qs.set('unread', '1');
     if (state.starredOnly) qs.set('starred', '1');
-    if (!isThreadMode) qs.set('lite', '1');
     qs.set('limit', String(state.pageSize));
     qs.set('offset', String(nextOffset));
 
@@ -3586,7 +3584,6 @@
     if (state.query) qs.set('q', state.query);
     if (state.unreadOnly) qs.set('unread', '1');
     if (state.starredOnly) qs.set('starred', '1');
-    qs.set('lite', '1');
     qs.set('limit', String(limit));
     qs.set('offset', '0');
     try {
