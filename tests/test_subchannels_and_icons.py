@@ -126,6 +126,29 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertEqual(ch_after_del["ops.prod"]["parent_id"], "")
         self.assertEqual(ch_after_del["ops.db"]["parent_id"], "")
 
+    def test_clear_channel_messages_parent_and_child(self):
+        self.svc.push({"channel": "social/x", "title": "X 推文 1"})
+        self.svc.push({"channel": "social/x", "title": "X 推文 2"})
+        self.svc.push({"channel": "social/weibo", "title": "微博动态 1"})
+        self.svc.push({"channel": "default", "title": "综合消息 1"})
+        self.svc.push({"channel": "social/x", "mode": "upsert", "card_key": "social-live", "title": "实时卡不应被清"})
+
+        # 清空子分类仅清空该子分类普通消息，保留其他子分类和实时卡
+        res_sub = self.svc.clear_channel_messages("social.x")
+        self.assertTrue(res_sub["ok"])
+        self.assertEqual(res_sub["deleted"], 2)
+        self.assertEqual(self.svc.list_messages(channel="social.x", kind="message")["total"], 0)
+        self.assertEqual(self.svc.list_messages(channel="social.weibo", kind="message")["total"], 1)
+        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 1)
+
+        # 清空父分类同步清空其下剩余子分类，不影响 default
+        self.svc.push({"channel": "social", "title": "父分类直属消息"})
+        res_parent = self.svc.clear_channel_messages("social")
+        self.assertEqual(res_parent["deleted"], 2)
+        self.assertEqual(self.svc.list_messages(channel="social", kind="message")["total"], 0)
+        self.assertEqual(self.svc.list_messages(channel="default", kind="message")["total"], 1)
+        self.assertEqual(res_parent["unread"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

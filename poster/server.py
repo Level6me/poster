@@ -1646,6 +1646,23 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
+            m_ch_clear = re.fullmatch(r"/api/app/channels/([^/]+)/clear", path)
+            if m_ch_clear:
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                cid = urllib.parse.unquote(m_ch_clear.group(1))
+                try:
+                    res = self.svc.clear_channel_messages(
+                        cid,
+                        owner_key_id=owner,
+                        include_live_cards=bool(body.get("include_live_cards", False)),
+                    )
+                except ValueError as exc:
+                    status_code = 404 if "不存在" in str(exc) else 400
+                    self._respond_json(status_code, {"error": "validation_error", "message": str(exc)})
+                    return
+                self._respond_json(200, res)
+                return
             if path == "/api/app/devices":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
