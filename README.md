@@ -25,7 +25,25 @@ Poster 是一款以 **PWA 优先 + 原生 Web Push (RFC 8291 / VAPID)** 为核�
 
 ## 快速启动
 
-### Docker Compose（推荐）
+### 一键部署 / 更新 / 卸载脚本（推荐）
+
+基于 Docker Compose 的全流程脚本 [deploy.sh](deploy.sh)，自动处理 `./data` 目录 `uid 1000` 权限、`.env` 初始化与随机密码生成、更新前 SQLite 自动热备、容器重建、`/health` 健康探针与快捷命令 `poster-ctl`：
+
+```bash
+# 远端服务器一行全新安装（默认装到 /opt/poster，可用 --dir 指定目录）
+curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install
+
+# 已安装后一键更新（自动热备数据库 + 拉取代码 + 重建重启 + 健康校验）
+poster-ctl update    # 或在项目目录执行 ./deploy.sh update
+
+# 一键卸载（默认安全保留 ./data 与 .env；加 --purge 彻底清除全部数据）
+poster-ctl uninstall
+# poster-ctl uninstall --purge
+
+# 常用运维命令：status / logs / restart / backup（直接运行 ./deploy.sh 可进入中文交互菜单）
+```
+
+### Docker Compose（手动）
 
 ```bash
 cd /home/ubuntu/poster

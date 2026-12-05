@@ -193,6 +193,47 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertGreater(msg["finished_at"], 0)
         self.assertGreater(msg["expires_at"], 0)
 
+    def test_clear_channel_http_route(self):
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+        from poster.server import PosterHTTPServer
+
+        key = self.svc.create_push_key("clear-route")["token"]
+        owner = self.svc.verify_push_key(key)["id"]
+        self.svc.push({"channel": "ops/prod", "title": "路由清空测试"}, owner_key_id=owner)
+
+        srv = PosterHTTPServer(("127.0.0.1", 0), self.svc)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/app/channels/ops/clear",
+                data=b'{"include_live_cards":false}',
+                headers={"X-Poster-Key": key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["deleted"], 1)
+
+            req404 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/app/channels/nonexistent/clear",
+                data=b"{}",
+                headers={"X-Poster-Key": key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req404, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
