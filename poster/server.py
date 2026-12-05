@@ -1650,7 +1650,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             if m_ch_clear:
                 if not self._require_mailbox_write(owner, is_admin):
                     return
-                cid = urllib.parse.unquote(m_ch_clear.group(1))
+                cid = unquote(m_ch_clear.group(1))
                 try:
                     res = self.svc.clear_channel_messages(
                         cid,
