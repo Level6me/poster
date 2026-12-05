@@ -28,8 +28,8 @@ client.push({
 })
 
 # 3. 实时卡片创建与静默增量刷新
-client.upsert_live_card("job-42", {"channel": "ci", "title": "发布任务 #42", "live_mode": "task", "live_status": "running"})
-client.patch_live_card("job-42", progress=100, live_status="done", notify=True)
+client.upsert_live_card("job-42", {"channel": "ci", "title": "发布任务 #42", "card_mode": "process", "card_state": "live"})
+client.patch_live_card("job-42", progress=100, state_label="发布完成", notify=True)
 
 # 4. 上传图片并附带推送
 media = client.upload_media("./report.png")
@@ -46,6 +46,6 @@ const client = new PosterClient("https://poster.example.com", "pst_your_push_key
 });
 
 await client.pushText("构建完成", "v1.2.0 已部署至生产环境", { channel: "ci", tone: "success" });
-await client.upsertLiveCard("job-42", { channel: "ci", title: "发布任务 #42", live_mode: "task", live_status: "running" });
-await client.patchLiveCard("job-42", { progress: 100, live_status: "done", notify: true });
+await client.upsertLiveCard("job-42", { channel: "ci", title: "发布任务 #42", card_mode: "process", card_state: "live" });
+await client.patchLiveCard("job-42", { progress: 100, state_label: "发布完成", notify: true });
 ```

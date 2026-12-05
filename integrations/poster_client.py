@@ -232,8 +232,12 @@ class PosterClient:
         subtitle: str | None = None,
         footer: str | None = None,
         tone: str | None = None,
-        live_status: str | None = None,
-        live_mode: str | None = None,
+        card_mode: str | None = None,
+        card_state: str | None = None,
+        state_label: str | None = None,
+        stale_after: int | None = None,
+        auto_unpin_after: int | None = None,
+        complete_ttl: int | None = None,
         notify: bool = False,
         level: str = "active",
         **extra: Any,
@@ -254,10 +258,18 @@ class PosterClient:
             patch["footer"] = footer
         if tone is not None:
             patch["tone"] = tone
-        if live_status is not None:
-            patch["live_status"] = live_status
-        if live_mode is not None:
-            patch["live_mode"] = live_mode
+        if card_mode is not None:
+            patch["card_mode"] = card_mode
+        if card_state is not None:
+            patch["card_state"] = card_state
+        if state_label is not None:
+            patch["state_label"] = state_label
+        if stale_after is not None:
+            patch["stale_after"] = stale_after
+        if auto_unpin_after is not None:
+            patch["auto_unpin_after"] = auto_unpin_after
+        if complete_ttl is not None:
+            patch["complete_ttl"] = complete_ttl
         patch.update(extra)
         return self._request("PATCH", f"/api/v1/cards/{urllib.parse.quote(card_key, safe='')}", patch)
 

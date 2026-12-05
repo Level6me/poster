@@ -432,7 +432,8 @@ class TestPosterHTTPServer(unittest.TestCase):
         r3 = client.patch_live_card(
             "oil-plugin",
             metrics={"92": {"value": "7.42", "delta": "-0.08"}},
-            live_status="live",
+            card_mode="persistent",
+            card_state="live",
         )
         self.assertEqual(r3["revision"], 2)
         self.assertFalse(r3["notified"])
