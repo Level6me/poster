@@ -15,6 +15,10 @@ services:
       POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-mailto:noreply@poster.app}"
       POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:-}"
       POSTER_ALLOW_PUBLIC: "${POSTER_ALLOW_PUBLIC:-}"
+      # 开启后，已设置 POSTER_ADMIN_PASSWORD 时全新 /api/v1/register 需携带管理密码。
+      POSTER_REQUIRE_PASSWORD_FOR_REGISTER: "${POSTER_REQUIRE_PASSWORD_FOR_REGISTER:-0}"
+      # 单个有效密钥的推送频控上限（次/60s，默认 240）。
+      POSTER_PUSH_RATE_LIMIT: "${POSTER_PUSH_RATE_LIMIT:-240}"
       # 公开模式默认只读：匿名写操作需显式开启 POSTER_ALLOW_PUBLIC_WRITES=1
       # (1/true/yes/on) 才放行；留空时仅持有设备密钥/管理会话的调用方可写。
       POSTER_ALLOW_PUBLIC_WRITES: "${POSTER_ALLOW_PUBLIC_WRITES:-}"
