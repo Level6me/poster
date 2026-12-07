@@ -716,8 +716,8 @@ class _SafeHTMLSanitizer(HTMLParser):
                     if u:
                         clean_attrs.append(f'href="{_html_mod.escape(u, quote=True)}"')
             elif k == "src" and t == "img":
-                # L4：sandbox <img> 同样禁止私网（本地 /media 仍允许）。
-                u = safe_media_url(v, allow_private=False) if self.mode == "sandbox" else safe_media_url(v)
+                # 统一禁止内网/私网地址图片，仅允许本地 /media 与公网图片，防止客户端内网探测。
+                u = safe_media_url(v, allow_private=False)
                 if u:
                     clean_attrs.append(f'src="{_html_mod.escape(u, quote=True)}"')
             elif k in {"alt", "title", "dir", "lang", "align"}:

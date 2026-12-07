@@ -683,6 +683,8 @@ class PosterService:
                 parent["live_cards"] += item["direct_live_cards"]
         return out
 
+    _MAX_GLOBAL_CHANNELS = 200
+
     def ensure_channel(
         self,
         conn,
@@ -694,17 +696,28 @@ class PosterService:
         icon: str = "",
         icon_force: bool = False,
         color: str = "",
+        allow_mutate_existing: bool = True,
     ) -> dict[str, Any]:
         clean_parent = ""
         parent_row: dict[str, Any] | None = None
         if parent_id and parent_id != channel_id and channel_id != "default":
             clean_parent = _SAFE_SLUG_RE.sub("-", parent_id.strip()).strip("-").lower()[:48]
             if clean_parent and clean_parent != channel_id:
-                parent_row = self.ensure_channel(conn, clean_parent, parent_display or clean_parent)
+                parent_row = self.ensure_channel(
+                    conn,
+                    clean_parent,
+                    parent_display or clean_parent,
+                    allow_mutate_existing=allow_mutate_existing,
+                )
                 if str(parent_row.get("parent_id") or ""):
                     # 最多两级分类：若父级本身已是子分类，回退其顶层父级。
                     clean_parent = str(parent_row["parent_id"])
-                    parent_row = self.ensure_channel(conn, clean_parent, clean_parent)
+                    parent_row = self.ensure_channel(
+                        conn,
+                        clean_parent,
+                        clean_parent,
+                        allow_mutate_existing=allow_mutate_existing,
+                    )
             else:
                 clean_parent = ""
 
@@ -716,14 +729,17 @@ class PosterService:
             rec = dict(row)
             updates: list[str] = []
             params: list[Any] = []
-            if clean_parent and not str(rec.get("parent_id") or "") and channel_id != "default":
-                updates.append("parent_id=?")
-                params.append(clean_parent)
-            if norm_icon and (icon_force or not int(rec.get("icon_locked") or 0)) and rec.get("icon") != norm_icon:
-                updates.append("icon=?")
-                params.append(norm_icon)
-                if icon_force:
-                    updates.append("icon_locked=0")
+            # 仅允许管理员或默认信箱密钥在推送时覆写已有全局频道的父级/图标，
+            # 防止任意自注册或普通推送密钥篡改全局频道图标或强行解锁 icon_locked。
+            if allow_mutate_existing:
+                if clean_parent and not str(rec.get("parent_id") or "") and channel_id != "default":
+                    updates.append("parent_id=?")
+                    params.append(clean_parent)
+                if norm_icon and (icon_force or not int(rec.get("icon_locked") or 0)) and rec.get("icon") != norm_icon:
+                    updates.append("icon=?")
+                    params.append(norm_icon)
+                    if icon_force:
+                        updates.append("icon_locked=0")
             if updates:
                 params.append(channel_id)
                 conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id=?", params)
@@ -735,6 +751,13 @@ class PosterService:
                     rec["effective_quiet_start"] = p_rec["quiet_start"]
                     rec["effective_quiet_end"] = p_rec["quiet_end"]
             return rec
+
+        # 全局频道总数上限防护，防止恶意密钥批量推送随机频道名污染全局列表。
+        ch_count = int(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0])
+        if ch_count >= self._MAX_GLOBAL_CHANNELS and channel_id != "default":
+            fallback = conn.execute("SELECT * FROM channels WHERE id='default'").fetchone()
+            if fallback:
+                return dict(fallback)
 
         now = time.time()
         name = (display_name or channel_id).strip()[:48]
@@ -1532,6 +1555,7 @@ class PosterService:
             )
             return {"ok": True, "archived": False, "delivery": delivery}
 
+        is_privileged_channel_owner = (owner_key_id is None) or (owner == self.default_owner_key_id())
         with self.db.tx(write=True) as conn:
             ch = self.ensure_channel(
                 conn,
@@ -1542,7 +1566,9 @@ class PosterService:
                 icon=p.get("channel_icon", ""),
                 icon_force=bool(p.get("channel_icon_force")),
                 color=p.get("channel_color", ""),
+                allow_mutate_existing=is_privileged_channel_owner,
             )
+            p["channel"] = str(ch.get("id") or p["channel"])
             effective_level = p["level"]
             q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
             q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))

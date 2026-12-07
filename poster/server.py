@@ -77,7 +77,14 @@ class _RateLimiter:
                 for k in stale:
                     self._hits.pop(k, None)
                 if len(self._hits) >= self._max_keys:
-                    self._hits.clear()
+                    # 优先淘汰未达封禁阈值的最旧键，避免大量单次噪声 IP 挤出已触发封禁的攻击者记录。
+                    evict_n = max(1, self._max_keys // 10)
+                    oldest = sorted(
+                        self._hits.items(),
+                        key=lambda kv: (len(kv[1]) >= self._max, kv[1][-1] if kv[1] else 0.0),
+                    )[:evict_n]
+                    for k, _ in oldest:
+                        self._hits.pop(k, None)
             dq = self._hits.setdefault(key, deque())
             while dq and dq[0] <= cutoff:
                 dq.popleft()
@@ -222,8 +229,16 @@ class PosterHTTPServer(ThreadingHTTPServer):
         # 读路径的无效密钥尝试单独记到 read_key_limiter，避免读请求耗尽写限流额度。
         self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
         self.read_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
+        try:
+            push_rate_limit = max(10, int(os.getenv("POSTER_PUSH_RATE_LIMIT", "240")))
+        except ValueError:
+            push_rate_limit = 240
+        self.valid_push_limiter = _RateLimiter(max_attempts=push_rate_limit, window_seconds=60.0)
         self.media_limiter = _RateLimiter(max_attempts=20, window_seconds=60.0)
         self.webhook_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        self.require_password_for_register = os.getenv(
+            "POSTER_REQUIRE_PASSWORD_FOR_REGISTER", ""
+        ).strip().lower() in ("1", "true", "yes", "on")
         self._req_sem = threading.BoundedSemaphore(max(8, max_concurrent_requests))
         self._req_local = threading.local()
         super().__init__(server_address, PosterHandler)
@@ -622,6 +637,52 @@ class PosterHandler(BaseHTTPRequestHandler):
         self._respond_json(403, {"error": "forbidden", "message": "该操作需要设备密钥或已开启公开写权限"})
         return False
 
+    def _require_device_binding_proof(self, owner: int | None, is_admin: bool, body: dict[str, Any]) -> bool:
+        """绑定新推送设备（APNs / WebPush / Live Activity）时校验 device_secret，
+        防止仅泄露的发件 push_key 绕过 /api/v1/register 证明机制私自挂载窃听设备。
+        """
+        if is_admin or self._public_write_allowed(owner):
+            return True
+        if owner is None:
+            self._respond_json(403, {"error": "forbidden", "message": "缺少信箱身份"})
+            return False
+        with self.svc.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT device_secret_hash FROM push_keys WHERE id=?", (int(owner),)
+            ).fetchone()
+        stored_hash = str(row["device_secret_hash"] or "") if row else ""
+        if not stored_hash:
+            # 旧库未签发 device_secret_hash 的密钥保持向后兼容。
+            return True
+        supplied = (
+            self.headers.get("X-Poster-Device-Secret", "").strip()
+            or str(body.get("device_secret") or "").strip()
+        )
+        if supplied and hmac.compare_digest(
+            hashlib.sha256(supplied.encode("utf-8")).hexdigest(), stored_hash
+        ):
+            return True
+        self._respond_json(
+            403,
+            {
+                "error": "device_binding_requires_proof",
+                "message": "绑定设备需要提供有效的设备注册证明 (device_secret)",
+            },
+        )
+        return False
+
+    def _check_valid_push_rate_limit(self, key_rec: dict[str, Any]) -> bool:
+        """对有效密钥的推送请求施加每密钥+IP 频控，防单密钥刷爆 SQLite。返回 True 表示已超限并响应 429。"""
+        limiter: _RateLimiter | None = getattr(self.server, "valid_push_limiter", None)
+        if limiter is None:
+            return False
+        bucket = f"k:{int(key_rec['id'])}:{self._client_ip()}"
+        if limiter.is_limited(bucket):
+            self._respond_json(429, {"error": "rate_limited", "message": "推送频率超过上限，请稍后重试"})
+            return True
+        limiter.record(bucket)
+        return False
+
     def _require_global_write(self, owner: int | None, is_admin: bool) -> bool:
         """全局资源写操作（频道）：管理端 / 显式开启的公开默认信箱。
 
@@ -950,6 +1011,41 @@ class PosterHandler(BaseHTTPRequestHandler):
         fname = f"{digest}{ext}"
         fpath = self._media_dir() / fname
         if not fpath.exists():
+            # 写入前实时校验媒体目录配额，超限时先同步清理过期/最旧媒体，防止突发上传写爆磁盘。
+            try:
+                max_mb = max(0.0, float(os.getenv("POSTER_MEDIA_MAX_MB", "1024")))
+            except ValueError:
+                max_mb = 1024.0
+            if max_mb > 0:
+                quota_bytes = int(max_mb * 1024 * 1024)
+                media_dir = self._media_dir()
+                cur_bytes = 0
+                try:
+                    with os.scandir(media_dir) as it:
+                        for entry in it:
+                            if entry.is_file() and ".tmp." not in entry.name:
+                                try:
+                                    cur_bytes += entry.stat().st_size
+                                except OSError:
+                                    pass
+                except OSError:
+                    cur_bytes = 0
+                if cur_bytes + len(img_bytes) > quota_bytes:
+                    self.svc.cleanup_media_files(media_dir=media_dir, max_mb=max_mb)
+                    cur_bytes = 0
+                    try:
+                        with os.scandir(media_dir) as it:
+                            for entry in it:
+                                if entry.is_file() and ".tmp." not in entry.name:
+                                    try:
+                                        cur_bytes += entry.stat().st_size
+                                    except OSError:
+                                        pass
+                    except OSError:
+                        cur_bytes = 0
+                    if cur_bytes + len(img_bytes) > quota_bytes:
+                        self._respond_json(507, {"error": "storage_full", "message": "媒体存储已达配额上限"})
+                        return
             tmp_path = fpath.with_suffix(ext + f".tmp.{secrets.token_hex(4)}")
             tmp_path.write_bytes(img_bytes)
             tmp_path.replace(fpath)
@@ -1008,6 +1104,17 @@ class PosterHandler(BaseHTTPRequestHandler):
                 grant_session = True
 
         existing_key = str(body.get("key") or "").strip()
+        if (
+            not existing_key
+            and expected
+            and getattr(self.server, "require_password_for_register", False)
+            and not grant_session
+        ):
+            self._respond_json(
+                403,
+                {"error": "registration_restricted", "message": "当前服务已开启受限注册，需要提供管理员密码"},
+            )
+            return
         key_rec = self.svc.verify_push_key(existing_key) if existing_key else None
         if existing_key and not key_rec:
             # 携带 key 但校验失败：拒绝，避免静默创建新信箱造成误绑/枚举。
@@ -1230,6 +1337,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             return True
         if not key_rec:
             self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
+            return True
+        if self._check_valid_push_rate_limit(key_rec):
             return True
 
         payload: dict[str, Any] = {}
@@ -1467,6 +1576,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
                 return
+            if self._check_valid_push_rate_limit(key_rec):
+                return
             try:
                 payload = self._query_dict(parsed.query)
                 payload.update(self._read_json_body())
@@ -1666,6 +1777,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             if path == "/api/app/devices":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
+                if not self._require_device_binding_proof(owner, is_admin, body):
+                    return
                 # 客户端提交的 device_id 仅作展示字段，绝不当作设备所有权证明；
                 # 设备归属完全由本次请求的信箱 (owner) 决定。device_secret 是注册
                 # 接口的凭证，不应透传到设备表。
@@ -1694,8 +1807,11 @@ class PosterHandler(BaseHTTPRequestHandler):
             if path == "/api/app/devices/live-activity":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
+                if not self._require_device_binding_proof(owner, is_admin, body):
+                    return
                 try:
-                    self._respond_json(200, self.svc.register_live_activity(body, owner_key_id=owner))
+                    la_body = {k: v for k, v in body.items() if k != "device_secret"}
+                    self._respond_json(200, self.svc.register_live_activity(la_body, owner_key_id=owner))
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
@@ -1723,6 +1839,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 # 匿名 / 公开模式仍禁止（沿用 _require_admin 的 403 语义）。
                 if not (is_admin or getattr(self, "_device_key_present", False)):
                     self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限或有效的设备密钥"})
+                    return
+                if not is_admin:
+                    limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
+                    ip = self._client_ip()
+                    if limiter.is_limited(ip):
+                        self._respond_json(429, {"error": "rate_limited", "message": "创建密钥过于频繁，请稍后重试"})
+                        return
+                    limiter.record(ip)
+                with self.svc.db.tx(write=False) as conn:
+                    key_count = int(conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0])
+                if key_count >= 5000:
+                    self._respond_json(429, {"error": "rate_limited", "message": "推送密钥数量已达上限"})
                     return
                 rec = self.svc.create_push_key(
                     str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
@@ -1753,6 +1881,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
+                return
+            if self._check_valid_push_rate_limit(key_rec):
                 return
             try:
                 payload = self._query_dict(parsed.query)
@@ -1826,6 +1956,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if not key_rec:
                 self._respond_json(401, {"error": "invalid_push_key", "message": "无效的推送密钥"})
+                return
+            if self._check_valid_push_rate_limit(key_rec):
                 return
             try:
                 patch = self._query_dict(parsed.query)
