@@ -1,4 +1,4 @@
-"""HTTP / SSE / Static PWA server for Poster (with Gzip, ETag 304, cached index, rate-limiting & Bark compat)."""
+"""HTTP / SSE / API server for Poster (with Gzip, rate-limiting & Poster push v1)."""
 from __future__ import annotations
 
 import base64
@@ -28,20 +28,8 @@ from .db import PosterDB
 from .service import PosterService
 
 logger = logging.getLogger("poster.server")
-WEB_ROOT = Path(__file__).parent / "web"
 
 _FALLBACK_SESSION_SECRET = secrets.token_bytes(32)
-_INDEX_DEPS = (
-    "assets/theme-init.js",
-    "assets/aui.bundle.css",
-    "assets/aui.bundle.js",
-    "assets/poster.css",
-    "assets/poster.js",
-    "assets/app-icon.svg",
-    "assets/apple-touch-icon.png",
-    "assets/icon-192.png",
-    "manifest.webmanifest",
-)
 
 
 class _RateLimiter:
@@ -93,23 +81,6 @@ class _RateLimiter:
     def clear(self, key: str) -> None:
         with self._lock:
             self._hits.pop(key, None)
-
-
-def _asset_version(rel_path: str) -> str:
-    try:
-        return hashlib.sha256((WEB_ROOT / rel_path).read_bytes()).hexdigest()[:12]
-    except OSError:
-        return "0"
-
-
-def _render_index_html() -> tuple[bytes, str]:
-    html = (WEB_ROOT / "index.html").read_text(encoding="utf-8")
-    inline_script = (WEB_ROOT / "assets/theme-init.js").read_text(encoding="utf-8").strip()
-    script_hash = base64.b64encode(hashlib.sha256(inline_script.encode("utf-8")).digest()).decode("ascii")
-    html = html.replace("{{inline:assets/theme-init.js}}", inline_script)
-    for rel in _INDEX_DEPS:
-        html = html.replace(f"{{{{v:{rel}}}}}", _asset_version(rel))
-    return html.encode("utf-8"), f"'sha256-{script_hash}'"
 
 
 def _sign_session(exp: int, secret: bytes, epoch: int = 1, jti: str = "") -> str:
@@ -180,10 +151,10 @@ def _verify_session(
 
 
 def _sanitize_log_text(text: str) -> str:
-    """统一日志脱敏：Bark 路径密钥、查询串、pst_ 密钥都不得进日志。"""
+    """统一日志脱敏：短链路径密钥、查询串、pst_ 密钥都不得进日志。"""
     if not text:
         return ""
-    text = re.sub(r"(/(?:p|bark)/)[^/?\s]+", r"\1[已隐藏]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(/p/)[^/?\s]+", r"\1[已隐藏]", text, flags=re.IGNORECASE)
     text = re.sub(r"(\S+)\?[^\s\"]*", r"\1?[已隐藏]", text)
     text = re.sub(r"\bpst_[A-Za-z0-9_-]{6,}", "pst_[已隐藏]", text)
     return text
@@ -283,26 +254,6 @@ class PosterHandler(BaseHTTPRequestHandler):
     server_version = "Poster/1.1"
     timeout = 15
 
-    _STATIC_MAP: dict[str, tuple[str, str, bool]] = {
-        "/assets/aui.bundle.css": ("assets/aui.bundle.css", "text/css; charset=utf-8", True),
-        "/assets/aui.bundle.js": ("assets/aui.bundle.js", "text/javascript; charset=utf-8", True),
-        "/assets/poster.css": ("assets/poster.css", "text/css; charset=utf-8", True),
-        "/assets/poster.js": ("assets/poster.js", "text/javascript; charset=utf-8", True),
-        "/assets/theme-init.js": ("assets/theme-init.js", "text/javascript; charset=utf-8", True),
-        "/assets/app-icon.svg": ("assets/app-icon.svg", "image/svg+xml", True),
-        "/assets/apple-touch-icon.png": ("assets/apple-touch-icon.png", "image/png", True),
-        "/apple-touch-icon.png": ("assets/apple-touch-icon.png", "image/png", True),
-        "/apple-touch-icon-precomposed.png": ("assets/apple-touch-icon.png", "image/png", True),
-        "/assets/icon-192.png": ("assets/icon-192.png", "image/png", True),
-        "/assets/icon-512.png": ("assets/icon-512.png", "image/png", True),
-        "/favicon.ico": ("assets/icon-192.png", "image/png", True),
-        "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8", False),
-        "/sw.js": ("sw.js", "text/javascript; charset=utf-8", False),
-    }
-    _CACHE: dict[str, tuple[int, int, str, bytes, bytes]] = {}
-    _INDEX_CACHE: tuple[tuple[tuple[int, int], ...], str, bytes, bytes, str] | None = None
-    _CACHE_LOCK = threading.Lock()
-
     def setup(self) -> None:
         super().setup()
         self._response_started = False
@@ -395,7 +346,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         """Depth-in-depth CSRF guard for cookie-authenticated state changes.
 
         Only requests that carry a Cookie (i.e. ambient browser authority) are
-        protected. Non-browser clients (Bark push, Bearer-token API, curl,
+        protected. Non-browser clients (shorthand push, Bearer-token API, curl,
         unittest) send neither Origin nor Sec-Fetch-Site and stay compatible.
         A mismatch in Origin, or an explicit cross-site fetch, is rejected.
         """
@@ -696,10 +647,9 @@ class PosterHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _safe_settings(apns_st: dict[str, Any]) -> dict[str, Any]:
-        """设备 / 匿名可见的安全设置；critical_bark_url 常内嵌推送密钥，绝不外发。"""
+        """设备 / 匿名可见的安全设置。"""
         return {
             "vapid_subject": "",
-            "critical_bark_url": "",
             "apns_configured": apns_st["configured"],
             "apns_default_env": apns_st["default_env"],
         }
@@ -754,111 +704,27 @@ class PosterHandler(BaseHTTPRequestHandler):
             ).fetchone()
             return self.svc.db.row_to_message(row) if row else None
 
-    def _get_cached_static(self, rel_path: str) -> tuple[str, bytes, bytes]:
-        fp = WEB_ROOT / rel_path
-        st = fp.stat()
-        with self._CACHE_LOCK:
-            hit = self._CACHE.get(rel_path)
-            if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
-                return hit[2], hit[3], hit[4]
-            raw = fp.read_bytes()
-            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-            gz = gzip.compress(raw, compresslevel=6)
-            self._CACHE[rel_path] = (st.st_mtime_ns, st.st_size, etag, raw, gz)
-            return etag, raw, gz
-
-    def _get_cached_index(self) -> tuple[str, bytes, bytes, str]:
-        sig_parts: list[tuple[int, int]] = []
-        for rel in ("index.html", *_INDEX_DEPS):
-            try:
-                st = (WEB_ROOT / rel).stat()
-                sig_parts.append((st.st_mtime_ns, st.st_size))
-            except OSError:
-                sig_parts.append((0, 0))
-        sig = tuple(sig_parts)
-        with self._CACHE_LOCK:
-            hit = PosterHandler._INDEX_CACHE
-            if hit and hit[0] == sig:
-                return hit[1], hit[2], hit[3], hit[4]
-            raw, inline_hash = _render_index_html()
-            etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-            gz = gzip.compress(raw, compresslevel=6)
-            PosterHandler._INDEX_CACHE = (sig, etag, raw, gz, inline_hash)
-            return etag, raw, gz, inline_hash
-
     def _serve_static_or_index(self, path: str, *, head_only: bool = False) -> bool:
-        if path in self._STATIC_MAP:
-            rel, ctype, immutable = self._STATIC_MAP[path]
-            try:
-                etag, raw, gz = self._get_cached_static(rel)
-                cc = "public, max-age=31536000, immutable" if immutable else "no-cache"
-                inm = self.headers.get("If-None-Match", "").strip()
-                if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
-                    self.send_response(304)
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", cc)
-                    self.send_header("Vary", "Accept-Encoding")
-                    self._send_connection_headers()
-                    self.end_headers()
-                    return True
-                use_gz = len(raw) >= 512 and self._accepts_gzip()
-                wire = gz if use_gz else raw
-                self.send_response(200)
-                self.send_header("Content-Type", ctype)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", cc)
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Vary", "Accept-Encoding")
-                if path == "/sw.js":
-                    self.send_header("Service-Worker-Allowed", "/")
-                if use_gz:
-                    self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(wire)))
-                self._send_connection_headers()
-                self.end_headers()
-                if not head_only:
-                    self.wfile.write(wire)
-            except OSError:
-                self._respond_json(503, {"error": "asset_unavailable"})
-            return True
-
         if path == "/":
-            try:
-                etag, raw, gz, inline_hash = self._get_cached_index()
-                inm = self.headers.get("If-None-Match", "").strip()
-                if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
-                    self.send_response(304)
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-cache")
-                    self.send_header("Vary", "Accept-Encoding")
-                    self._send_connection_headers()
-                    self.end_headers()
-                    return True
-                use_gz = self._accepts_gzip()
-                wire = gz if use_gz else raw
+            payload = {
+                "ok": True,
+                "service": "poster",
+                "spec": "poster.push.v1",
+                "api": "/api/v1/push",
+                "schema": "/api/v1/schema",
+                "health": "/health",
+            }
+            if head_only:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header(
-                    "Content-Security-Policy",
-                    f"default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
-                    f"frame-src 'self'; form-action 'self'; manifest-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    f"script-src 'self' {inline_hash}; connect-src 'self'; img-src 'self' data: https: http:",
-                )
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-                self.send_header("Vary", "Accept-Encoding")
-                if use_gz:
-                    self.send_header("Content-Encoding", "gzip")
-                self.send_header("Content-Length", str(len(wire)))
+                self.send_header("Content-Length", str(len(raw)))
                 self._send_connection_headers()
                 self.end_headers()
-                if not head_only:
-                    self.wfile.write(wire)
-            except OSError:
-                self._respond_json(503, {"error": "ui_unavailable"})
+            else:
+                self._respond_json(200, payload)
             return True
         return False
 
@@ -1061,7 +927,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_register(self) -> None:
-        """Bark 式设备注册：限流 / 密钥上限 / 管理密码 / device_secret 证明。
+        """免登录设备注册：限流 / 密钥上限 / 管理密码 / device_secret 证明。
 
         service.register_mobile_client 仍以 device_id 作为复用密钥时的绑定证明，
         但 service.py 不可修改，因此「证明」决策全部在 HTTP 层完成：
@@ -1324,9 +1190,9 @@ class PosterHandler(BaseHTTPRequestHandler):
         finally:
             self.svc.hub.unsubscribe(sub)
 
-    # ---------- Bark-Compatible Shorthand Push URL (/p/<key>/... or /bark/<key>/...) ----------
+    # ---------- Poster Shorthand Push URL (/p/<key>/...) ----------
     def _handle_shorthand_push(self, path: str, query_str: str, allow_body: bool = False) -> bool:
-        m = re.match(r"^/(?:p|bark)/([^/]+)(?:/(.*))?$", path)
+        m = re.match(r"^/p/([^/]+)(?:/(.*))?$", path)
         if not m:
             return False
         token = unquote(m.group(1))
@@ -1365,7 +1231,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         scope = key_rec.get("channel_scope") or ""
         if scope:
             payload["channel"] = scope
-        src = "bark" if path.startswith("/bark/") else "shorthand"
+        src = "shorthand"
 
         try:
             res = self.svc.push(payload, channel_scope=scope, source=src, owner_key_id=int(key_rec["id"]))
@@ -1460,7 +1326,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "settings": (
                         {
                             "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
-                            "critical_bark_url": self.svc.get_setting("critical_bark_url", ""),
                             "apns_configured": apns_st["configured"],
                             "apns_default_env": apns_st["default_env"],
                         }
@@ -1932,8 +1797,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                             "vapid_subject",
                             str(body["vapid_subject"] or "mailto:noreply@poster.app").strip(),
                         )
-                    if "critical_bark_url" in body:
-                        self.svc.set_setting("critical_bark_url", str(body["critical_bark_url"] or "").strip())
                     self._respond_json(200, {"ok": True})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})

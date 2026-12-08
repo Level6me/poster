@@ -221,19 +221,16 @@ BLOCK_FIELD_ALIASES: dict[str, dict[str, list[str]]] = {
 TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
     "mode": ["update_mode"],
     "card_key": ["id", "collapse_key", "collapseKey"],
-    "channel": ["group"],
     "subchannel": ["sub_channel", "subcategory", "sub_category"],
-    "channel_icon": ["group_icon", "channelIcon", "groupIcon"],
-    "channel_name": ["group_name", "channelName", "groupName"],
-    "channel_color": ["group_color", "channelColor"],
+    "channel_icon": ["channelIcon"],
+    "channel_name": ["channelName"],
+    "channel_color": ["channelColor"],
     "thread": ["topic"],
     "tone": ["color"],
     "body": ["content", "markdown"],
     "copy": ["copy_text"],
-    "auto_copy": ["autoCopy"],
-    "is_archive": ["isArchive"],
     "schedule_at": ["scheduleAt", "delay"],
-    "devices": ["device_keys", "deviceKeys"],
+    "devices": ["device_keys"],
     "timeline_append": ["timelineAppend"],
     "html_mode": ["htmlMode"],
 }
@@ -399,20 +396,6 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "derive_summary / normalize_meta",
         ],
     },
-    "bark_aliases": {
-        "group": "channel",
-        "id": "card_key",
-        "collapse_key": "card_key",
-        "collapseKey": "card_key",
-        "topic": "thread",
-        "color": "tone",
-        "copy_text": "copy",
-        "autoCopy": "auto_copy",
-        "isArchive": "is_archive",
-        "scheduleAt": "schedule_at",
-        "deviceKeys": "devices",
-        "timelineAppend": "timeline_append",
-    },
     "blocks_spec": {
         "metrics": {
             "required": ["type"],
@@ -505,7 +488,6 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
         "web_push": {"blocks": [], "fields": ["title", "body", "icon", "badge", "tag", "image(单张)", "copy", "url"], "max_bytes": 4096},
         "apns_notification_service": {"blocks": [], "fields": ["title", "body", "icon", "image", "media_urls(<=8)", "copy category", "thread-id", "badge"], "max_bytes": 4096},
         "widget_live_activity": {"blocks": ["progress"], "fields": ["percent", "status", "summary"], "filter": "pinned && !privacy 的前 20 张实时卡"},
-        "bark_fallback": {"blocks": [], "fields": ["纯文本"], "condition": "level=critical 且已配置 Bark 地址"},
     },
     "media_upload": {
         "endpoint": "/api/v1/media",
@@ -937,15 +919,12 @@ def normalize_level(
     val: Any,
     *,
     silent: Any = False,
-    call: Any = False,
     default: str = "active",
 ) -> str:
     if to_bool(silent, False):
         return "passive"
     raw = sanitize_single_line(val, 32)
     if not raw:
-        if to_bool(call, False):
-            return "critical"
         return default if default in VALID_LEVELS else "active"
     mapped = _LEVEL_ALIASES.get(raw.lower())
     if mapped:
@@ -1343,7 +1322,7 @@ def normalize_actions(raw_actions: Any) -> list[dict[str, Any]]:
 
 
 def resolve_body_field(raw: dict[str, Any]) -> tuple[str, bool]:
-    """Extract canonical body string while distinguishing Bark boolean `markdown=1/true` flags."""
+    """Extract canonical body string from body / markdown / content fields."""
     has_explicit_field = any(k in raw and raw[k] is not None for k in ("body", "content", "markdown"))
     if "body" in raw and raw["body"] is not None:
         return sanitize_multiline(raw["body"], LIMITS["body"]), True
@@ -1352,7 +1331,6 @@ def resolve_body_field(raw: dict[str, Any]) -> tuple[str, bool]:
     has_content = "content" in raw and raw["content"] is not None
     if md_val is not None and not isinstance(md_val, bool):
         md_scalar = to_scalar_str(md_val, "").strip()
-        # Bark v2 uses `markdown=1` / `markdown=true` as a rendering flag alongside `body`/`content`.
         if md_scalar.lower() not in _BOOL_LITERALS:
             return sanitize_multiline(md_val, LIMITS["body"]), True
 
@@ -1499,11 +1477,6 @@ def normalize_meta(
         snd = sanitize_single_line(raw["sound"], 32)
         if snd:
             meta["sound"] = snd
-    if "call" in raw and raw["call"] is not None:
-        if to_bool(raw["call"], False):
-            meta["call"] = True
-        else:
-            meta.pop("call", None)
 
     def _pick_meta(*keys: str) -> tuple[bool, Any]:
         for k in keys:
@@ -1627,7 +1600,7 @@ def parse_channel_hierarchy(
 
 
 def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") -> dict[str, Any]:
-    """Normalize Bark-compatible camelCase/snake_case and Poster structured push payloads into canonical v1 form."""
+    """Normalize Poster structured push payloads into canonical v1 form."""
     if not isinstance(raw, dict):
         raise ValueError("推送载荷必须为 JSON 对象")
 
@@ -1638,22 +1611,22 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         return default
 
     channel_id, channel_display, parent_channel_id, parent_channel_display = parse_channel_hierarchy(
-        pick("channel", "group", default="default"),
+        pick("channel", default="default"),
         pick("subchannel", "sub_channel", "subcategory", "sub_category", default=""),
     )
     explicit_ch_name = sanitize_single_line(
-        pick("channel_name", "group_name", "channelName", "groupName", default=""),
+        pick("channel_name", "channelName", default=""),
         LIMITS["channel"],
     )
     if explicit_ch_name:
         channel_display = explicit_ch_name
     channel_icon = normalize_channel_icon(
-        pick("channel_icon", "group_icon", "channelIcon", "groupIcon", default=""),
+        pick("channel_icon", "channelIcon", default=""),
         default="",
     )
     channel_icon_force = to_bool(pick("channel_icon_force", "channelIconForce", default=False), False)
     raw_ch_color = sanitize_single_line(
-        pick("channel_color", "group_color", "channelColor", default=""),
+        pick("channel_color", "channelColor", default=""),
         24,
     ).lower()
     channel_color = raw_ch_color if raw_ch_color in VALID_TONES else ""
@@ -1682,7 +1655,6 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
     level = normalize_level(
         pick("level", default=""),
         silent=pick("silent", default=False),
-        call=pick("call", default=False),
         default="active",
     )
 
@@ -1822,22 +1794,21 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         "images": images,
         "url": safe_http_url(pick("url", default=""), allow_private=True),
         "copy": sanitize_multiline(pick("copy", "copy_text", default=""), LIMITS["copy"]),
-        "auto_copy": to_bool(pick("autoCopy", "auto_copy", default=False), False),
+        "auto_copy": to_bool(pick("auto_copy", default=False), False),
         "tone": tone,
         "level": level,
         "privacy": to_bool(pick("privacy", default=False), False),
         "pinned": to_bool(pick("pinned", default=(kind == "live_card")), kind == "live_card"),
         "pinned_explicit": pinned_explicit,
-        "is_archive": to_bool(pick("isArchive", "is_archive", default=True), True),
+        "is_archive": to_bool(pick("is_archive", default=True), True),
         "delete": to_bool(pick("delete", default=False), False),
         "ttl": ttl,
         "badge": badge,
         "schedule_at": schedule_at,
-        "devices": to_str_list(pick("devices", "device_keys", "deviceKeys", default=[])),
+        "devices": to_str_list(pick("devices", "device_keys", default=[])),
         "notify": notify,
         "footer": footer,
         "timeline_append": pick("timeline_append", "timelineAppend", default=None),
-        "fallback": to_bool(pick("fallback", default=(level == "critical")), level == "critical"),
         "meta": normalize_meta(raw, default_source=default_source),
     }
 
@@ -1909,7 +1880,7 @@ def build_web_push_payload(msg: dict[str, Any], *, channel_name: str = "") -> di
         "subtitle": subtitle,
         "body": body,
         "channel": channel_id,
-        "icon": "" if privacy else (msg.get("icon") or "/assets/icon-192.png"),
+        "icon": "" if privacy else (msg.get("icon") or ""),
         "image": "" if privacy else (msg.get("image") or ""),
         "tag": msg.get("card_key") or f"poster-{msg.get('id', int(time.time()))}",
         "badge": msg.get("badge"),
@@ -2092,19 +2063,3 @@ def build_live_activity_payload(msg: dict[str, Any], *, event: str = "update") -
     if eff_event == "end":
         aps["dismissal-date"] = int(time.time()) + 30
     return {"aps": aps}
-
-
-def build_bark_fallback_payload(msg: dict[str, Any], push_payload: dict[str, Any]) -> dict[str, Any]:
-    meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
-    out: dict[str, Any] = {
-        "title": f"[紧急] {push_payload['title']}",
-        "body": push_payload["body"],
-        "group": push_payload["channel"],
-        "level": "timeSensitive",
-        "sound": str(meta.get("sound") or "alarm"),
-    }
-    if push_payload.get("subtitle"):
-        out["subtitle"] = push_payload["subtitle"]
-    if meta.get("call"):
-        out["call"] = "1"
-    return out

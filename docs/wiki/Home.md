@@ -1,6 +1,6 @@
 # Poster 服务端 Wiki
 
-欢迎来到 **Poster** 服务端文档中心。Poster 是一款自托管的**富文本与实时卡片推送服务**，采用纯 Python 标准库 + `cryptography` + `httpx[http2]` + SQLite WAL 架构，同时原生支持 **iOS APNs**、**Web Push (RFC 8291 / VAPID)**、**SSE 实时流**、**Bark 极简 URL 兼容**与 **iOS 灵动岛 (Live Activity)**。
+欢迎来到 **Poster** 服务端文档中心。Poster 是一款自托管的**富文本与实时卡片推送服务**，采用纯 Python 标准库 + `cryptography` + `httpx[http2]` + SQLite WAL 架构，同时原生支持 **iOS APNs**、**Web Push (RFC 8291 / VAPID)**、**SSE 实时流**、**`/p/<key>/...` 极简 URL 推送**与 **iOS 灵动岛 (Live Activity)**。
 
 ---
 
@@ -10,8 +10,8 @@
 | --- | --- |
 | **富文本与结构化内容块** | `poster.push.v1` 契约，支持 `metrics`、`progress`、`bilingual`、`timeline`、`markdown`、`gallery`、`html` 7 种标准内容块 + 3 种交互动作 |
 | **实时数据卡片 (Live Cards)** | `PUT / PATCH /api/v1/cards/<key>` 原地静默刷新，指标按 Key 深度合并 + 趋势曲线历史 + SSE 局部高亮 |
-| **原生多通道推送** | HTTP/2 原生 APNs（含 4 种中断级别与灵动岛推送）、RFC 8291/8292 Web Push、紧急告警 Bark 兜底响铃 |
-| **Bark 式信箱隔离** | 一设备一 `pst_` 密钥，推送即边界、查询按 `owner_key_id` 严格隔离，支持管理员全局视图 |
+| **原生多通道推送** | HTTP/2 原生 APNs（含 4 种中断级别与灵动岛推送）、RFC 8291/8292 Web Push |
+| **独立密钥信箱隔离** | 一设备一 `pst_` 密钥，推送即边界、查询按 `owner_key_id` 严格隔离，支持管理员全局视图 |
 | **内置媒体托管** | `POST /api/v1/media` SHA-256 去重存储，支持 TTL 自动过期、阅后即焚与总容量上限淘汰 |
 | **企业级安全防护** | 反向代理可信列表、Webhook DNS Pinning SSRF 防护、HTML 双层白名单与空 `sandbox` iframe、只读公开模式 |
 
@@ -21,14 +21,13 @@
 
 ```mermaid
 flowchart LR
-    Sender["推送调用方\n(Webhook / CI / Bark URL / SDK)"] --> API["HTTP 服务层\nposter/server.py"]
+    Sender["推送调用方\n(Webhook / CI / 短链 URL / SDK)"] --> API["HTTP 服务层\nposter/server.py"]
     API --> Schema["归一化与安全清洗\nposter/schema.py"]
     Schema --> Svc["核心业务引擎\nposter/service.py"]
     Svc --> DB["SQLite WAL + FTS5\nposter/db.py"]
     Svc --> SSE["SSE 实时事件总线\n/api/app/stream"]
     Svc --> APNs["原生 APNs HTTP/2\nposter/apns.py"]
     Svc --> WP["Web Push RFC 8291/8292\nposter/webpush.py"]
-    Svc --> Bark["紧急告警 Bark 兜底\nposter/outbound.py"]
     SSE --> Clients["Web PWA / iOS App"]
     APNs --> iOS["iOS 锁屏通知 / 灵动岛"]
     WP --> PWA["桌面端 / Safari PWA"]
@@ -42,7 +41,7 @@ flowchart LR
   - [快速部署与运维指南](快速部署与运维指南.md) — Docker Compose、本地 Python、反向代理（Nginx/Caddy/OpenResty）、备份与升级
   - [环境变量全量参考](环境变量全量参考.md) — 全部 20+ 个服务端环境变量、默认值与安全说明
 - **架构与接口**
-  - [核心架构与数据模型](核心架构与数据模型.md) — 代码模块分层、Bark 式多信箱隔离、SQLite WAL 与 FTS5 全文检索表结构
+  - [核心架构与数据模型](核心架构与数据模型.md) — 代码模块分层、独立密钥多信箱隔离、SQLite WAL 与 FTS5 全文检索表结构
   - [推送接口与 API 全量手册](推送接口与-API-全量手册.md) — 推送、实时卡、媒体上传、设备注册、鉴权与客户端应用接口完整参考
   - [消息规范与结构化内容块](消息规范与结构化内容块.md) — `poster.push.v1` 字段规范、4 种推送级别、7 种内容块与 3 种动作详表
 - **通道、安全与排障**

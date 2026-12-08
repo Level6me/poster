@@ -1,4 +1,4 @@
-"""Comprehensive test suite for Poster (RFC 8291/8292, Bark compat, Live Cards, HTTP/Gzip/ETag/Auth)."""
+"""Comprehensive test suite for Poster (RFC 8291/8292, Poster push v1, Live Cards, HTTP/Auth)."""
 from __future__ import annotations
 
 import base64
@@ -122,7 +122,7 @@ class TestPosterServiceAndLiveCards(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_large_rich_message_and_blocks_and_search(self) -> None:
-        big_md = "# 长文报告\n\n" + ("这是一段突破 Bark 4KB 限制的中文富文本内容。\n" * 400)
+        big_md = "# 长文报告\n\n" + ("这是一段突破传统 4KB 限制的中文富文本内容。\n" * 400)
         self.assertGreater(len(big_md.encode("utf-8")), 10_000)
 
         res = self.svc.push(
@@ -136,7 +136,7 @@ class TestPosterServiceAndLiveCards(unittest.TestCase):
                 "bilingual": {"translation": "中文译文优先展示", "original": "Original English tweet"},
                 "images": ["https://example.com/1.jpg", "https://example.com/2.jpg"],
                 "copy": "CODE-9527",
-                "autoCopy": True,
+                "auto_copy": True,
                 "actions": [{"type": "open_url", "label": "查看原推", "url": "https://x.com/test"}],
             },
             sync_delivery=True,
@@ -223,9 +223,9 @@ class TestPosterServiceAndLiveCards(unittest.TestCase):
         self.assertEqual(self.pushed_events[0]["topic"], "oil-beijing")
 
     def test_ephemeral_retract_ttl_schedule_privacy_and_410_prune(self) -> None:
-        # 1. isArchive=False does not persist to DB
+        # 1. is_archive=False does not persist to DB
         eph = self.svc.push(
-            {"title": "临时验证码", "body": "123456", "isArchive": False, "privacy": True},
+            {"title": "临时验证码", "body": "123456", "is_archive": False, "privacy": True},
             sync_delivery=True,
         )
         self.assertFalse(eph["archived"])
@@ -315,39 +315,37 @@ class TestPosterHTTPServer(unittest.TestCase):
         self.svc.shutdown()
         self.tmp.cleanup()
 
-    def test_static_gzip_etag_sw_and_head(self) -> None:
+    def test_root_status_and_head(self) -> None:
         # HEAD /health
         req_head = urllib.request.Request(f"{self.base}/health", method="HEAD")
         with self.opener.open(req_head, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
 
-        # GET / with gzip & ETag -> 304
-        req = urllib.request.Request(f"{self.base}/", headers={"Accept-Encoding": "gzip"})
+        # GET / returns lightweight JSON API status (Web PWA removed)
+        req = urllib.request.Request(f"{self.base}/")
         with self.opener.open(req, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
-            self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
-            etag = resp.headers.get("ETag")
-            self.assertTrue(etag)
-            html = gzip.decompress(resp.read()).decode("utf-8")
-            self.assertIn("Poster 推送中心", html)
-            self.assertNotIn("{{v:", html)
+            info = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(info["ok"])
+            self.assertEqual(info["spec"], "poster.push.v1")
 
-        req304 = urllib.request.Request(f"{self.base}/", headers={"If-None-Match": etag})
-        with self.assertRaises(urllib.error.HTTPError) as ctx:
-            self.opener.open(req304, timeout=5)
-        self.assertEqual(ctx.exception.code, 304)
-
-        # GET /sw.js must carry Service-Worker-Allowed: /
-        with self.opener.open(f"{self.base}/sw.js", timeout=5) as resp:
+        # HEAD / also returns 200
+        req_root_head = urllib.request.Request(f"{self.base}/", method="HEAD")
+        with self.opener.open(req_root_head, timeout=5) as resp:
             self.assertEqual(resp.status, 200)
-            self.assertEqual(resp.headers.get("Service-Worker-Allowed"), "/")
 
-    def test_bark_shorthand_live_card_endpoints_and_admin_auth(self) -> None:
-        # 1. Bark-compatible shorthand GET /bark/<key>/title/subtitle/body?group=ops&copy=8888
+        # Deprecated Web PWA assets and unknown shorthand routes return 404
+        for gone in ("/sw.js", "/assets/poster.js"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self.opener.open(f"{self.base}{gone}", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+
+    def test_shorthand_live_card_endpoints_and_admin_auth(self) -> None:
+        # 1. Poster shorthand GET /p/<key>/title/subtitle/body?channel=ops&copy=8888&auto_copy=1
         url = (
-            f"{self.base}/bark/{self.push_key}/"
+            f"{self.base}/p/{self.push_key}/"
             f"{urllib.parse.quote('测试标题')}/{urllib.parse.quote('副标题')}/{urllib.parse.quote('正文内容')}"
-            f"?group=ops&copy=8888&autoCopy=1"
+            f"?channel=ops&copy=8888&auto_copy=1"
         )
         with self.opener.open(url, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -482,7 +480,7 @@ class TestSecurityConcurrencyAndEdgeFixes(unittest.TestCase):
     def test_channel_scope_enforced_across_patch_and_delete(self) -> None:
         ops_key = self.svc.create_push_key("ops-only", "ops")["token"]
         ops_id = int(self.svc.verify_push_key(ops_key)["id"])
-        # Bark 化隔离后卡片归属密钥信箱：目标卡片建在 ops 密钥自己的信箱里，
+        # 独立密钥信箱隔离后卡片归属密钥信箱：目标卡片建在 ops 密钥自己的信箱里，
         # 这样仍然能验证 channel_scope 拒绝跨频道篡改，同时不会跨信箱读取。
         self.svc.push(
             {"card_key": "market-card", "channel": "market", "kind": "live_card", "title": "行情"},
@@ -829,14 +827,14 @@ class TestMessagePushStandardizationV1(unittest.TestCase):
         self.svc.shutdown()
         self.tmp.cleanup()
 
-    def test_schema_endpoint_and_bark_markdown_flag_vs_heading_extraction(self) -> None:
+    def test_schema_endpoint_and_markdown_flag_vs_heading_extraction(self) -> None:
         with self.opener.open(f"{self.base}/api/v1/schema", timeout=5) as resp:
             spec = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(spec["schema_version"], 1)
             self.assertEqual(spec["spec"], "poster.push.v1")
             self.assertIn("bilingual", spec["block_types"])
 
-        # Bark boolean `markdown=true` must NOT overwrite `content` or turn body into "True"
+        # Boolean `markdown=true` must NOT overwrite `content` or turn body into "True"
         r1 = self.svc.push(
             {
                 "channel": "ops",
@@ -846,10 +844,10 @@ class TestMessagePushStandardizationV1(unittest.TestCase):
                 "thread": "##ops-daily",
                 "tags": ["#巡检", "巡检", " #告警 ", ""],
                 "sound": "bell",
-                "call": 1,
+                "level": "critical",
             },
             sync_delivery=True,
-            source="bark",
+            source="shorthand",
         )
         msg = r1["message"]
         self.assertEqual(msg["title"], "节点巡检报告")
@@ -860,11 +858,10 @@ class TestMessagePushStandardizationV1(unittest.TestCase):
         self.assertNotIn("\x00", msg["body"])
         self.assertEqual(msg["thread"], "ops-daily")
         self.assertEqual(msg["tags"], ["巡检", "告警"])
-        self.assertEqual(msg["level"], "critical")  # upgraded via Bark call=1 when level omitted
+        self.assertEqual(msg["level"], "critical")
         self.assertEqual(msg["meta"]["schema_version"], 1)
-        self.assertEqual(msg["meta"]["source"], "bark")
+        self.assertEqual(msg["meta"]["source"], "shorthand")
         self.assertEqual(msg["meta"]["sound"], "bell")
-        self.assertTrue(msg["meta"]["call"])
 
         # Filter by #tag or plain tag and #thread or plain thread both match
         self.assertEqual(self.svc.list_messages(tag="#巡检")["total"], 1)
@@ -963,7 +960,7 @@ class TestMessagePushStandardizationV1(unittest.TestCase):
                 "level": "timesensitive",
                 "notify": True,
                 "copy": "RELEASE-OK",
-                "autoCopy": True,
+                "auto_copy": True,
                 "tags": "#prod, release",
                 "topic": "#ci-cd",
                 "progress": {"label": "发布完成", "percent": 100, "status": "3/3", "tone": "success"},
@@ -1909,8 +1906,8 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
         self.assertTrue(json.loads(raw_unsub.decode("utf-8"))["deleted"])
         self.assertEqual(len(self.svc.list_devices()), 0)
 
-    def test_bark_style_register_auto_generates_random_key_and_binds_apns(self) -> None:
-        # Start a zero-password (Bark-style default) server instance
+    def test_zero_login_register_auto_generates_random_key_and_binds_apns(self) -> None:
+        # Start a zero-password default server instance
         srv_open = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="")
         port_open = srv_open.server_address[1]
         t_open = threading.Thread(target=srv_open.serve_forever, daemon=True)
@@ -1989,7 +1986,7 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
             self.assertIsNone(obj2b["device"])
             self.assertTrue(obj2b["device_binding_requires_proof"])
 
-            # 3. Generated key works immediately for Bark-style shorthand push URL
+            # 3. Generated key works immediately for shorthand push URL
             st3, obj3 = req("GET", f"/p/{gen_key}/{urllib.parse.quote('测试标题')}/{urllib.parse.quote('测试正文')}")
             self.assertEqual(st3, 200)
             self.assertTrue(obj3["ok"])

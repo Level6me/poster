@@ -71,20 +71,6 @@
       "url_policy": "public http(s) only; strict SSRF + DNS pinning validation"
     }
   },
-  "bark_aliases": {
-    "autoCopy": "auto_copy",
-    "collapseKey": "card_key",
-    "collapse_key": "card_key",
-    "color": "tone",
-    "copy_text": "copy",
-    "deviceKeys": "devices",
-    "group": "channel",
-    "id": "card_key",
-    "isArchive": "is_archive",
-    "scheduleAt": "schedule_at",
-    "timelineAppend": "timeline_append",
-    "topic": "thread"
-  },
   "block_field_aliases": {
     "bilingual": {
       "original": [
@@ -452,13 +438,6 @@
         "badge"
       ],
       "max_bytes": 4096
-    },
-    "bark_fallback": {
-      "blocks": [],
-      "condition": "level=critical 且已配置 Bark 地址",
-      "fields": [
-        "纯文本"
-      ]
     },
     "ios_app_detail": {
       "actions": [
@@ -981,9 +960,6 @@
     "neutral"
   ],
   "top_level_field_aliases": {
-    "auto_copy": [
-      "autoCopy"
-    ],
     "body": [
       "content",
       "markdown"
@@ -993,35 +969,23 @@
       "collapse_key",
       "collapseKey"
     ],
-    "channel": [
-      "group"
-    ],
     "channel_color": [
-      "group_color",
       "channelColor"
     ],
     "channel_icon": [
-      "group_icon",
-      "channelIcon",
-      "groupIcon"
+      "channelIcon"
     ],
     "channel_name": [
-      "group_name",
-      "channelName",
-      "groupName"
+      "channelName"
     ],
     "copy": [
       "copy_text"
     ],
     "devices": [
-      "device_keys",
-      "deviceKeys"
+      "device_keys"
     ],
     "html_mode": [
       "htmlMode"
-    ],
-    "is_archive": [
-      "isArchive"
     ],
     "mode": [
       "update_mode"

@@ -1,6 +1,6 @@
 # Poster — 自托管富文本与实时卡片推送服务
 
-Poster 是一款以 **PWA 优先 + 原生 Web Push (RFC 8291 / VAPID)** 为核心的自托管推送通知中心，旨在全面突破传统推送工具的 4KB 字符与纯文本限制，同时保持极简的 Bark 风格 URL 兼容体验。
+Poster 是一款以 **iOS 原生客户端 + 服务端推送引擎**为核心的自托管推送通知中心，旨在全面突破传统推送工具的 4KB 字符与纯文本限制，同时提供 `poster.push.v1` 结构化协议与极简 `/p/<key>/...` URL 推送体验。
 
 ## 核心特性
 
@@ -9,7 +9,7 @@ Poster 是一款以 **PWA 优先 + 原生 Web Push (RFC 8291 / VAPID)** 为核�
 3. **零安装 PWA + iOS 16.4+ 原生锁屏推送**：纯 Python `cryptography` 实现 RFC 8291 (`aes128gcm`) 与 RFC 8292 (`VAPID ES256`)，支持桌面端与 iOS 主屏幕 PWA 锁屏通知、角标同步与深链跳转 (`/#m=<id>`)。
 4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持指标 Deep Merge 与 SSE 实时局部刷新（绿色/红色跳动高亮），默认 `notify: false` 不新增记录、不增加未读、不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **三级分类与全文检索**：`频道 (Channel，支持独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
-6. **兼容 Bark 推送参数与极简 URL**：支持 `/p/<key>/标题/内容`、`/bark/<key>/标题/副标题/内容` 及 `group`/`copy`/`autoCopy`/`icon`/`image`/`url`/`level`/`ttl`/`isArchive`/`id`/`delete`/`delay`/`privacy`/`sound`/`call`/`markdown` 等全套参数（同时兼容 `camelCase` 与 `snake_case`）。
+6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
 7. **内置可视化 API 生成器与协议自描述**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，或在 PWA「设置 › 测试与接入」中一键套用模板测试。
 
 ## 文档导航（`poster.push.v1`）
@@ -74,9 +74,7 @@ python3 -m poster
 | `POSTER_ALLOW_LEGACY_SESSION_TOKENS` | 空 | 旧版 `exp.sig` 两段式会话令牌默认一律拒绝；仅当全局 `session_epoch` 仍为 `1` 且设为 `1`/`true`/`yes`/`on` 时才兼容接受。升级后如仍有旧客户端可临时开启，正常情况下保持关闭 |
 | `POSTER_DEFAULT_PUSH_KEY` | 自动生成 `pst_...` | 首次初始化时的默认推送密钥 |
 | `POSTER_VAPID_SUBJECT` | `mailto:noreply@poster.app` | Web Push VAPID 联系标识 |
-| `POSTER_CRITICAL_BARK_URL` | 空 | `level=critical` 紧急告警时的 Bark 响铃兜底地址 |
-
-## Bark 式信箱隔离
+## 独立密钥信箱隔离
 
 每台设备添加服务器时都会通过 `POST /api/v1/register` 生成一把独立的 `pst_` 密钥，这把密钥既是**发件凭证**也是**收件边界**：
 
@@ -85,7 +83,7 @@ python3 -m poster
 - `bootstrap` 对设备只返回自己的密钥，不下发其他密钥、设备列表或含密钥的设置；SSE 事件按信箱定向投递；
 - 同名的 `card_key` 可在不同信箱并存（`UNIQUE(owner_key_id, card_key)`），不会互相顶掉；
 - 升级旧库时会重建 `messages` 表，并把全部历史消息归属到第一把推送密钥，网页端默认信箱因此保留历史数据；
-- **免密公开部署**：未携带密钥的网页端匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要网页端查看全部信箱，请设置 `POSTER_ADMIN_PASSWORD` 并在网页端登录（管理会话 = 全量视图）；Bark 注册接口始终开放，不影响新设备接入。
+- **免密公开部署**：未携带密钥的匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要管理全部信箱，请设置 `POSTER_ADMIN_PASSWORD`（管理会话 = 全量视图）；设备注册接口始终按配置策略开放，不影响新设备接入。
 
 ## iPhone (iOS 16.4+) 开启锁屏推送
 
@@ -97,11 +95,11 @@ python3 -m poster
 
 ## 标准消息推送内容规范 (`poster.push.v1`)
 
-可通过 `GET /api/v1/schema` 获取机器可读 JSON 规范定义。所有推送入口（`POST /api/v1/push`、`GET/POST /p/<key>/...`、`/bark/<key>/...`、`PUT/PATCH /api/v1/cards/<key>`）均经过统一清洗与归一化管道（参见 [schema.py](poster/schema.py)）：
+可通过 `GET /api/v1/schema` 获取机器可读 JSON 规范定义。所有推送入口（`POST /api/v1/push`、`GET/POST /p/<key>/...`、`PUT/PATCH /api/v1/cards/<key>`）均经过统一清洗与归一化管道（参见 [schema.py](poster/schema.py)）：
 
-### 1. 顶层标准字段与 Bark 兼容别名
+### 1. 顶层标准字段
 
-| 标准字段 | 类型 | 上限 / 枚举 | Bark / 兼容别名 | 规范化行为 |
+| 标准字段 | 类型 | 上限 / 枚举 | 常用别名 | 规范化行为 |
 | --- | --- | --- | --- | --- |
 | `mode` | `string` | `new` / `upsert` / `patch` | `update_mode` | 默认 `new`；`PUT /cards/<key>` 固定为 `upsert` |
 | `kind` | `string` | `message` / `live_card` | — | `upsert`/`patch` 默认 `live_card`（不计未读，默认静默） |
@@ -112,8 +110,8 @@ python3 -m poster
 | `title` | `string` | `<= 300` 单行 | — | 缺省且 `body` 首行为 `# 标题` 时自动提取标题；锁屏回退频道名称 |
 | `subtitle` | `string` | `<= 300` 单行 | — | 锁屏 Web Push 自动组合为 `副标题\n摘要` 双行预览 |
 | `summary` | `string` | `<= 280` 单行 | — | 缺省时按 `body -> metrics -> bilingual -> markdown -> progress -> timeline -> [图片]` 自动派生（`<= 140` 字） |
-| `body` | `string` | `<= 200,000` 多行 | `content`, `markdown`（字符串时） | 统一 `\n` 换行并剔除 C0 控制字符；自动识别 Bark `markdown=1/true` 布尔开关而不污染正文 |
-| `level` | `string` | `passive` / `active` / `timeSensitive` / `critical` | `timesensitive`, `time_sensitive`, `silent`, `call` | `silent=1` 强制 `passive`；Bark `call=1` 且未指定级别时升级为 `critical` |
+| `body` | `string` | `<= 200,000` 多行 | `content`, `markdown`（字符串时） | 统一 `\n` 换行并剔除 C0 控制字符；忽略非字符串的 `markdown` 布尔值，避免污染正文 |
+| `level` | `string` | `passive` / `active` / `timeSensitive` / `critical` | `timesensitive`, `time_sensitive`, `silent` | `silent=1` 强制 `passive` |
 | `tone` | `string` | `accent` / `success` / `warning` / `danger` / `indigo` / `purple` / `teal` / `pink` / `neutral` | `color` | 非法值自动回退 `accent` |
 | `image` / `images` | `string` / `string[]` | 最多 `16` 张 `http(s)` | `blocks[type=gallery]` | 自动校验 URL、跨字段合并去重，首图自动设为卡片缩略图与锁屏大图 |
 | `copy` / `auto_copy` | `string` / `bool` | `<= 2,000` 字 | `copy_text`, `autoCopy` | 详情页顶部展示复制条，`auto_copy=true` 打开即复制 |
@@ -219,10 +217,10 @@ curl -X POST "https://your-domain/api/v1/media" \
 
 ## 接口速查
 
-### 1. 极简 Bark 兼容 URL
+### 1. 极简 URL 推送
 
 ```bash
-curl "https://your-domain/p/<PUSH_KEY>/系统通知/部署已完成?group=ops&copy=v2.4.0&level=timeSensitive"
+curl "https://your-domain/p/<PUSH_KEY>/系统通知/部署已完成?channel=ops&copy=v2.4.0&level=timeSensitive"
 ```
 
 ### 2. 结构化富文本推送 (`POST /api/v1/push`)

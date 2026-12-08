@@ -23,7 +23,6 @@ services:
       # (1/true/yes/on) 才放行；留空时仅持有设备密钥/管理会话的调用方可写。
       POSTER_ALLOW_PUBLIC_WRITES: "${POSTER_ALLOW_PUBLIC_WRITES:-}"
       POSTER_TRUSTED_PROXIES: "${POSTER_TRUSTED_PROXIES:-}"
-      POSTER_CRITICAL_BARK_URL: "${POSTER_CRITICAL_BARK_URL:-}"
       # 危险开关，默认勿开：跳过 Webhook 代理的 DNS/私网拦截，仅隔离网络调试用。
       # 即使开启，/api/app/actions/webhook 仍强制拒绝私网字面量 URL。
       POSTER_ALLOW_PRIVATE_WEBHOOKS: "${POSTER_ALLOW_PRIVATE_WEBHOOKS:-}"
