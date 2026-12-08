@@ -4,24 +4,23 @@ Poster 是一款以 **iOS 原生客户端 + 服务端推送引擎**为核心的�
 
 ## 核心特性
 
-1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点击直达完整排版页面，纯 DOM 渲染零 XSS。
-2. **标准结构化数据块引擎 (`poster.push.v1`)**：内置 `metrics`（KV 指标卡 + 涨跌语义色 + 24 点 SVG Sparkline 趋势图）、`bilingual`（双语译文对照）、`gallery`（多图画廊 + 灯箱）、`progress`（进度条 + 状态注记）、`timeline`（标题/正文/语义色时间线）、`markdown`（独立排版块）以及 `actions`（外链 / 复制 / 服务端代理 Webhook）。
-3. **零安装 PWA + iOS 16.4+ 原生锁屏推送**：纯 Python `cryptography` 实现 RFC 8291 (`aes128gcm`) 与 RFC 8292 (`VAPID ES256`)，支持桌面端与 iOS 主屏幕 PWA 锁屏通知、角标同步与深链跳转 (`/#m=<id>`)。
-4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持指标 Deep Merge 与 SSE 实时局部刷新（绿色/红色跳动高亮），默认 `notify: false` 不新增记录、不增加未读、不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
-5. **三级分类与全文检索**：`频道 (Channel，支持独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
+1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
+2. **标准结构化数据块引擎 (`poster.push.v1`)**：内置 `metrics`（KV 指标卡 + 涨跌语义色 + 24 点 Sparkline 趋势图）、`bilingual`（双语译文对照）、`gallery`（多图画廊 + 原生灯箱）、`progress`（进度条 + 状态注记）、`timeline`（标题/正文/语义色时间线）、`markdown`（独立排版块）、`html`（安全渲染块）以及 `actions`（外链 / 复制 / 服务端代理 Webhook），严格按发送顺序混排渲染。
+3. **原生 iOS 客户端 + 多通道实时触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + 灵动岛 Live Activity + 通知服务扩展 NSE 附件）、**SSE 实时事件流**、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge 与 SSE 实时局部刷新，默认 `notify: false` 不新增记录、不增加未读、不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
+5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
-7. **内置可视化 API 生成器与协议自描述**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，或在 PWA「设置 › 测试与接入」中一键套用模板测试。
+7. **协议自描述与轻量化接入**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，并附带零依赖 Python / Node.js 单文件客户端与 iOS App 内置一键测试工具。
 
 ## 文档导航（`poster.push.v1`）
 
 | 文档 | 内容 |
 | --- | --- |
-| [服务端完整 Wiki](docs/wiki/Home.md) | 部署运维、全量环境变量、核心架构、API 手册、APNs/Web Push/SSE 机制、安全规范与排障（可直接同步至 GitHub Wiki） |
+| [服务端完整 Wiki](docs/wiki/Home.md) | 部署运维、全量环境变量、核心架构、API 手册、APNs/SSE 机制、安全规范与排障 |
 | [README §2 标准消息推送内容规范](#2-七种标准结构化数据块-blocks) | 顶层字段表、七块速查、各端能力差异、归一化示例 |
-| [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、两端渲染差异、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
+| [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、渲染说明、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
 | [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
 | [契约导出脚本](tools/export_push_schema.py) | `python tools/export_push_schema.py` 重新导出、`--check` 在 CI 校验一致性 |
-| [跨端同步守卫](tests/web/push_schema_contract.test.js) | 锁定后端 / Web / iOS / 文档 / 契约 8 处类型清单一致 |
 
 ## 快速启动
 
@@ -66,30 +65,33 @@ python3 -m poster
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
 | `POSTER_PORT` | `8095` | 监听端口 |
 | `POSTER_DB_PATH` | `./data/poster.db` | SQLite 数据库路径 |
-| `POSTER_ADMIN_PASSWORD` | 空 | 监听非本机地址时必填；用于管理界面登录及管理接口令牌认证。设置后网页端登录即可查看全部信箱，App 仍通过自身密钥访问独立信箱 |
+| `POSTER_ADMIN_PASSWORD` | 空 | 监听非本机地址时必填；用于管理员会话与管理接口令牌认证（全量视角），App 默认通过自身密钥访问独立信箱 |
+| `POSTER_REQUIRE_PASSWORD_FOR_REGISTER` | `0` | 设为 `1`/`true` 且配置了 `POSTER_ADMIN_PASSWORD` 时，全新设备调用 `POST /api/v1/register` 必须携带管理密码 |
+| `POSTER_PUSH_RATE_LIMIT` | `240` | 单个有效密钥每 60 秒允许的最大推送请求数 |
 | `POSTER_ALLOW_PUBLIC` | 空 | 设为 `1`/`true` 可显式允许「无管理密码 + 对外监听」，适用于纯推送网关或已由反向代理鉴权的场景；不设置时非本机监听强制要求管理密码 |
-| `POSTER_ALLOW_PUBLIC_WRITES` | 空 | **公开模式默认只读**：免密部署下匿名网页请求只能读默认信箱，所有写操作（标记已读、删除消息、设备/频道管理、Webhook 动作等）都需要有效设备密钥或管理会话。仅当设为 `1`/`true`/`yes`/`on` 时，才额外放行匿名对默认信箱的写操作。纯推送网关 / 已有上层鉴权的场景才建议开启；开启后任何人均可改写默认信箱数据 |
+| `POSTER_ALLOW_PUBLIC_WRITES` | 空 | **公开模式默认只读**：免密部署下匿名请求只能读默认信箱，所有写操作（标记已读、删除消息、设备/频道管理、Webhook 动作等）都需要有效设备密钥或管理会话。仅当设为 `1`/`true`/`yes`/`on` 时，才额外放行匿名对默认信箱的写操作 |
 | `POSTER_TRUSTED_PROXIES` | 空 | **反向代理部署必填**：可信代理地址或网段，逗号分隔；仅这些来源的 `X-Forwarded-For` 与 `X-Forwarded-Proto` 会被信任，例如 `127.0.0.1,10.0.0.0/8`。留空时代理头全部忽略，Cookie 不会标记 `Secure`，登录/推送限流会按代理 IP 共用同一令牌桶，存在越权与拒绝服务风险 |
 | `POSTER_ALLOW_PRIVATE_WEBHOOKS` | 空 | **危险开关，默认勿开**：设为 `1`/`true`/`yes` 会跳过 Webhook 代理的 DNS 解析与私网地址拦截，使服务器可被用作访问内网/云元数据的 HTTP 代理。仅可在完全可信的隔离网络临时调试，生产环境严禁开启。注意 `/api/app/actions/webhook` 仍强制拒绝私网字面量 URL，不受此开关影响 |
 | `POSTER_ALLOW_LEGACY_SESSION_TOKENS` | 空 | 旧版 `exp.sig` 两段式会话令牌默认一律拒绝；仅当全局 `session_epoch` 仍为 `1` 且设为 `1`/`true`/`yes`/`on` 时才兼容接受。升级后如仍有旧客户端可临时开启，正常情况下保持关闭 |
 | `POSTER_DEFAULT_PUSH_KEY` | 自动生成 `pst_...` | 首次初始化时的默认推送密钥 |
 | `POSTER_VAPID_SUBJECT` | `mailto:noreply@poster.app` | Web Push VAPID 联系标识 |
+
 ## 独立密钥信箱隔离
 
 每台设备添加服务器时都会通过 `POST /api/v1/register` 生成一把独立的 `pst_` 密钥，这把密钥既是**发件凭证**也是**收件边界**：
 
 - 推送到 `/p/<key>/标题/正文` 的消息只写入该密钥的信箱，**新设备永远是空收件箱**；
 - 客户端所有读请求与 SSE 通过 `X-Poster-Key: <key>` 声明身份，服务端按 `messages.owner_key_id` 过滤；
-- `bootstrap` 对设备只返回自己的密钥，不下发其他密钥、设备列表或含密钥的设置；SSE 事件按信箱定向投递；
+- `bootstrap` 对设备只返回自己的密钥，不下发其他密钥、设备列表或敏感系统设置；SSE 事件按信箱定向投递；
 - 同名的 `card_key` 可在不同信箱并存（`UNIQUE(owner_key_id, card_key)`），不会互相顶掉；
-- 升级旧库时会重建 `messages` 表，并把全部历史消息归属到第一把推送密钥，网页端默认信箱因此保留历史数据；
-- **免密公开部署**：未携带密钥的匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要管理全部信箱，请设置 `POSTER_ADMIN_PASSWORD`（管理会话 = 全量视图）；设备注册接口始终按配置策略开放，不影响新设备接入。
+- 升级旧库时会重建 `messages` 表，并把全部历史消息归属到第一把默认推送密钥；
+- **免密公开部署**：未携带密钥的匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要管理全部信箱，请设置 `POSTER_ADMIN_PASSWORD`（管理会话 = 全量视图）。
 
-## iPhone (iOS 16.4+) 开启锁屏推送
+## iOS 原生客户端接入（iOS 17+）
 
-1. 通过 **HTTPS 域名**（如 OpenResty / Nginx / Caddy 反代至 `8095` 端口）在 Safari 中打开 Poster。
-2. 点击底部「分享」→「添加到主屏幕」。
-3. 从桌面图标打开 Poster，进入底部「设置 › 设备订阅」，点击「开启本机推送」并允许通知权限。
+1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`）。
+2. 在 Xcode 中构建运行 `ios/Poster.xcodeproj`（`PosterApp`），打开 App 添加服务器地址即可自动注册独立 `pst_` 推送密钥与设备绑定证明（`device_secret`）。
+3. 如使用付费 Apple Developer 账号并配置 APNs `.p8` 密钥，客户端会自动上报 APNs Token 与 Live Activity Token 以接收离线推送与灵动岛实时更新。
 
 ---
 
@@ -104,7 +106,7 @@ python3 -m poster
 | `mode` | `string` | `new` / `upsert` / `patch` | `update_mode` | 默认 `new`；`PUT /cards/<key>` 固定为 `upsert` |
 | `kind` | `string` | `message` / `live_card` | — | `upsert`/`patch` 默认 `live_card`（不计未读，默认静默） |
 | `card_key` | `string` | `<= 80` 安全 slug | `id`, `collapse_key`, `collapseKey` | 同 `card_key` 消息原地更新并递增 `revision`，映射 Web Push `Topic` |
-| `channel` | `string` | `<= 48` 小写 slug | `group` | 默认 `default`；首次出现自动建频道 |
+| `channel` | `string` | `<= 48` 小写 slug（支持 `父/子` 两级） | — | 默认 `default`；首次出现自动建频道（全局上限 200） |
 | `thread` | `string` | `<= 120` 单行 | `topic` | 自动剥离前导 `#`（`#AI` -> `AI`），避免双井号显示 |
 | `tags` | `string[]` | 最多 `16` 个 × `32` 字 | 支持逗号分隔字符串 | 自动剥离前导 `#`、去空白、保序去重 |
 | `title` | `string` | `<= 300` 单行 | — | 缺省且 `body` 首行为 `# 标题` 时自动提取标题；锁屏回退频道名称 |
@@ -114,16 +116,16 @@ python3 -m poster
 | `level` | `string` | `passive` / `active` / `timeSensitive` / `critical` | `timesensitive`, `time_sensitive`, `silent` | `silent=1` 强制 `passive` |
 | `tone` | `string` | `accent` / `success` / `warning` / `danger` / `indigo` / `purple` / `teal` / `pink` / `neutral` | `color` | 非法值自动回退 `accent` |
 | `image` / `images` | `string` / `string[]` | 最多 `16` 张 `http(s)` | `blocks[type=gallery]` | 自动校验 URL、跨字段合并去重，首图自动设为卡片缩略图与锁屏大图 |
-| `copy` / `auto_copy` | `string` / `bool` | `<= 2,000` 字 | `copy_text`, `autoCopy` | 详情页顶部展示复制条，`auto_copy=true` 打开即复制 |
+| `copy` / `auto_copy` | `string` / `bool` | `<= 2,000` 字 | `copy_text` | 详情页顶部展示复制条，`auto_copy=true` 打开即复制 |
 | `privacy` | `bool` | 默认 `false` | — | `true` 时锁屏通知脱敏为「私密消息」，完整内容仅在应用内可见 |
 | `ttl` / `delay` | `int` | 秒 | `schedule_at`, `scheduleAt` | `ttl` 到期自动焚毁；`delay` / `schedule_at` 持久化定时投递 |
-| `source` / `meta` | `string` / `object` | `<= 4KB` | `sender`, `sound`, `call` | 写入标准 `meta`（含 `schema_version: 1`、`source` 及扩展字段） |
+| `source` / `meta` | `string` / `object` | `<= 4KB` | `sender`, `sound` | 写入标准 `meta`（含 `schema_version: 1`、`source` 及扩展字段） |
 
 ### 2. 七种标准结构化数据块 (`blocks`)
 
 `blocks` 是**可任意混排**的富内容组件数组：一条消息可同时含「正文 + 指标卡 + 图片墙 + 时间线」。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`，不是第三种类型。除 `blocks` 外，详情页还会渲染顶层 `body`、`images`、`actions`、标签、`footer` 等字段，它们不占这 7 个名额。
 
-> **完整规范**：[内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md)（逐块字段表、两端差异、错误示例、新增块 SOP）· [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）· [跨端同步守卫](tests/web/push_schema_contract.test.js)。
+> **完整规范**：[内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md)（逐块字段表、渲染说明、错误示例、新增块 SOP）· [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）。
 
 #### 2.1 逐块字段速查
 
@@ -146,8 +148,7 @@ python3 -m poster
 | `POST /api/v1/push`、`PUT /cards/<key>` 顶层简写 | 仅 `metrics` / `progress` / `bilingual` / `timeline` / `html`（另有 `format=html` + `body`）；**`gallery`、`markdown` 必须放进 `blocks` 数组** |
 | `PATCH /api/v1/cards/<key>` | 支持整体替换 `blocks`；简写覆盖层同样只有上述 5 种，其中 `metrics` 按 key 深度合并、`timeline_append` 增量前插，其余为整块替换/删除。更新 `gallery` / `markdown` 请整体传 `blocks` |
 | `GET /api/app/messages?lite=1` | 仅保留 `metrics`（前 3 项）与 `progress`，其余 5 种不下发且标记 `truncated=true`；完整内容请用详情接口 |
-| Web PWA 详情页 | 7 块 + 3 动作 + 灯箱；HTML 区分 `inline`（内联渲染）与 `sandbox`（iframe） |
-| iOS App 详情页 | 7 块 + 3 动作；HTML **统一 WKWebView 且禁用 JavaScript**，不区分两种 mode；MarkdownUI 缺失时降级 `AttributedString`，外链仅 https |
+| iOS App 详情页 | 7 块 + 3 动作 + 原生图片灯箱，严格按 `blocks` 顺序渲染；HTML 统一使用禁用 JS 与严格 CSP 的 `WKWebView`；外链仅 https |
 | 锁屏通知（Web Push / APNs NSE） | **不渲染任何块**，只有文本、图标、主图附件、`copy` category、thread/badge；载荷 ≤ 4096 B |
 | Widget / 灵动岛 | 仅 `progress` 的 `percent/status` + `summary`；取 `pinned && !privacy` 的前 20 张实时卡 |
 
@@ -186,7 +187,7 @@ python3 -m poster
 
 ### 3. 内置轻量图片上传 (`POST /api/v1/media`)
 
-支持推送密钥（`Authorization: Bearer <PUSH_KEY>`）或已登录 WebUI 会话上传 PNG / JPEG / WebP / GIF（单图 `<= 5MB`，按 SHA-256 自动去重，支持二进制流、`multipart/form-data` 与 JSON Base64）：
+支持推送密钥（`Authorization: Bearer <PUSH_KEY>`）或已登录管理会话上传 PNG / JPEG / WebP / GIF（单图 `<= 5MB`，按 SHA-256 自动去重，支持二进制流、`multipart/form-data` 与 JSON Base64）：
 
 ```bash
 curl -X POST "https://your-domain/api/v1/media" \
@@ -207,7 +208,7 @@ curl -X POST "https://your-domain/api/v1/media" \
 | `copy` | `label`、`value` | `tone` | `value→text`；`value` ≤ 4,000 字 | — |
 | `webhook` | `label`、`url` | `method`、`tone` | `url→value`；`method` 仅 `GET`/`POST`，默认 `POST` | 仅公网 http(s)，严格 SSRF + DNS pinning 校验 |
 
-`label` ≤ 48 字；`label` 为空、URL 非法或 `copy` 内容为空的动作会被静默丢弃；未知 `type` 直接忽略。三种动作在 Web PWA 与 iOS App 详情页均支持。
+`label` ≤ 48 字；`label` 为空、URL 非法或 `copy` 内容为空的动作会被静默丢弃；未知 `type` 直接忽略。三种动作在 iOS App 详情页均原生支持。
 
 - **外链跳转**：`{"type": "open_url", "label": "查看原文 ↗", "url": "https://example.com", "tone": "accent"}`
 - **一键复制**：`{"type": "copy", "label": "复制验证码", "value": "839201", "tone": "neutral"}`
@@ -287,8 +288,9 @@ curl -X PATCH "https://your-domain/api/v1/cards/oil-beijing" \
   python3.13 -m venv .verify-venv
   .verify-venv/bin/pip install -r requirements.txt
   .verify-venv/bin/python -m unittest discover -s tests -q
-  .verify-venv/bin/python -m compileall -q poster integrations tests
-  node --check poster/web/assets/poster.js && node --check poster/web/sw.js && npm test
+  .verify-venv/bin/python -m compileall -q poster integrations tools tests
+  .verify-venv/bin/python tools/export_push_schema.py --check
+  swift test --package-path ios/Packages/PosterSharedKit
   # 校验完成后可删除：rm -rf .verify-venv
   ```
   离线或无法重建时不强制联网，直接用仓库内 `.venv` 运行同样的测试命令即可。
