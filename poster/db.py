@@ -469,7 +469,7 @@ class PosterDB:
                 )
                 """
             )
-            # Bark 式信箱隔离：每条消息必须归属某个推送密钥。
+            # 独立密钥信箱隔离：每条消息必须归属某个推送密钥。
             # 旧库没有 owner_key_id，且 card_key 是全局 UNIQUE（跨密钥会互相顶掉），
             # 因此重建表并把历史消息统一归属到现有默认密钥。FTS 是 contentless 虚表，
             # rowid 与 messages.id 一致，重建后无需重新灌入。
@@ -670,7 +670,6 @@ class PosterDB:
             # Sync optional env settings if not yet persisted
             for env_name, key_name in (
                 ("POSTER_VAPID_SUBJECT", "vapid_subject"),
-                ("POSTER_CRITICAL_BARK_URL", "critical_bark_url"),
             ):
                 val = os.getenv(env_name, "").strip()
                 if val:

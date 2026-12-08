@@ -1,6 +1,6 @@
 # 实时推送、APNs 与 SSE 机制
 
-Poster 服务端同时维护三条实时触达通道：**原生 iOS APNs（HTTP/2）**、**Web Push（RFC 8291 / VAPID）**与 **SSE 实时事件流**，并在紧急告警时支持 **Bark 兜底响铃**。
+Poster 服务端同时维护三条实时触达通道：**原生 iOS APNs（HTTP/2）**、**Web Push（RFC 8291 / VAPID）**与 **SSE 实时事件流**。
 
 ---
 
@@ -54,7 +54,6 @@ Poster 服务端同时维护三条实时触达通道：**原生 iOS APNs（HTTP/
 
 ---
 
-## 4. 免打扰时段与 Bark 紧急兜底
+## 4. 免打扰时段（Quiet Hours）
 
 - **频道级免打扰（Quiet Hours）**：每个频道支持独立配置 `quiet_start` / `quiet_end`（`HH:MM`，支持跨午夜如 `23:00 - 08:00`，按容器 `TZ` 时区判定）。窗口内 `level=active` 的普通消息自动降级为 `passive`，而 `timeSensitive` 与 `critical` 正常穿透提醒。
-- **Bark 紧急兜底**：配置 `POSTER_CRITICAL_BARK_URL`（或在管理员系统设置填写）后，收到 `level=critical` 紧急告警时，即使 Web Push / APNs 超时，服务端也会经 `poster/outbound.py` 并发触发 Bark 响铃兜底。

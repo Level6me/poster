@@ -1,4 +1,4 @@
-"""Bark 式信箱隔离回归测试。
+"""独立密钥信箱隔离回归测试。
 
 覆盖：新设备空收件箱、跨密钥不可见、bootstrap 不泄露他人密钥/设备/设置、
 管理会话全量、历史数据迁移、同 card_key 跨信箱并存、SSE 定向投递。
@@ -68,7 +68,7 @@ class _Harness:
         self.tmp.cleanup()
 
 
-class TestBarkMailboxIsolation(unittest.TestCase):
+class TestMailboxIsolation(unittest.TestCase):
     def setUp(self) -> None:
         self.h = _Harness(admin_password="")
 
@@ -96,7 +96,7 @@ class TestBarkMailboxIsolation(unittest.TestCase):
         key_b, id_b = self._register("iPhone B")
         self.assertNotEqual(id_a, id_b)
 
-        # 以 Bark 短链方式向 A 推送
+        # 以短链方式向 A 推送
         path = f"/p/{key_a}/{urllib.parse.quote('只给A')}/{urllib.parse.quote('A 的正文')}"
         st, obj, _ = self.h.req("GET", path)
         self.assertEqual(st, 200, obj)
@@ -118,7 +118,7 @@ class TestBarkMailboxIsolation(unittest.TestCase):
         self.assertEqual([k["id"] for k in boot_b["keys"]], [id_b])
         self.assertEqual(boot_a["devices"], [])
         self.assertEqual(boot_b["devices"], [])
-        self.assertEqual(boot_a["settings"]["critical_bark_url"], "")
+        self.assertEqual(boot_a["settings"]["vapid_subject"], "")
         self.assertFalse(boot_a["mailbox"]["is_admin"])
         self.assertEqual(boot_b["mailbox"]["owner_key_id"], id_b)
 

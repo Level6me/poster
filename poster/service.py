@@ -1,4 +1,4 @@
-"""Core domain service: Bark-compatible push parsing, Live Cards, SSE hub & async delivery."""
+"""Core domain service: Poster push v1 parsing, Live Cards, SSE hub & async delivery."""
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -36,7 +36,6 @@ from .schema import (
     allow_private_outbound as _allow_private_outbound,
     append_timeline_entries as _append_timeline_entries,
     build_apns_payload,
-    build_bark_fallback_payload,
     build_live_activity_payload,
     build_web_push_payload,
     derive_summary as _derive_summary,
@@ -435,9 +434,6 @@ class PosterService:
     def set_setting(self, key: str, value: str) -> None:
         if key == "vapid_subject" and value and not is_valid_vapid_subject(value):
             raise ValueError("VAPID Subject 须为 mailto:邮箱 或 https:// 网址")
-        if key == "critical_bark_url" and value:
-            if not _safe_http_url(value):
-                raise ValueError("Bark 兜底地址须为有效的公网 http/https URL")
         self.db.set_setting(key, value)
         with self._settings_lock:
             self._settings_cache[key] = value
@@ -1321,7 +1317,7 @@ class PosterService:
         return {"queued": True}
 
     def register_mobile_client(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Bark-style server registration: auto-generate or reuse a random push key and optionally bind APNs token."""
+        """Zero-login server registration: auto-generate or reuse a random push key and optionally bind APNs token."""
         name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
         existing_key = str(payload.get("key") or "").strip()
         key_rec = self.verify_push_key(existing_key) if existing_key else None
@@ -1548,7 +1544,7 @@ class PosterService:
             delivery = self._dispatch_push_async(
                 ephemeral,
                 p["devices"],
-                p["fallback"],
+                False,
                 sync_delivery=sync_delivery,
                 channel_name=p["channel_display"],
                 owner_key_id=owner,
@@ -1707,7 +1703,7 @@ class PosterService:
             delivery = self._dispatch_push_async(
                 push_msg,
                 p["devices"],
-                p["fallback"],
+                False,
                 sync_delivery=sync_delivery,
                 channel_name=ch.get("name") or p["channel_display"],
                 owner_key_id=owner,
@@ -1877,7 +1873,7 @@ class PosterService:
 
                 has_copy, raw_copy = pick_patch("copy", "copy_text")
                 copy_val = _sanitize_multiline(raw_copy, LIMITS["copy"]) if has_copy else msg["copy"]
-                has_autocopy, raw_autocopy = pick_patch("autoCopy", "auto_copy")
+                has_autocopy, raw_autocopy = pick_patch("auto_copy")
                 auto_copy = _to_bool(raw_autocopy, msg["auto_copy"]) if has_autocopy else msg["auto_copy"]
                 privacy = _to_bool(raw_patch["privacy"], msg["privacy"]) if "privacy" in raw_patch and raw_patch["privacy"] is not None else msg["privacy"]
                 pinned = _to_bool(raw_patch["pinned"], msg["pinned"]) if "pinned" in raw_patch and raw_patch["pinned"] is not None else msg["pinned"]
@@ -1887,7 +1883,6 @@ class PosterService:
                     _normalize_level(
                         raw_patch.get("level"),
                         silent=raw_patch.get("silent", False),
-                        call=raw_patch.get("call", False),
                         default=msg["level"] or "active",
                     )
                     if has_level_field
@@ -2003,7 +1998,6 @@ class PosterService:
         effective_level = _normalize_level(
             raw_patch.get("level"),
             silent=raw_patch.get("silent", False),
-            call=raw_patch.get("call", False),
             default=updated["level"] or "active",
         )
         if effective_level == "active" and _in_quiet_window(ch["quiet_start"], ch["quiet_end"], now):
@@ -2020,11 +2014,10 @@ class PosterService:
                 push_msg["badge"] = unread
             push_msg["level"] = effective_level
             has_devs, raw_devs = pick_patch("devices", "device_keys", "deviceKeys")
-            allow_fb = _to_bool(raw_patch.get("fallback"), effective_level == "critical")
             delivery = self._dispatch_push_async(
                 push_msg,
                 _to_str_list(raw_devs) if has_devs else [],
-                allow_fb,
+                False,
                 sync_delivery=sync_delivery,
                 channel_name=ch.get("name") or updated["channel"],
                 owner_key_id=owner,
@@ -2655,24 +2648,6 @@ class PosterService:
                                 (err_msg, dev_id),
                             )
 
-        # Optional Bark fallback for critical alerts (never skipped even if a Web Push device timed out)
-        if allow_fallback and msg.get("level") == "critical":
-            raw_bark = self.get_setting("critical_bark_url")
-            if raw_bark:
-                try:
-                    bark_url = _validate_outbound_url(raw_bark)
-                    bark_obj = build_bark_fallback_payload(msg, push_payload)
-                    data = json.dumps(bark_obj, ensure_ascii=False).encode("utf-8")
-                    bark_status, _bark_body, _bark_headers = request_pinned(
-                        bark_url, method="POST", data=data,
-                        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "Poster/1.0"},
-                        timeout=8, allow_private=_allow_private_outbound(),
-                    )
-                    if bark_status >= 400:
-                        raise RuntimeError(f"HTTP {bark_status}")
-                except Exception as exc:
-                    logger.warning("Critical Bark fallback failed: %s", exc)
-
         return {"sent": sent, "failed": failed, "pruned": pruned}
 
     def send_device_test(self, dev_id: str, owner_key_id: int | None = None) -> dict[str, Any]:
@@ -2701,7 +2676,7 @@ class PosterService:
             "channel": "default",
             "title": "Poster 推送测试",
             "summary": summary,
-            "icon": "/assets/icon-192.png",
+            "icon": "",
             "level": "active",
             "badge": self.unread_count(owner_key_id=owner_key_id),
         }
@@ -2915,8 +2890,7 @@ class PosterService:
                 if not has_card_key:
                     payload = dict(payload)
                     payload["card_key"] = f"sched-{item['id']}"
-                    payload.pop("is_archive", None)
-                    payload["isArchive"] = True
+                    payload["is_archive"] = True
                 final_card_key = _normalize_slug(
                     str(
                         payload.get("card_key")

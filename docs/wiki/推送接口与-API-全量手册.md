@@ -1,7 +1,7 @@
 # 推送接口与 API 全量手册
 
 Poster 服务端提供三组 HTTP API：
-- **推送与开放接口（`/api/v1/*`、`/p/*`、`/bark/*`）**：使用推送密钥鉴权（`Authorization: Bearer <PUSH_KEY>`、`X-Poster-Key: <PUSH_KEY>` 或 URL 路径携带）。
+- **推送与开放接口（`/api/v1/*`、`/p/*`）**：使用推送密钥鉴权（`Authorization: Bearer <PUSH_KEY>`、`X-Poster-Key: <PUSH_KEY>` 或 URL 路径携带）。
 - **客户端应用接口（`/api/app/*`）**：供 Web PWA 与 iOS 原生 App 使用，支持 `X-Poster-Key`（信箱视图）或管理会话 Cookie / Bearer（管理视图）。
 - **基础探针与契约接口（`/health`、`/api/v1/schema`）**：免鉴权开放。
 
@@ -12,8 +12,7 @@ Poster 服务端提供三组 HTTP API：
 | 方法与路径 | 说明 |
 | --- | --- |
 | `POST /api/v1/push` | 标准 JSON 富文本/结构化推送入口，支持幂等头 `Idempotency-Key` |
-| `GET / POST /p/<key>/<title>/<body>` | 极简 Bark 风格 URL 推送（支持 1~3 段路径：`<body>` / `<title>/<body>` / `<title>/<subtitle>/<body>` + Query/JSON 参数） |
-| `GET / POST /bark/<key>/...` | Bark 兼容路径别名，完整支持 `group`/`copy`/`autoCopy`/`icon`/`image`/`url`/`level`/`ttl`/`delay`/`call`/`silent`/`markdown` 等参数 |
+| `GET / POST /p/<key>/<title>/<body>` | 极简 URL 推送（支持 1~3 段路径：`<body>` / `<title>/<body>` / `<title>/<subtitle>/<body>` + Query/JSON 标准参数：`channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`delay`/`silent` 等） |
 | `PUT /api/v1/cards/<card_key>` | 创建或覆盖实时数据卡片（固定 `mode=upsert`、`kind=live_card`） |
 | `PATCH /api/v1/cards/<card_key>` | 原地增量刷新实时卡片：按 `key` 深度合并 `metrics`、追加趋势曲线与 `timeline_append`，默认 `notify=false` 静默更新 |
 | `DELETE /api/v1/cards/<card_key>` | 按 `card_key` 撤回并删除实时卡片（同步推送静默撤回通知清除锁屏横幅） |
@@ -87,7 +86,7 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `POST /api/v1/register` | Bark 式零登录设备注册：自动签发/复用 `pst_` 密钥，绑定 APNs Token 并返回一次性 `device_secret` 与设备会话令牌 |
+| `POST /api/v1/register` | 零登录设备注册：自动签发/复用 `pst_` 密钥，绑定 APNs Token 并返回一次性 `device_secret` 与设备会话令牌 |
 | `POST /api/v1/media` | 上传图片（PNG/JPEG/WebP/GIF，单图 `<= 5MB`），支持 `multipart/form-data`、原始二进制流与 JSON Base64；按 SHA-256 去重返回 `/media/<sha256>.<ext>` |
 | `GET /media/<id>` | 读取已上传媒体（Capability URL，响应头 `Cache-Control: private, no-store`，若启用阅后即焚则从首次读取开始计时销毁） |
 | `GET /api/v1/schema` | 返回机器可读的 `poster.push.v1` 完整 JSON 契约（免鉴权） |
@@ -135,6 +134,6 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 | `POST /api/app/devices/live-activity` / `live-activity/unregister` | 绑定或注销 iOS 灵动岛 ActivityKit 推送令牌 |
 | `POST /api/app/devices/<id>/test` | 向指定设备发送诊断测试推送 |
 | `POST /api/app/keys` / `DELETE /api/app/keys/<id>` | 创建（可选 `channel_scope`）或删除推送密钥 |
-| `PUT /api/app/settings` | 更新系统级配置（`vapid_subject`、`critical_bark_url`，仅管理员） |
+| `PUT /api/app/settings` | 更新系统级配置（`vapid_subject`，仅管理员） |
 | `POST /api/app/actions/webhook` | 服务端代发消息内 `webhook` 交互动作（带严格公网 SSRF 校验） |
 | `POST /api/app/push-test` | 从应用内发送测试富文本推送 |

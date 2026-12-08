@@ -201,7 +201,7 @@ class TestCsrfGuard(unittest.TestCase):
         self.assertEqual(st, 403)
 
     def test_no_origin_no_fetch_site_stays_compatible(self) -> None:
-        # Non-browser API client (Bark / unittest) carries a Cookie but no
+        # Non-browser API client (curl / unittest) carries a Cookie but no
         # Origin / Sec-Fetch-Site: must NOT be rejected.
         st = self._state_change({"Cookie": "poster_session=fake"})
         self.assertEqual(st, 200)

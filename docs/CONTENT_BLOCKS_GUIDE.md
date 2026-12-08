@@ -49,7 +49,7 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 2. **`text` / `table` 不是块类型**。它们是块内字段名或 Markdown 表格语法；`actions` 是顶层字段，不在 `blocks` 里。
 3. **`kv` 不是第 8 种块**，它只是 `metrics` 的兼容别名，归一化后统一写成 `type: "metrics"`。
 
-归一化入口是 `poster.schema.normalize_push_payload`，所有推送入口（`POST /api/v1/push`、`GET|POST /p/<key>/...`、`/bark/<key>/...`、`PUT|PATCH /api/v1/cards/<key>`、WebUI 推测试、定时重放）都经过它。契约 `normalization.stages` 列出处理顺序。
+归一化入口是 `poster.schema.normalize_push_payload`，所有推送入口（`POST /api/v1/push`、`GET|POST /p/<key>/...`、`PUT|PATCH /api/v1/cards/<key>`、测试推送、定时重放）都经过它。契约 `normalization.stages` 列出处理顺序。
 
 ---
 
@@ -216,7 +216,7 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 
 块内别名（契约 `block_field_aliases`）：`items→data`、`percent→value`、`translation→zh/target`、`original→en/source`、`text→message/desc`（timeline）或 `→markdown/content`（markdown）、`images→urls`、`url→src`、`caption→alt`、`html→content`；类型别名 `kv→metrics`、`url→open_url`（动作）。
 
-顶层字段别名见契约 `top_level_field_aliases` 与 `bark_aliases`。
+顶层字段别名见契约 `top_level_field_aliases`。
 
 ---
 
@@ -268,7 +268,6 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 | Web Push（SW） | `title/body/icon/badge/tag/`**单张** `image`、`copy`、跳转 `url` | 无原生 category 按钮；`media_urls` 只预缓存；≤ 4096 B |
 | APNs + NSE | 文本、`icon` 头像、`image` 主图附件、`media_urls`（≤8）、copy category、thread-id、badge | **不渲染任何 block**；`privacy` / `delete` 跳过媒体下载；同源 URL 校验；≤ 4096 B |
 | Widget / 灵动岛 / Live Activity | 仅 `progress` + `summary` | 只取 `pinned && !privacy` 前 20 张实时卡 |
-| Bark 兜底 | 纯文本 | 仅 `critical` 且配置地址时触发 |
 
 APNs / Web Push 载荷超 4096 B 时按 `copy → media_urls → body → subtitle → title` 顺序裁剪。`privacy=true` 全端锁屏脱敏并禁止媒体下载；静默时段把 `active` 降级 `passive` 且不发通知；`is_archive=false` 只发 Web Push 不入库。
 
