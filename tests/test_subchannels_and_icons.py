@@ -234,6 +234,60 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_three_level_channels_full_lifecycle(self):
+        # 1. 创建一级 → 二级 → 三级频道，并禁止四级嵌套与环路
+        self.svc.upsert_channel({"id": "ops", "name": "运维", "quiet_start": "23:00", "quiet_end": "07:00"})
+        self.svc.upsert_channel({"id": "k8s", "name": "K8s", "parent_id": "ops"})
+        self.svc.upsert_channel({"id": "prod", "name": "生产集群", "parent_id": "k8s"})
+
+        # 四级嵌套必须被拦截
+        with self.assertRaises(ValueError):
+            self.svc.upsert_channel({"id": "node1", "name": "节点1", "parent_id": "prod"})
+        # 环路（把后代设为自己的父级）必须被拦截
+        with self.assertRaises(ValueError):
+            self.svc.upsert_channel({"id": "ops", "name": "运维", "parent_id": "k8s"})
+        # 移动已有二层子树到二级下（会导致总深度 4）必须被拦截
+        self.svc.upsert_channel({"id": "biz", "name": "业务"})
+        self.svc.upsert_channel({"id": "pay", "name": "支付", "parent_id": "biz"})
+        with self.assertRaises(ValueError):
+            self.svc.upsert_channel({"id": "biz", "name": "业务", "parent_id": "k8s"})
+
+        # 2. 推送到三级频道：计数自底向上汇总（三级 → 二级 → 一级），且免打扰沿父链继承
+        self.svc.push({"channel": "prod", "title": "生产告警 1"})
+        self.svc.push({"channel": "k8s", "title": "K8s 事件 1"})
+        channels = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(channels["prod"]["unread"], 1)
+        self.assertEqual(channels["k8s"]["direct_unread"], 1)
+        self.assertEqual(channels["k8s"]["unread"], 2)
+        self.assertEqual(channels["ops"]["direct_unread"], 0)
+        self.assertEqual(channels["ops"]["unread"], 2)
+
+        with self.db.tx(write=False) as conn:
+            prod_rec = self.svc.ensure_channel(conn, "prod")
+            self.assertEqual(prod_rec.get("effective_quiet_start"), "23:00")
+            self.assertEqual(prod_rec.get("effective_quiet_end"), "07:00")
+
+        # 3. 查询与一键标已读递归覆盖三级子树
+        self.assertEqual(self.svc.list_messages(channel="ops")["total"], 2)
+        self.assertEqual(self.svc.list_messages(channel="k8s")["total"], 2)
+        self.assertEqual(self.svc.list_messages(channel="prod")["total"], 1)
+
+        marked = self.svc.mark_all_read("ops")
+        self.assertEqual(marked["updated"], 2)
+        self.assertEqual(marked["unread"], 0)
+
+        # 4. 清空一级分类递归清空其下二/三级消息
+        self.svc.push({"channel": "prod", "title": "生产告警 2"})
+        cleared = self.svc.clear_channel_messages("ops")
+        self.assertEqual(cleared["deleted"], 3)
+        self.assertEqual(self.svc.list_messages(channel="ops")["total"], 0)
+
+        # 5. 删除中间（二级）分类时，三级子分类自动上移一级（挂到一级 ops 下）
+        self.svc.delete_channel("k8s")
+        ch_after = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertNotIn("k8s", ch_after)
+        self.assertEqual(ch_after["prod"]["parent_id"], "ops")
+
 
 if __name__ == "__main__":
     unittest.main()

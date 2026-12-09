@@ -652,7 +652,7 @@ class PosterService:
     # ---------- Channels ----------
     @staticmethod
     def _rollup_channel_stats(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach direct_unread/direct_total/direct_live_cards and roll up sub-channel counts into parents."""
+        """Attach direct_unread/direct_total/direct_live_cards and roll up sub-channel counts up to all ancestors (up to 3 levels)."""
         by_id: dict[str, dict[str, Any]] = {}
         out: list[dict[str, Any]] = []
         for raw in items:
@@ -671,15 +671,69 @@ class PosterService:
             out.append(item)
             by_id[str(item["id"])] = item
         for item in out:
+            seen = {str(item["id"])}
             pid = str(item.get("parent_id") or "")
-            if pid and pid in by_id and pid != str(item["id"]):
-                parent = by_id[pid]
-                parent["unread"] += item["direct_unread"]
-                parent["total"] += item["direct_total"]
-                parent["live_cards"] += item["direct_live_cards"]
+            while pid and pid in by_id and pid not in seen:
+                seen.add(pid)
+                ancestor = by_id[pid]
+                ancestor["unread"] += item["direct_unread"]
+                ancestor["total"] += item["direct_total"]
+                ancestor["live_cards"] += item["direct_live_cards"]
+                pid = str(ancestor.get("parent_id") or "")
         return out
 
     _MAX_GLOBAL_CHANNELS = 200
+    _MAX_CHANNEL_DEPTH = 3
+
+    def _load_channel_parent_map(self, conn) -> dict[str, str]:
+        rows = conn.execute("SELECT id, parent_id FROM channels").fetchall()
+        return {str(r["id"]): str(r["parent_id"] or "") for r in rows}
+
+    def _channel_depth(self, parent_map: dict[str, str], cid: str) -> int:
+        depth = 1
+        seen = {cid}
+        cur = parent_map.get(cid, "")
+        while cur and cur in parent_map and cur not in seen:
+            seen.add(cur)
+            depth += 1
+            cur = parent_map.get(cur, "")
+        return depth
+
+    def _channel_subtree_height(self, parent_map: dict[str, str], cid: str) -> int:
+        children_by_parent: dict[str, list[str]] = {}
+        for node, pid in parent_map.items():
+            if pid:
+                children_by_parent.setdefault(pid, []).append(node)
+        max_h = 1
+        stack = [(cid, 1)]
+        seen = {cid}
+        while stack:
+            node, h = stack.pop()
+            if h > max_h:
+                max_h = h
+            for child in children_by_parent.get(node, ()):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append((child, h + 1))
+        return max_h
+
+    def _channel_subtree_ids(self, conn, channel_id: str) -> list[str]:
+        parent_map = self._load_channel_parent_map(conn)
+        children_by_parent: dict[str, list[str]] = {}
+        for node, pid in parent_map.items():
+            if pid:
+                children_by_parent.setdefault(pid, []).append(node)
+        result = [channel_id]
+        seen = {channel_id}
+        queue = [channel_id]
+        while queue:
+            cur = queue.pop(0)
+            for child in children_by_parent.get(cur, ()):
+                if child not in seen:
+                    seen.add(child)
+                    result.append(child)
+                    queue.append(child)
+        return result
 
     def ensure_channel(
         self,
@@ -705,15 +759,21 @@ class PosterService:
                     parent_display or clean_parent,
                     allow_mutate_existing=allow_mutate_existing,
                 )
-                if str(parent_row.get("parent_id") or ""):
-                    # 最多两级分类：若父级本身已是子分类，回退其顶层父级。
-                    clean_parent = str(parent_row["parent_id"])
-                    parent_row = self.ensure_channel(
-                        conn,
-                        clean_parent,
-                        clean_parent,
-                        allow_mutate_existing=allow_mutate_existing,
-                    )
+                parent_map = self._load_channel_parent_map(conn)
+                # 最多三级分类：若父级本身已是三级分类，则回退至其父级（作为三级兄弟）。
+                if self._channel_depth(parent_map, clean_parent) >= self._MAX_CHANNEL_DEPTH:
+                    fallback_parent = str(parent_row.get("parent_id") or "")
+                    if fallback_parent and fallback_parent != channel_id:
+                        clean_parent = fallback_parent
+                        parent_row = self.ensure_channel(
+                            conn,
+                            clean_parent,
+                            clean_parent,
+                            allow_mutate_existing=allow_mutate_existing,
+                        )
+                    else:
+                        clean_parent = ""
+                        parent_row = None
             else:
                 clean_parent = ""
 
@@ -729,8 +789,10 @@ class PosterService:
             # 防止任意自注册或普通推送密钥篡改全局频道图标或强行解锁 icon_locked。
             if allow_mutate_existing:
                 if clean_parent and not str(rec.get("parent_id") or "") and channel_id != "default":
-                    updates.append("parent_id=?")
-                    params.append(clean_parent)
+                    pmap = self._load_channel_parent_map(conn)
+                    if self._channel_depth(pmap, clean_parent) + self._channel_subtree_height(pmap, channel_id) <= self._MAX_CHANNEL_DEPTH:
+                        updates.append("parent_id=?")
+                        params.append(clean_parent)
                 if norm_icon and (icon_force or not int(rec.get("icon_locked") or 0)) and rec.get("icon") != norm_icon:
                     updates.append("icon=?")
                     params.append(norm_icon)
@@ -740,12 +802,24 @@ class PosterService:
                 params.append(channel_id)
                 conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id=?", params)
                 rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
-            # 子分类未配置免打扰时段时继承父分类免打扰配置。
+            # 子分类未配置免打扰时段时沿父链向上继承最近祖先的免打扰配置（三级 → 二级 → 一级）。
             if not rec.get("quiet_start") and not rec.get("quiet_end") and rec.get("parent_id"):
-                p_rec = parent_row or conn.execute("SELECT * FROM channels WHERE id=?", (rec["parent_id"],)).fetchone()
-                if p_rec:
-                    rec["effective_quiet_start"] = p_rec["quiet_start"]
-                    rec["effective_quiet_end"] = p_rec["quiet_end"]
+                seen_anc = {channel_id}
+                cur_pid = str(rec.get("parent_id") or "")
+                while cur_pid and cur_pid not in seen_anc:
+                    seen_anc.add(cur_pid)
+                    p_rec = (
+                        parent_row
+                        if parent_row and str(parent_row.get("id") or "") == cur_pid
+                        else conn.execute("SELECT * FROM channels WHERE id=?", (cur_pid,)).fetchone()
+                    )
+                    if not p_rec:
+                        break
+                    if p_rec["quiet_start"] or p_rec["quiet_end"]:
+                        rec["effective_quiet_start"] = p_rec["quiet_start"]
+                        rec["effective_quiet_end"] = p_rec["quiet_end"]
+                        break
+                    cur_pid = str(p_rec["parent_id"] or "")
             return rec
 
         # 全局频道总数上限防护，防止恶意密钥批量推送随机频道名污染全局列表。
@@ -935,17 +1009,23 @@ class PosterService:
                 parent_id = str(existing_ch["parent_id"] or "")
 
             if parent_id:
-                parent_row = conn.execute("SELECT id, parent_id FROM channels WHERE id=?", (parent_id,)).fetchone()
-                if parent_row is None:
+                parent_map = self._load_channel_parent_map(conn)
+                if parent_id not in parent_map:
                     raise ValueError("指定的父分类不存在")
-                if str(parent_row["parent_id"] or ""):
-                    raise ValueError("子分类下不能再嵌套三级子分类")
-                # 若当前频道已有子分类，不允许将其降级为子分类（防止形成三级树）。
-                has_children = conn.execute(
-                    "SELECT 1 FROM channels WHERE parent_id=? LIMIT 1", (cid,)
-                ).fetchone()
-                if has_children is not None:
-                    raise ValueError("该分类下已有子分类，无法设为其他分类的子分类")
+                # 防环校验：不能将当前分类自身或其任意子孙设为父分类。
+                cur = parent_id
+                seen_anc = set()
+                while cur and cur in parent_map and cur not in seen_anc:
+                    if cur == cid:
+                        raise ValueError("不能将当前分类的子分类设为父分类")
+                    seen_anc.add(cur)
+                    cur = parent_map.get(cur, "")
+                parent_depth = self._channel_depth(parent_map, parent_id)
+                if parent_depth >= self._MAX_CHANNEL_DEPTH:
+                    raise ValueError("最多支持三级分类，三级子分类下不能再嵌套")
+                sub_height = self._channel_subtree_height(parent_map, cid) if cid in parent_map else 1
+                if parent_depth + sub_height > self._MAX_CHANNEL_DEPTH:
+                    raise ValueError("该分类下已有子分类，移动后将超过最大三级分类深度")
 
             if icon_locked_explicit is not None:
                 icon_locked = 1 if icon_locked_explicit else 0
@@ -976,8 +1056,10 @@ class PosterService:
         if channel_id == "default":
             raise ValueError("不能删除默认综合频道")
         with self.db.tx(write=True) as conn:
-            # 删除父分类时将其下子分类自动提升为一级分类，不误删子分类及其消息。
-            conn.execute("UPDATE channels SET parent_id='' WHERE parent_id=?", (channel_id,))
+            row = conn.execute("SELECT parent_id FROM channels WHERE id=?", (channel_id,)).fetchone()
+            promoted_parent = str(row["parent_id"] or "") if row else ""
+            # 删除父分类时将其下直接子分类提升一级（挂到原父分类的上级；原顶级则提升为顶级），不误删子分类及其消息。
+            conn.execute("UPDATE channels SET parent_id=? WHERE parent_id=?", (promoted_parent, channel_id))
             conn.execute("UPDATE messages SET channel_id='default' WHERE channel_id=?", (channel_id,))
             cur = conn.execute("DELETE FROM channels WHERE id=?", (channel_id,))
             deleted = cur.rowcount > 0
@@ -994,7 +1076,7 @@ class PosterService:
         owner_key_id: int | None = None,
         include_live_cards: bool = False,
     ) -> dict[str, Any]:
-        """清空指定频道（若为父分类则同步清空其下子分类）在当前信箱中的消息内容。"""
+        """清空指定频道（含其下全部多级子分类）在当前信箱中的消息内容。"""
         cid = str(channel_id or "").strip()
         if not cid:
             raise ValueError("缺少频道标识")
@@ -1003,12 +1085,14 @@ class PosterService:
             ch_row = conn.execute("SELECT id FROM channels WHERE id=?", (cid,)).fetchone()
             if not ch_row:
                 raise ValueError("频道不存在")
+            subtree_ids = self._channel_subtree_ids(conn, cid)
+            ph = ",".join("?" for _ in subtree_ids)
             kind_clause = "" if include_live_cards else "AND kind='message'"
             rows = conn.execute(
                 f"SELECT id, card_key, owner_key_id FROM messages "
-                f"WHERE (channel_id=? OR channel_id IN (SELECT id FROM channels WHERE parent_id=?)) "
+                f"WHERE channel_id IN ({ph}) "
                 f"AND owner_key_id=? {kind_clause}",
-                (cid, cid, owner),
+                (*subtree_ids, owner),
             ).fetchall()
             deleted = self._delete_message_rows(conn, rows)
             unread = self.unread_count(conn, owner_key_id=owner)
@@ -2119,9 +2203,6 @@ class PosterService:
 
         if not include_hidden and kind != "live_card":
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
-        if channel:
-            where.append("(channel_id = ? OR channel_id IN (SELECT id FROM channels WHERE parent_id = ?))")
-            params.extend([channel, channel])
         if thread:
             clean_thread = _normalize_thread(thread)
             if clean_thread:
@@ -2159,7 +2240,6 @@ class PosterService:
                 )
                 params.extend([like, like, like, like, like, like, like])
 
-        where_sql = " AND ".join(where)
         select_cols = (
             "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
             "CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
@@ -2170,6 +2250,12 @@ class PosterService:
             else "*"
         )
         with self.db.tx(write=False) as conn:
+            if channel:
+                subtree_ids = self._channel_subtree_ids(conn, channel)
+                ph = ",".join("?" for _ in subtree_ids)
+                where.append(f"channel_id IN ({ph})")
+                params.extend(subtree_ids)
+            where_sql = " AND ".join(where)
             rows = conn.execute(
                 f"SELECT {select_cols} FROM messages WHERE {where_sql} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
@@ -2216,9 +2302,6 @@ class PosterService:
 
         if not include_hidden:
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
-        if channel:
-            where.append("(channel_id = ? OR channel_id IN (SELECT id FROM channels WHERE parent_id = ?))")
-            params.extend([channel, channel])
         if unread_only:
             where.append("is_read = 0")
         if starred_only:
@@ -2246,9 +2329,14 @@ class PosterService:
                 )
                 params.extend([like, like, like, like, like, like, like])
 
-        where_sql = " AND ".join(where)
         group_expr = "CASE WHEN thread != '' THEN 'th:' || channel_id || ':' || thread ELSE 'msg:' || id END"
         with self.db.tx(write=False) as conn:
+            if channel:
+                subtree_ids = self._channel_subtree_ids(conn, channel)
+                ph = ",".join("?" for _ in subtree_ids)
+                where.append(f"channel_id IN ({ph})")
+                params.extend(subtree_ids)
+            where_sql = " AND ".join(where)
             total = int(
                 conn.execute(
                     f"SELECT COUNT(DISTINCT {group_expr}) FROM messages WHERE {where_sql}",
@@ -2381,11 +2469,13 @@ class PosterService:
         owner_tail: list[Any] = [owner]
         with self.db.tx(write=True) as conn:
             if channel_id:
+                subtree_ids = self._channel_subtree_ids(conn, channel_id)
+                ph = ",".join("?" for _ in subtree_ids)
                 cur = conn.execute(
-                    "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' "
-                    "AND (channel_id=? OR channel_id IN (SELECT id FROM channels WHERE parent_id=?)) "
-                    "AND owner_key_id = ?",
-                    [channel_id, channel_id, *owner_tail],
+                    f"UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' "
+                    f"AND channel_id IN ({ph}) "
+                    f"AND owner_key_id = ?",
+                    [*subtree_ids, *owner_tail],
                 )
             else:
                 cur = conn.execute(
