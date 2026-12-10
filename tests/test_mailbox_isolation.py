@@ -714,6 +714,49 @@ class TestServerHardening(unittest.TestCase):
                 {"name": "B", "endpoint": ep, "p256dh": "p2", "auth": "a2"}, owner_key_id=id_b
             )
 
+    def test_admin_with_device_key_and_default_key_can_manage_channels(self) -> None:
+        # 1. 带管理员密码的服务端：同时携带管理 Bearer 与设备 X-Poster-Key 时应允许增删频道
+        h = _Harness(admin_password="secret-admin-pass")
+        try:
+            st, reg, _ = h.req(
+                "POST", "/api/v1/register", {"name": "Admin iPhone"},
+                headers={"Authorization": "Bearer secret-admin-pass"},
+            )
+            self.assertEqual(st, 200, reg)
+            dev_key = reg["key"]
+            admin_token = reg["token"]
+            self.assertTrue(admin_token)
+
+            dual_headers = {
+                "Authorization": f"Bearer {admin_token}",
+                "X-Poster-Key": dev_key,
+            }
+            st, ch, _ = h.req("POST", "/api/app/channels", {"id": "ops-tmp", "name": "临时运维"}, headers=dual_headers)
+            self.assertEqual(st, 200, ch)
+            st, resp, _ = h.req("DELETE", "/api/app/channels/ops-tmp", headers=dual_headers)
+            self.assertEqual(st, 200, resp)
+            self.assertTrue(resp.get("ok"))
+
+            # 仅持非默认设备密钥（不带管理 Bearer）仍不可删频道
+            st, _, _ = h.req("POST", "/api/app/channels", {"id": "ops-keep", "name": "保留"}, headers=dual_headers)
+            self.assertEqual(st, 200)
+            st, _, _ = h.req("DELETE", "/api/app/channels/ops-keep", headers={"X-Poster-Key": dev_key})
+            self.assertEqual(st, 403)
+        finally:
+            h.close()
+
+        # 2. 默认信箱持有自己的有效密钥可管理频道，普通子密钥不可
+        default_id = self.svc.default_owner_key_id()
+        default_key = next(k["token"] for k in self.svc.list_push_keys() if int(k["id"]) == default_id)
+        key_a, _ = self._register_key("SubDevice")
+        st, _, _ = self.req("POST", "/api/app/channels", {"id": "def-ch", "name": "默认建"}, headers={"X-Poster-Key": default_key})
+        self.assertEqual(st, 200)
+        st, _, _ = self.req("DELETE", "/api/app/channels/def-ch", headers={"X-Poster-Key": key_a})
+        self.assertEqual(st, 403)
+        st, resp, _ = self.req("DELETE", "/api/app/channels/def-ch", headers={"X-Poster-Key": default_key})
+        self.assertEqual(st, 200, resp)
+        self.assertTrue(resp.get("ok"))
+
 
 if __name__ == "__main__":
     unittest.main()
