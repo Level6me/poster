@@ -757,6 +757,24 @@ class TestServerHardening(unittest.TestCase):
         self.assertEqual(st, 200, resp)
         self.assertTrue(resp.get("ok"))
 
+        # 3. 已注册 iOS 设备（同时携带 X-Poster-Key + X-Poster-Device-Secret）可增删自有频道，但不可删其他信箱在用频道
+        st, reg_dev, _ = self.req("POST", "/api/v1/register", {"name": "Owned iPhone"})
+        self.assertEqual(st, 200, reg_dev)
+        dev_headers = {
+            "X-Poster-Key": reg_dev["key"],
+            "X-Poster-Device-Secret": reg_dev["device_secret"],
+        }
+        st, _, _ = self.req("POST", "/api/app/channels", {"id": "my-own-ch", "name": "自有频道"}, headers=dev_headers)
+        self.assertEqual(st, 200)
+        st, resp, _ = self.req("DELETE", "/api/app/channels/my-own-ch", headers=dev_headers)
+        self.assertEqual(st, 200, resp)
+        self.assertTrue(resp.get("ok"))
+
+        # 若其他信箱在该频道有消息，则禁止设备删除（仍返回 403）
+        self.svc.push({"channel": "shared-ch", "title": "他人的消息"}, owner_key_id=default_id)
+        st, _, _ = self.req("DELETE", "/api/app/channels/shared-ch", headers=dev_headers)
+        self.assertEqual(st, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
