@@ -634,13 +634,44 @@ class PosterHandler(BaseHTTPRequestHandler):
         limiter.record(bucket)
         return False
 
-    def _require_global_write(self, owner: int | None, is_admin: bool) -> bool:
-        """全局资源写操作（频道）：管理端 / 默认信箱密钥持有者 / 显式开启的公开默认信箱。
+    def _has_verified_device_secret(self, owner: int | None) -> bool:
+        """校验请求头 X-Poster-Device-Secret 是否与当前信箱匹配（区分已注册 App 设备与裸发件 push_key）。"""
+        if not getattr(self, "_device_key_present", False) or owner is None:
+            return False
+        supplied = self.headers.get("X-Poster-Device-Secret", "").strip()
+        if not supplied:
+            return False
+        with self.svc.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT device_secret_hash FROM push_keys WHERE id=?", (int(owner),)
+            ).fetchone()
+        stored_hash = str(row["device_secret_hash"] or "") if row else ""
+        if not stored_hash:
+            return False
+        return hmac.compare_digest(
+            hashlib.sha256(supplied.encode("utf-8")).hexdigest(), stored_hash
+        )
 
-        频道表不带 owner_key_id，属于全局配置：
-        - 携带有效管理 Bearer/Cookie 的管理员（即使同时携带设备 X-Poster-Key）放行；
+    def _channel_used_by_other_mailbox(self, channel_id: str, owner: int) -> bool:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        with self.svc.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM messages WHERE channel_id=? AND owner_key_id != ? LIMIT 1",
+                (cid, int(owner)),
+            ).fetchone()
+        return row is not None
+
+    def _require_global_write(
+        self, owner: int | None, is_admin: bool, *, channel_id: str = ""
+    ) -> bool:
+        """全局资源写操作（频道）：管理端 / 默认信箱密钥 / 已验证 device_secret 的自有频道设备 / 显式开启的公开默认信箱。
+
+        - 携带有效管理 Bearer/Cookie 的管理员放行；
         - 持有默认信箱有效推送密钥的客户端放行；
-        - 普通非默认设备密钥且无管理身份时仍拒绝，防止任意子密钥篡改全局频道。
+        - 已注册 App 设备（同时携带 X-Poster-Key 与匹配的 X-Poster-Device-Secret）允许管理未有其他信箱使用的频道；
+        - 仅持裸发件 push_key（无 device_secret）的非默认密钥仍拒绝，防止泄露的发件密钥篡改全局频道。
         """
         if (
             is_admin
@@ -652,6 +683,14 @@ class PosterHandler(BaseHTTPRequestHandler):
                 and int(owner) == self.svc.default_owner_key_id()
             )
         ):
+            return True
+        if owner is not None and self._has_verified_device_secret(owner):
+            if channel_id and self._channel_used_by_other_mailbox(channel_id, int(owner)):
+                self._respond_json(
+                    403,
+                    {"error": "forbidden", "message": "该频道正被其他信箱使用，仅管理员可修改或删除"},
+                )
+                return False
             return True
         self._respond_json(403, {"error": "forbidden", "message": "该操作仅限默认信箱或管理员"})
         return False
@@ -1626,7 +1665,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, res)
                 return
             if path == "/api/app/channels":
-                if not self._require_global_write(owner, is_admin):
+                target_cid = str(body.get("id") or "").strip()
+                if not self._require_global_write(owner, is_admin, channel_id=target_cid):
                     return
                 try:
                     self._respond_json(200, self.svc.upsert_channel(body))
@@ -1893,10 +1933,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_ch = re.fullmatch(r"/api/app/channels/([^/]+)", path)
             if m_ch:
-                if not self._require_global_write(owner, is_admin):
+                target_cid = unquote(m_ch.group(1))
+                if not self._require_global_write(owner, is_admin, channel_id=target_cid):
                     return
                 try:
-                    deleted = self.svc.delete_channel(unquote(m_ch.group(1)))
+                    deleted = self.svc.delete_channel(target_cid)
                     self._respond_json(200 if deleted else 404, {"ok": deleted})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
