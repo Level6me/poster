@@ -236,6 +236,8 @@ class PosterClient:
         card_state: str | None = None,
         state_label: str | None = None,
         stale_after: int | None = None,
+        ends_at: float | int | str | None = None,
+        hide_after: int | None = None,
         auto_unpin_after: int | None = None,
         complete_ttl: int | None = None,
         notify: bool = False,
@@ -266,6 +268,10 @@ class PosterClient:
             patch["state_label"] = state_label
         if stale_after is not None:
             patch["stale_after"] = stale_after
+        if ends_at is not None:
+            patch["ends_at"] = ends_at
+        if hide_after is not None:
+            patch["hide_after"] = hide_after
         if auto_unpin_after is not None:
             patch["auto_unpin_after"] = auto_unpin_after
         if complete_ttl is not None:

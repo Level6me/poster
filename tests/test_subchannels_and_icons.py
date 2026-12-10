@@ -193,6 +193,76 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertGreater(msg["finished_at"], 0)
         self.assertGreater(msg["expires_at"], 0)
 
+        # 3. 主动恢复为 live 时自动清除 finished_at 与 complete_ttl 写入的 expires_at
+        res_revive = self.svc.patch_card("deploy-job", {"card_state": "live"})
+        revived = res_revive["message"]
+        self.assertEqual(revived["card_state"], "live")
+        self.assertEqual(revived["finished_at"], 0.0)
+        self.assertEqual(revived["expires_at"], 0.0)
+
+        # 4. 进度卡支持 ends_at 与自定义 hide_after，且延后 ends_at 或切回 live 可恢复显示
+        import time as _t
+
+        past_ts = round(_t.time() - 30, 3)
+        future_ts = round(_t.time() + 600, 3)
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "card_key": "timed-process",
+                "card_mode": "process",
+                "ends_at": past_ts,
+                "hide_after": 0,
+                "title": "定时任务",
+            }
+        )
+        # 标记已完成后，延后 ends_at 到未来自动恢复为 live
+        self.svc.patch_card("timed-process", {"card_state": "completed"})
+        res_extend = self.svc.patch_card("timed-process", {"ends_at": future_ts, "hide_after": 120})
+        ext_msg = res_extend["message"]
+        self.assertEqual(ext_msg["card_state"], "live")
+        self.assertEqual(ext_msg["finished_at"], 0.0)
+        self.assertAlmostEqual(ext_msg["ends_at"], future_ts, places=2)
+        self.assertEqual(ext_msg["hide_after"], 120)
+
+        # 传入 hide_after="default" 可清空协议显式覆盖，回退默认（立即隐藏）
+        res_clear = self.svc.patch_card("timed-process", {"hide_after": "default"})
+        self.assertIsNone(res_clear["message"]["hide_after"])
+
+        # 5. 极简 URL (/p/<key>/...) 同样支持 card_mode / ends_in / hide_after 参数及进度 100% 自动完成
+        import json
+        import threading
+        import urllib.request
+        from poster.server import PosterHTTPServer
+
+        key = self.svc.create_push_key("url-process")["token"]
+        srv = PosterHTTPServer(("127.0.0.1", 0), self.svc)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url1 = (
+                f"http://127.0.0.1:{port}/p/{key}/deploy/running"
+                "?mode=upsert&card_key=url-job&card_mode=process&progress=50&ends_in=600&hide_after=180"
+            )
+            with urllib.request.urlopen(url1, timeout=5) as resp:
+                b1 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(b1["message"]["card_mode"], "process")
+                self.assertEqual(b1["message"]["card_state"], "live")
+                self.assertEqual(b1["message"]["hide_after"], 180)
+                self.assertGreater(b1["message"]["ends_at"], _t.time() + 500)
+
+            url2 = (
+                f"http://127.0.0.1:{port}/p/{key}/deploy/done"
+                "?mode=upsert&card_key=url-job&card_mode=process&progress=100"
+            )
+            with urllib.request.urlopen(url2, timeout=5) as resp:
+                b2 = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(b2["message"]["card_state"], "completed")
+                self.assertGreater(b2["message"]["finished_at"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_clear_channel_http_route(self):
         import json
         import threading

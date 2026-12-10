@@ -740,6 +740,12 @@ class PosterDB:
             "state_label": str(meta.get("state_label") or ""),
             "stale_after": int(meta.get("stale_after") or 0),
             "auto_unpin_after": int(meta.get("auto_unpin_after") or 0),
+            "hide_after": (
+                int(meta["hide_after"])
+                if "hide_after" in meta and meta["hide_after"] is not None
+                else None
+            ),
+            "ends_at": float(meta.get("ends_at") or 0.0),
             "started_at": float(meta.get("started_at") or 0.0),
             "finished_at": float(meta.get("finished_at") or 0.0),
             "channel": row["channel_id"],
