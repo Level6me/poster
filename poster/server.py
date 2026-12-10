@@ -567,7 +567,7 @@ class PosterHandler(BaseHTTPRequestHandler):
 
     def _require_admin(self, is_admin: bool) -> bool:
         """管理操作（密钥/设置/外发代理/设备测试）必须有可证明的管理身份。"""
-        if is_admin:
+        if is_admin or self._admin_identity():
             return True
         self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
         return False
@@ -635,12 +635,23 @@ class PosterHandler(BaseHTTPRequestHandler):
         return False
 
     def _require_global_write(self, owner: int | None, is_admin: bool) -> bool:
-        """全局资源写操作（频道）：管理端 / 显式开启的公开默认信箱。
+        """全局资源写操作（频道）：管理端 / 默认信箱密钥持有者 / 显式开启的公开默认信箱。
 
-        频道表不带 owner_key_id，属于全局配置，因此不因携带设备密钥而放行，
-        避免任意密钥持有者篡改全局频道。
+        频道表不带 owner_key_id，属于全局配置：
+        - 携带有效管理 Bearer/Cookie 的管理员（即使同时携带设备 X-Poster-Key）放行；
+        - 持有默认信箱有效推送密钥的客户端放行；
+        - 普通非默认设备密钥且无管理身份时仍拒绝，防止任意子密钥篡改全局频道。
         """
-        if is_admin or self._public_write_allowed(owner):
+        if (
+            is_admin
+            or self._admin_identity()
+            or self._public_write_allowed(owner)
+            or (
+                getattr(self, "_device_key_present", False)
+                and owner is not None
+                and int(owner) == self.svc.default_owner_key_id()
+            )
+        ):
             return True
         self._respond_json(403, {"error": "forbidden", "message": "该操作仅限默认信箱或管理员"})
         return False
