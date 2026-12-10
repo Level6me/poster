@@ -424,6 +424,34 @@
       "widget_supported": false
     }
   },
+  "card_lifecycle": {
+    "fields": [
+      "card_mode",
+      "card_state",
+      "state_label",
+      "stale_after",
+      "ends_at",
+      "ends_in",
+      "hide_after",
+      "auto_unpin_after",
+      "complete_ttl"
+    ],
+    "process_defaults": {
+      "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）后自动流转为已结束并按 hide_after 自动隐藏（未设置时默认 0 秒立即隐藏）",
+      "hide_after": 0,
+      "restore_behavior": "推送端主动更新 card_state=live 或将 ends_at/ends_in 延后至未来时间即可自动恢复显示"
+    }
+  },
+  "card_modes": [
+    "persistent",
+    "process"
+  ],
+  "card_states": [
+    "live",
+    "paused",
+    "completed",
+    "failed"
+  ],
   "clients": {
     "apns_notification_service": {
       "blocks": [],

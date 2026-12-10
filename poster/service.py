@@ -1676,6 +1676,19 @@ class PosterService:
                     if prev_tl and cur_tl:
                         cur_tl["items"] = (list(cur_tl.get("items") or []) + list(prev_tl.get("items") or []))[: LIMITS["max_timeline"]]
                 merged_meta = _normalize_meta(raw_payload, default_source=source, existing_meta=existing_msg.get("meta"))
+                has_explicit_state_upsert = any(
+                    k in raw_payload and raw_payload[k] is not None for k in ("card_state", "cardState")
+                )
+                if (
+                    merged_meta.get("card_mode") == "process"
+                    and not has_explicit_state_upsert
+                    and str(merged_meta.get("card_state") or "live") == "live"
+                ):
+                    for blk in blocks_to_save:
+                        if blk.get("type") == "progress" and float(blk.get("percent") or 0) >= 100:
+                            merged_meta["card_state"] = "completed"
+                            merged_meta["finished_at"] = round(now, 3)
+                            break
                 conn.execute(
                     """
                     UPDATE messages SET
@@ -1718,7 +1731,21 @@ class PosterService:
                 msg_id = existing["id"]
                 event_name = "card_patch" if p["kind"] == "live_card" else "message_update"
             else:
-                conn_meta = json.dumps(p["meta"], ensure_ascii=False)
+                new_meta = dict(p["meta"])
+                has_explicit_state_new = any(
+                    k in raw_payload and raw_payload[k] is not None for k in ("card_state", "cardState")
+                )
+                if (
+                    new_meta.get("card_mode") == "process"
+                    and not has_explicit_state_new
+                    and str(new_meta.get("card_state") or "live") == "live"
+                ):
+                    for blk in p["blocks"]:
+                        if blk.get("type") == "progress" and float(blk.get("percent") or 0) >= 100:
+                            new_meta["card_state"] = "completed"
+                            new_meta["finished_at"] = round(now, 3)
+                            break
+                conn_meta = json.dumps(new_meta, ensure_ascii=False)
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
@@ -1983,7 +2010,9 @@ class PosterService:
                 if not summary:
                     summary = _derive_summary(body=body, blocks=blocks, images=images) or msg["summary"]
 
-                merged_meta = _normalize_meta(raw_patch, default_source=source, existing_meta=msg.get("meta"))
+                prev_meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+                prev_state = str(prev_meta.get("card_state") or "live")
+                merged_meta = _normalize_meta(raw_patch, default_source=source, existing_meta=prev_meta)
                 # 过程型卡片：进度达到 100% 且未显式指定状态时，自动流转为 completed 并记录结束时间。
                 has_explicit_state = any(
                     k in raw_patch and raw_patch[k] is not None for k in ("card_state", "cardState")
@@ -1998,14 +2027,24 @@ class PosterService:
                             merged_meta["card_state"] = "completed"
                             merged_meta["finished_at"] = round(now, 3)
                             break
+                # 主动恢复为 live 时，若未显式指定 ttl，自动撤销之前由 complete_ttl 写入的过期时间，避免恢复后又被静默清理。
+                has_explicit_ttl = "ttl" in raw_patch and raw_patch["ttl"] is not None
+                if str(merged_meta.get("card_state") or "live") == "live":
+                    was_complete_ttl = bool(merged_meta.pop("_complete_ttl_applied", False))
+                    if not has_explicit_ttl and (
+                        was_complete_ttl
+                        or (prev_state in {"completed", "failed"} and int(merged_meta.get("complete_ttl") or 0) > 0)
+                    ):
+                        expires_at = 0.0
                 # 终态自动过期：配置了 complete_ttl 且本次未显式传 ttl 时，在 completed 后定时清理。
                 if (
                     str(merged_meta.get("card_state") or "") == "completed"
                     and int(merged_meta.get("complete_ttl") or 0) > 0
-                    and ("ttl" not in raw_patch or raw_patch["ttl"] is None)
+                    and not has_explicit_ttl
                     and expires_at <= 0
                 ):
                     expires_at = now + int(merged_meta["complete_ttl"])
+                    merged_meta["_complete_ttl_applied"] = True
                 new_rev = int(msg["revision"]) + 1
                 conn.execute(
                     """

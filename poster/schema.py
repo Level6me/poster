@@ -1,6 +1,7 @@
 """Canonical Message Push Content Specification (v1) & Normalization Engine for Poster."""
 from __future__ import annotations
 
+from datetime import datetime
 import html as _html_mod
 from html.parser import HTMLParser
 import ipaddress
@@ -362,6 +363,26 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
     "spec": "poster.push.v1",
     "modes": list(MODE_ORDER),
     "kinds": list(KIND_ORDER),
+    "card_modes": ["persistent", "process"],
+    "card_states": ["live", "paused", "completed", "failed"],
+    "card_lifecycle": {
+        "fields": [
+            "card_mode",
+            "card_state",
+            "state_label",
+            "stale_after",
+            "ends_at",
+            "ends_in",
+            "hide_after",
+            "auto_unpin_after",
+            "complete_ttl",
+        ],
+        "process_defaults": {
+            "hide_after": 0,
+            "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）后自动流转为已结束并按 hide_after 自动隐藏（未设置时默认 0 秒立即隐藏）",
+            "restore_behavior": "推送端主动更新 card_state=live 或将 ends_at/ends_in 延后至未来时间即可自动恢复显示",
+        },
+    },
     "levels": list(LEVEL_ORDER),
     "level_aliases": dict(sorted(_LEVEL_ALIASES.items())),
     "level_to_urgency": dict(sorted(LEVEL_TO_URGENCY.items())),
@@ -1040,6 +1061,19 @@ def normalize_progress_block(raw_progress: Any, *, default_tone: str = "accent")
             "percent": max(0, min(100, int(raw_progress))),
             "tone": default_tone if default_tone in VALID_TONES else "accent",
         }
+    if isinstance(raw_progress, str):
+        text = raw_progress.strip().rstrip("%").strip()
+        if text:
+            try:
+                pct = int(float(text))
+            except ValueError:
+                return None
+            return {
+                "type": "progress",
+                "label": "",
+                "percent": max(0, min(100, pct)),
+                "tone": default_tone if default_tone in VALID_TONES else "accent",
+            }
     return None
 
 
@@ -1459,6 +1493,33 @@ VALID_CARD_MODES: tuple[str, ...] = ("persistent", "process")
 VALID_CARD_STATES: tuple[str, ...] = ("live", "paused", "completed", "failed")
 
 
+def _parse_timestamp_seconds(raw_val: Any) -> float | None:
+    """Parse Unix timestamp (s or ms) or ISO-8601 string into epoch seconds; <=0 clears."""
+    if isinstance(raw_val, bool) or raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+    elif isinstance(raw_val, str):
+        text = raw_val.strip()
+        if not text:
+            return 0.0
+        try:
+            val = float(text)
+        except ValueError:
+            try:
+                iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+                val = datetime.fromisoformat(iso).timestamp()
+            except ValueError:
+                return None
+    else:
+        return None
+    if val <= 0:
+        return 0.0
+    if val > 1e12:
+        val /= 1000.0
+    return round(val, 3)
+
+
 def normalize_meta(
     raw: dict[str, Any],
     *,
@@ -1467,6 +1528,7 @@ def normalize_meta(
 ) -> dict[str, Any]:
     meta: dict[str, Any] = dict(existing_meta or {})
     meta["schema_version"] = PUSH_SCHEMA_VERSION
+    now = time.time()
     src = sanitize_single_line(
         raw.get("source") or raw.get("sender") or meta.get("source") or default_source,
         48,
@@ -1490,6 +1552,24 @@ def normalize_meta(
         if cm in VALID_CARD_MODES:
             meta["card_mode"] = cm
 
+    has_ea, raw_ea = _pick_meta("ends_at", "endsAt", "end_at", "endAt")
+    has_ei, raw_ei = _pick_meta("ends_in", "endsIn")
+    if has_ea:
+        parsed_ea = _parse_timestamp_seconds(raw_ea)
+        if parsed_ea is not None:
+            if parsed_ea > 0:
+                meta["ends_at"] = parsed_ea
+            else:
+                meta.pop("ends_at", None)
+    elif has_ei:
+        ei_sec = to_int(raw_ei, -1)
+        if ei_sec > 0:
+            meta["ends_at"] = round(now + ei_sec, 3)
+            has_ea = True
+        elif ei_sec == 0:
+            meta.pop("ends_at", None)
+            has_ea = True
+
     has_cs, raw_cs = _pick_meta("card_state", "cardState")
     if has_cs:
         cs = sanitize_single_line(raw_cs, 16).lower()
@@ -1498,9 +1578,21 @@ def normalize_meta(
             meta["card_state"] = cs
             if cs in {"completed", "failed"}:
                 if prev_cs not in {"completed", "failed"} or not meta.get("finished_at"):
-                    meta["finished_at"] = round(time.time(), 3)
+                    meta["finished_at"] = round(now, 3)
             elif cs == "live":
                 meta.pop("finished_at", None)
+                # 主动恢复为 live 时若未传新的 ends_at，自动清理已过期的旧 ends_at，确保立即恢复显示。
+                if not has_ea and float(meta.get("ends_at") or 0) > 0 and float(meta["ends_at"]) <= now:
+                    meta.pop("ends_at", None)
+    elif (
+        meta.get("card_mode") == "process"
+        and has_ea
+        and float(meta.get("ends_at") or 0) > now
+        and str(meta.get("card_state") or "live") == "completed"
+    ):
+        # 进度卡延后结束时间至未来时自动恢复显示。
+        meta["card_state"] = "live"
+        meta.pop("finished_at", None)
 
     has_sl, raw_sl = _pick_meta("state_label", "stateLabel")
     if has_sl:
@@ -1517,6 +1609,18 @@ def normalize_meta(
             meta["stale_after"] = sa
         else:
             meta.pop("stale_after", None)
+
+    has_ha, raw_ha = _pick_meta("hide_after", "hideAfter")
+    if has_ha:
+        if isinstance(raw_ha, str) and raw_ha.strip().lower() in {"", "default", "none", "null"}:
+            meta.pop("hide_after", None)
+        elif not isinstance(raw_ha, bool):
+            try:
+                ha = int(float(raw_ha))
+            except (TypeError, ValueError):
+                ha = None
+            if ha is not None:
+                meta["hide_after"] = max(-1, ha)
 
     has_au, raw_au = _pick_meta("auto_unpin_after", "autoUnpinAfter")
     if has_au:
@@ -1535,7 +1639,7 @@ def normalize_meta(
             meta.pop("complete_ttl", None)
 
     if meta.get("card_mode") == "process" and not meta.get("started_at"):
-        meta["started_at"] = round(time.time(), 3)
+        meta["started_at"] = round(now, 3)
 
     if isinstance(raw.get("meta"), dict):
         ext: dict[str, Any] = {}
