@@ -119,35 +119,53 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         ch_after = {c["id"]: c for c in self.svc.list_channels()}["ops.prod"]
         self.assertEqual(ch_after["icon"], "https://cdn.example.com/custom.png")
 
-        # Deleting parent promotes sub-channels to top-level
+        # 删除父分类默认级联删除其下所有子分类及名下消息（不再转移到 default）
+        default_before = self.svc.list_messages(channel="default")["total"]
         self.svc.delete_channel("ops")
         ch_after_del = {c["id"]: c for c in self.svc.list_channels()}
         self.assertNotIn("ops", ch_after_del)
-        self.assertEqual(ch_after_del["ops.prod"]["parent_id"], "")
-        self.assertEqual(ch_after_del["ops.db"]["parent_id"], "")
+        self.assertNotIn("ops.prod", ch_after_del)
+        self.assertNotIn("ops.db", ch_after_del)
+        self.assertEqual(self.svc.list_messages(channel="default")["total"], default_before)
 
     def test_clear_channel_messages_parent_and_child(self):
         self.svc.push({"channel": "social/x", "title": "X 推文 1"})
         self.svc.push({"channel": "social/x", "title": "X 推文 2"})
         self.svc.push({"channel": "social/weibo", "title": "微博动态 1"})
         self.svc.push({"channel": "default", "title": "综合消息 1"})
-        self.svc.push({"channel": "social/x", "mode": "upsert", "card_key": "social-live", "title": "实时卡不应被清"})
+        self.svc.push({"channel": "social/x", "mode": "upsert", "card_key": "social-live-x", "title": "X 实时卡"})
+        self.svc.push({"channel": "social/weibo", "mode": "upsert", "card_key": "social-live-wb", "title": "微博实时卡"})
 
-        # 清空子分类仅清空该子分类普通消息，保留其他子分类和实时卡
-        res_sub = self.svc.clear_channel_messages("social.x")
+        # 1. scope="inbox"：仅清空该子分类普通消息，保留其他子分类与实时卡
+        res_sub = self.svc.clear_channel_messages("social.x", scope="inbox")
         self.assertTrue(res_sub["ok"])
+        self.assertEqual(res_sub["scope"], "inbox")
         self.assertEqual(res_sub["deleted"], 2)
         self.assertEqual(self.svc.list_messages(channel="social.x", kind="message")["total"], 0)
         self.assertEqual(self.svc.list_messages(channel="social.weibo", kind="message")["total"], 1)
-        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 1)
+        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 2)
 
-        # 清空父分类同步清空其下剩余子分类，不影响 default
+        # 2. scope="live_cards"：仅清空实时卡，保留收件箱普通消息
+        res_live = self.svc.clear_channel_messages("social.x", scope="live_cards")
+        self.assertTrue(res_live["ok"])
+        self.assertEqual(res_live["scope"], "live_cards")
+        self.assertEqual(res_live["deleted"], 1)
+        self.assertEqual(self.svc.list_messages(channel="social.x", kind="live_card")["total"], 0)
+        self.assertEqual(self.svc.list_messages(channel="social.weibo", kind="live_card")["total"], 1)
+        self.assertEqual(self.svc.list_messages(channel="social.weibo", kind="message")["total"], 1)
+
+        # 3. scope="all"：父分类同时清空名下剩余普通消息与实时卡，不影响 default
         self.svc.push({"channel": "social", "title": "父分类直属消息"})
-        res_parent = self.svc.clear_channel_messages("social")
-        self.assertEqual(res_parent["deleted"], 2)
+        res_parent = self.svc.clear_channel_messages("social", scope="all")
+        self.assertEqual(res_parent["scope"], "all")
+        self.assertEqual(res_parent["deleted"], 3)  # weibo 普通消息 + 父直属消息 + weibo 实时卡
         self.assertEqual(self.svc.list_messages(channel="social", kind="message")["total"], 0)
+        self.assertEqual(self.svc.list_messages(channel="social", kind="live_card")["total"], 0)
         self.assertEqual(self.svc.list_messages(channel="default", kind="message")["total"], 1)
         self.assertEqual(res_parent["unread"], 1)
+
+        with self.assertRaises(ValueError):
+            self.svc.clear_channel_messages("social", scope="invalid_scope")
 
     def test_live_card_modes_and_states(self):
         # 1. 常驻型卡片（金价）支持 stale_after 与 paused 休市状态
@@ -273,15 +291,35 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         key = self.svc.create_push_key("clear-route")["token"]
         owner = self.svc.verify_push_key(key)["id"]
         self.svc.push({"channel": "ops/prod", "title": "路由清空测试"}, owner_key_id=owner)
+        self.svc.push(
+            {"channel": "ops/prod", "mode": "upsert", "card_key": "ops-live-1", "title": "路由实时卡"},
+            owner_key_id=owner,
+        )
 
         srv = PosterHTTPServer(("127.0.0.1", 0), self.svc)
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
+            # scope=live_cards 仅清空实时卡，保留普通消息
+            req_live = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/app/channels/ops/clear",
+                data=b'{"scope":"live_cards"}',
+                headers={"X-Poster-Key": key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_live, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["scope"], "live_cards")
+                self.assertEqual(body["deleted"], 1)
+            self.assertEqual(self.svc.list_messages(channel="ops", kind="message", owner_key_id=owner)["total"], 1)
+
+            # scope=inbox 清空剩余普通消息
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/app/channels/ops/clear",
-                data=b'{"include_live_cards":false}',
+                data=b'{"scope":"inbox"}',
                 headers={"X-Poster-Key": key, "Content-Type": "application/json"},
                 method="POST",
             )
@@ -289,7 +327,26 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(body["ok"])
+                self.assertEqual(body["scope"], "inbox")
                 self.assertEqual(body["deleted"], 1)
+
+            # scope=all 同时清空普通消息与实时卡
+            self.svc.push({"channel": "ops/prod", "title": "全部清空-消息"}, owner_key_id=owner)
+            self.svc.push(
+                {"channel": "ops/prod", "mode": "upsert", "card_key": "ops-live-2", "title": "全部清空-实时卡"},
+                owner_key_id=owner,
+            )
+            req_all = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/app/channels/ops/clear",
+                data=b'{"scope":"all"}',
+                headers={"X-Poster-Key": key, "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_all, timeout=5) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body["scope"], "all")
+                self.assertEqual(body["deleted"], 2)
 
             req404 = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/app/channels/nonexistent/clear",
@@ -352,11 +409,19 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertEqual(cleared["deleted"], 3)
         self.assertEqual(self.svc.list_messages(channel="ops")["total"], 0)
 
-        # 5. 删除中间（二级）分类时，三级子分类自动上移一级（挂到一级 ops 下）
+        # 5. 删除中间（二级）分类时，级联删除其下三级子分类及名下所有消息/实时卡，不转移至 default，保留同级及以上
+        self.svc.push({"channel": "prod", "title": "三级待删除消息"})
+        self.svc.push({"channel": "prod", "mode": "upsert", "card_key": "prod-card", "title": "三级待删除实时卡"})
+        self.svc.push({"channel": "k8s", "title": "二级待删除消息"})
+        default_before = self.svc.list_messages(channel="default")["total"]
         self.svc.delete_channel("k8s")
         ch_after = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertIn("ops", ch_after)
         self.assertNotIn("k8s", ch_after)
-        self.assertEqual(ch_after["prod"]["parent_id"], "ops")
+        self.assertNotIn("prod", ch_after)
+        self.assertEqual(self.svc.list_messages(channel="ops")["total"], 0)
+        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 0)
+        self.assertEqual(self.svc.list_messages(channel="default")["total"], default_before)
 
 
 if __name__ == "__main__":

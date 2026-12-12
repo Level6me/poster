@@ -775,15 +775,21 @@ class TestServerHardening(unittest.TestCase):
         st, _, _ = self.req("DELETE", "/api/app/channels/shared-ch", headers=dev_headers)
         self.assertEqual(st, 403)
 
-        # 4. 升级前注册的老设备密钥（device_secret_hash 为空）允许删除自有频道，但仍不可删除其他信箱在用频道
+        # 4. 升级前注册的老设备密钥（device_secret_hash 为空）允许删除自有频道（含子频道级联），但仍不可删除其他信箱在用频道/子树
         legacy_key, legacy_id = self._register_key("Legacy iPhone")
         with self.db.tx(write=True) as conn:
             conn.execute("UPDATE push_keys SET device_secret_hash='' WHERE id=?", (legacy_id,))
-        self.svc.push({"channel": "legacy-own-ch", "title": "老设备自有消息"}, owner_key_id=legacy_id)
+        self.svc.push({"channel": "legacy-own-ch/sub", "title": "老设备自有消息"}, owner_key_id=legacy_id)
         st, resp, _ = self.req("DELETE", "/api/app/channels/legacy-own-ch", headers={"X-Poster-Key": legacy_key})
         self.assertEqual(st, 200, resp)
         self.assertTrue(resp.get("ok"))
+        self.assertEqual(self.svc.list_messages(channel="default", owner_key_id=legacy_id)["total"], 0)
         st, _, _ = self.req("DELETE", "/api/app/channels/shared-ch", headers={"X-Poster-Key": legacy_key})
+        self.assertEqual(st, 403)
+        # 若父频道的子频道被其他信箱占用，也必须拦截父频道删除
+        self.svc.push({"channel": "shared-parent/sub-other", "title": "默认信箱子频道消息"}, owner_key_id=self.svc.default_owner_key_id())
+        self.svc.push({"channel": "shared-parent", "title": "老设备父频道消息"}, owner_key_id=legacy_id)
+        st, _, _ = self.req("DELETE", "/api/app/channels/shared-parent", headers={"X-Poster-Key": legacy_key})
         self.assertEqual(st, 403)
 
 

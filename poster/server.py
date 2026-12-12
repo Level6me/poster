@@ -663,9 +663,11 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not cid:
             return False
         with self.svc.db.tx(write=False) as conn:
+            subtree_ids = self.svc._channel_subtree_ids(conn, cid)
+            ph = ",".join("?" for _ in subtree_ids)
             row = conn.execute(
-                "SELECT 1 FROM messages WHERE channel_id=? AND owner_key_id != ? LIMIT 1",
-                (cid, int(owner)),
+                f"SELECT 1 FROM messages WHERE channel_id IN ({ph}) AND owner_key_id != ? LIMIT 1",
+                (*subtree_ids, int(owner)),
             ).fetchone()
         return row is not None
 
@@ -1688,6 +1690,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     res = self.svc.clear_channel_messages(
                         cid,
                         owner_key_id=owner,
+                        scope=body.get("scope"),
                         include_live_cards=bool(body.get("include_live_cards", False)),
                     )
                 except ValueError as exc:

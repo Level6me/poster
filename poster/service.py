@@ -1056,17 +1056,32 @@ class PosterService:
         if channel_id == "default":
             raise ValueError("不能删除默认综合频道")
         with self.db.tx(write=True) as conn:
-            row = conn.execute("SELECT parent_id FROM channels WHERE id=?", (channel_id,)).fetchone()
-            promoted_parent = str(row["parent_id"] or "") if row else ""
-            # 删除父分类时将其下直接子分类提升一级（挂到原父分类的上级；原顶级则提升为顶级），不误删子分类及其消息。
-            conn.execute("UPDATE channels SET parent_id=? WHERE parent_id=?", (promoted_parent, channel_id))
-            conn.execute("UPDATE messages SET channel_id='default' WHERE channel_id=?", (channel_id,))
-            cur = conn.execute("DELETE FROM channels WHERE id=?", (channel_id,))
+            row = conn.execute("SELECT id FROM channels WHERE id=?", (channel_id,)).fetchone()
+            if not row:
+                return False
+            # 级联删除该频道及其全部后代子频道，并彻底清理名下所有消息、实时卡与卡片历史（不再转入 default）。
+            subtree_ids = [cid for cid in self._channel_subtree_ids(conn, channel_id) if cid != "default"]
+            ph = ",".join("?" for _ in subtree_ids)
+            msg_rows = conn.execute(
+                f"SELECT id, card_key, owner_key_id FROM messages WHERE channel_id IN ({ph})",
+                tuple(subtree_ids),
+            ).fetchall()
+            purged_messages = self._delete_message_rows(conn, msg_rows)
+            cur = conn.execute(f"DELETE FROM channels WHERE id IN ({ph})", tuple(subtree_ids))
             deleted = cur.rowcount > 0
         if deleted:
             self._publish_owner_scoped(
-                "channel_update", {"deleted": channel_id, "fallback": "default"}
+                "channel_update",
+                {
+                    "deleted": channel_id,
+                    "deleted_channels": subtree_ids,
+                    "purged_messages": purged_messages,
+                },
             )
+            if purged_messages > 0:
+                self._publish_owner_scoped(
+                    "badge_sync", {"channel": channel_id, "cleared": purged_messages}
+                )
         return deleted
 
     def clear_channel_messages(
@@ -1074,12 +1089,39 @@ class PosterService:
         channel_id: str,
         *,
         owner_key_id: int | None = None,
+        scope: str | None = None,
         include_live_cards: bool = False,
     ) -> dict[str, Any]:
-        """清空指定频道（含其下全部多级子分类）在当前信箱中的消息内容。"""
+        """清空指定频道（含其下全部多级子分类）在当前信箱中指定范围的内容。
+
+        scope 取值：
+        - "inbox" / "messages": 仅清空普通收件箱消息（kind='message'）
+        - "live_cards" / "live" / "live_card": 仅清空实时卡及其历史（kind='live_card'）
+        - "all": 清空普通消息与实时卡全部内容
+        未显式传 scope 时回退到 include_live_cards 兼容旧调用方。
+        """
         cid = str(channel_id or "").strip()
         if not cid:
             raise ValueError("缺少频道标识")
+        raw_scope = "" if scope is None else str(scope).strip().lower()
+        if not raw_scope:
+            resolved_scope = "all" if include_live_cards else "inbox"
+        elif raw_scope in ("inbox", "message", "messages"):
+            resolved_scope = "inbox"
+        elif raw_scope in ("live_cards", "live_card", "live"):
+            resolved_scope = "live_cards"
+        elif raw_scope == "all":
+            resolved_scope = "all"
+        else:
+            raise ValueError(f"无效的清空范围: {raw_scope}")
+
+        if resolved_scope == "inbox":
+            kind_clause = "AND kind='message'"
+        elif resolved_scope == "live_cards":
+            kind_clause = "AND kind='live_card'"
+        else:
+            kind_clause = ""
+
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
             ch_row = conn.execute("SELECT id FROM channels WHERE id=?", (cid,)).fetchone()
@@ -1087,7 +1129,6 @@ class PosterService:
                 raise ValueError("频道不存在")
             subtree_ids = self._channel_subtree_ids(conn, cid)
             ph = ",".join("?" for _ in subtree_ids)
-            kind_clause = "" if include_live_cards else "AND kind='message'"
             rows = conn.execute(
                 f"SELECT id, card_key, owner_key_id FROM messages "
                 f"WHERE channel_id IN ({ph}) "
@@ -1098,8 +1139,17 @@ class PosterService:
             unread = self.unread_count(conn, owner_key_id=owner)
         channels = self.list_channels(owner_key_id=owner)
         if deleted > 0:
-            self._publish_owner_scoped("badge_sync", {"channel": cid, "cleared": deleted})
-        return {"ok": True, "channel": cid, "deleted": deleted, "unread": unread, "channels": channels}
+            self._publish_owner_scoped(
+                "badge_sync", {"channel": cid, "scope": resolved_scope, "cleared": deleted}
+            )
+        return {
+            "ok": True,
+            "channel": cid,
+            "scope": resolved_scope,
+            "deleted": deleted,
+            "unread": unread,
+            "channels": channels,
+        }
 
     # ---------- Devices (Web Push & APNs Subscriptions) ----------
     def register_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
