@@ -127,8 +127,8 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 | `POST /api/app/messages/<id>/(read\|unread\|star\|pin)` | 单条消息已读/未读/收藏/置顶变更，返回权威 `unread` 与 `channels` |
 | `POST /api/app/messages/read-all` | 一键全部已读（可选按 `channel` 限定；传父分类时同步将全部子分类消息标为已读） |
 | `DELETE /api/app/messages/<id_or_key>` | 删除消息或实时卡 |
-| `POST /api/app/channels` / `DELETE /api/app/channels/<id>` | 创建/更新频道（支持 `parent_id` 指定父分类、Emoji 或图片 URL `icon`、`icon_locked` 锁定图标防推送覆写、免打扰 `quiet_start`/`quiet_end`、保留天数、收件箱可见性）或删除频道（删父分类时子分类自动提升为顶级分类） |
-| `POST /api/app/channels/<id>/clear` | 清空指定频道（若为父分类则同步清空其下子分类）在当前信箱内的全部普通消息并清理 FTS 索引，返回 `{ok, channel, deleted, unread, channels}` |
+| `POST /api/app/channels` / `DELETE /api/app/channels/<id>` | 创建/更新频道（支持 `parent_id` 指定父分类，最多三级、Emoji 或图片 URL `icon`、`icon_locked` 锁定图标防推送覆写、免打扰 `quiet_start`/`quiet_end`、保留天数、收件箱可见性）或级联删除频道（同步删除该频道下所有多级子频道与全部消息、实时卡和卡片历史，不再转入 `default`） |
+| `POST /api/app/channels/<id>/clear` | 按 `scope`（`all` 全部 / `inbox` 仅普通消息 / `live_cards` 仅实时卡，默认兼容 `include_live_cards`）清空指定频道及其下所有多级子分类在当前信箱内的对应内容并清理 FTS 与卡片历史，返回 `{ok, channel, scope, deleted, unread, channels}` |
 | `POST /api/app/devices` / `PUT / DELETE /api/app/devices/<id>` | 注册/修改/删除 Web Push 或 APNs 设备订阅 |
 | `POST /api/app/devices/unsubscribe` / `apns/unsubscribe` | 注销 Web Push 或 APNs 设备订阅 |
 | `POST /api/app/devices/live-activity` / `live-activity/unregister` | 绑定或注销 iOS 灵动岛 ActivityKit 推送令牌 |

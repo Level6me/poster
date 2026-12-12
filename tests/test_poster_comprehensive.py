@@ -399,7 +399,9 @@ class TestPosterHTTPServer(unittest.TestCase):
             boot = json.loads(resp.read().decode("utf-8"))
             self.assertIn("vapid_public_key", boot)
             self.assertTrue(boot["auth_required"])
-            self.assertGreaterEqual(len(boot["channels"]), 4)
+            self.assertGreaterEqual(len(boot["channels"]), 2)
+            ch_ids = {c["id"] for c in boot["channels"]}
+            self.assertTrue({"ops", "default"}.issubset(ch_ids))
             self.assertIn("messages", boot)
             self.assertIn("cards", boot)
             self.assertGreaterEqual(boot["messages"]["total"], 1)
