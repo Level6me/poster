@@ -631,13 +631,10 @@ class PosterDB:
             self._ensure_fts_trigram(conn)
 
             now = time.time()
-            # Seed default channels if none exist
-            if conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0] == 0:
-                for cid, name, icon, color, order in DEFAULT_CHANNELS:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO channels(id, name, icon, color, sort_order, created_at) VALUES (?,?,?,?,?,?)",
-                        (cid, name, icon, color, order, now),
-                    )
+            # 不再预置默认频道：全新部署的信箱应为空频道列表。
+            # 当用户通过 Web/API 推送首个带 channel_id 的消息时，
+            # service.ensure_channel() 会按需创建对应频道（含 'default'）。
+            # 老库已存在的频道不受影响。
             # Ensure persistent session signing secret exists
             if not conn.execute("SELECT 1 FROM settings WHERE key='session_secret'").fetchone():
                 conn.execute(
