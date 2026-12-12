@@ -775,6 +775,17 @@ class TestServerHardening(unittest.TestCase):
         st, _, _ = self.req("DELETE", "/api/app/channels/shared-ch", headers=dev_headers)
         self.assertEqual(st, 403)
 
+        # 4. 升级前注册的老设备密钥（device_secret_hash 为空）允许删除自有频道，但仍不可删除其他信箱在用频道
+        legacy_key, legacy_id = self._register_key("Legacy iPhone")
+        with self.db.tx(write=True) as conn:
+            conn.execute("UPDATE push_keys SET device_secret_hash='' WHERE id=?", (legacy_id,))
+        self.svc.push({"channel": "legacy-own-ch", "title": "老设备自有消息"}, owner_key_id=legacy_id)
+        st, resp, _ = self.req("DELETE", "/api/app/channels/legacy-own-ch", headers={"X-Poster-Key": legacy_key})
+        self.assertEqual(st, 200, resp)
+        self.assertTrue(resp.get("ok"))
+        st, _, _ = self.req("DELETE", "/api/app/channels/shared-ch", headers={"X-Poster-Key": legacy_key})
+        self.assertEqual(st, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
