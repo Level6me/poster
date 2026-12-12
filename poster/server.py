@@ -635,18 +635,24 @@ class PosterHandler(BaseHTTPRequestHandler):
         return False
 
     def _has_verified_device_secret(self, owner: int | None) -> bool:
-        """校验请求头 X-Poster-Device-Secret 是否与当前信箱匹配（区分已注册 App 设备与裸发件 push_key）。"""
+        """校验请求头 X-Poster-Device-Secret 是否与当前信箱匹配（区分已注册 App 设备与裸发件 push_key）。
+
+        对于升级前注册、数据库尚未签发 device_secret_hash 的老设备密钥，保持与
+        _require_device_binding_proof 一致的向后兼容（仍受 _channel_used_by_other_mailbox 跨信箱隔离保护）。
+        """
         if not getattr(self, "_device_key_present", False) or owner is None:
-            return False
-        supplied = self.headers.get("X-Poster-Device-Secret", "").strip()
-        if not supplied:
             return False
         with self.svc.db.tx(write=False) as conn:
             row = conn.execute(
                 "SELECT device_secret_hash FROM push_keys WHERE id=?", (int(owner),)
             ).fetchone()
-        stored_hash = str(row["device_secret_hash"] or "") if row else ""
+        if not row:
+            return False
+        stored_hash = str(row["device_secret_hash"] or "")
         if not stored_hash:
+            return True
+        supplied = self.headers.get("X-Poster-Device-Secret", "").strip()
+        if not supplied:
             return False
         return hmac.compare_digest(
             hashlib.sha256(supplied.encode("utf-8")).hexdigest(), stored_hash
