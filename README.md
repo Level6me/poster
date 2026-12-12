@@ -26,13 +26,18 @@ Poster 是一款以 **iOS 原生客户端 + 服务端推送引擎**为核心的�
 
 ### 一键部署 / 更新 / 卸载脚本（推荐）
 
-基于 Docker Compose 的全流程脚本 [deploy.sh](deploy.sh)，自动处理 `./data` 目录 `uid 1000` 权限、`.env` 初始化与随机密码生成、更新前 SQLite 自动热备、容器重建、`/health` 健康探针与快捷命令 `poster`：
+基于 [deploy.sh](deploy.sh) 的全流程脚本，安装时可交互选择（或通过 `--mode` 指定）4 种部署方式：**Docker Compose（`docker`）**、**Python venv + systemd（`systemd`）**、**uv + systemd（`uv`，自动管理 Python 3.13）**、**PM2 进程托管（`pm2`）**；自动处理 `.env` 初始化与随机密码生成、更新前 SQLite 热备、健康探针与全局快捷命令 `poster`：
 
 ```bash
-# 远端服务器一行全新安装（默认装到 /opt/poster，可用 --dir 指定目录）
+# 远端服务器一行全新安装（运行时自选 Docker / systemd / uv / PM2）
 curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install
 
-# 已安装后一键更新（自动热备数据库 + 拉取代码 + 重建重启 + 健康校验）
+# 也可以直接指定无 Docker 部署方式（--mode 可选 docker | systemd | uv | pm2）
+./deploy.sh install --mode systemd
+./deploy.sh install --mode uv -y
+./deploy.sh install --mode pm2 -y
+
+# 已安装后一键更新（自动识别当前部署方式：热备数据库 + 拉取代码 + 重建/重启 + 健康校验）
 poster update    # 或在项目目录执行 ./deploy.sh update
 
 # 一键卸载（默认安全保留 ./data 与 .env；加 --purge 彻底清除全部数据）
