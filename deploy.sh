@@ -16,7 +16,8 @@ set -Eeuo pipefail
 DEFAULT_REPO_URL="${POSTER_REPO_URL:-https://github.com/Level6me/poster.git}"
 DEFAULT_BRANCH="${POSTER_BRANCH:-main}"
 DEFAULT_INSTALL_DIR="${POSTER_DIR:-/opt/poster}"
-CTL_LINK="/usr/local/bin/poster-ctl"
+CTL_LINK="/usr/local/bin/poster"
+LEGACY_CTL_LINK="/usr/local/bin/poster-ctl"
 
 # ---------- 终端输出辅助 ----------
 if [[ -t 1 ]]; then
@@ -81,9 +82,13 @@ detect_project_dir() {
     return
   fi
   local src="${BASH_SOURCE[0]:-}"
-  if [[ -n "$src" && -f "$src" ]]; then
+  if [[ -n "$src" && -e "$src" ]]; then
+    local resolved="$src"
+    if command -v readlink >/dev/null 2>&1; then
+      resolved="$(readlink -f "$src" 2>/dev/null || echo "$src")"
+    fi
     local script_dir
-    script_dir="$(cd "$(dirname "$src")" && pwd)"
+    script_dir="$(cd "$(dirname "$resolved")" && pwd)"
     if [[ -f "$script_dir/compose.yaml" && -d "$script_dir/poster" ]]; then
       echo "$script_dir"
       return
@@ -167,10 +172,12 @@ install_ctl_symlink() {
   chmod +x "$target" 2>/dev/null || true
   if [[ -w "$(dirname "$CTL_LINK")" ]]; then
     ln -sf "$target" "$CTL_LINK"
-    ok "已安装快捷运维命令：$CTL_LINK（在任意目录可执行 poster-ctl update / status / logs）"
+    [[ -L "$LEGACY_CTL_LINK" ]] && rm -f "$LEGACY_CTL_LINK" || true
+    ok "已安装快捷运维命令：$CTL_LINK（在任意目录可执行 poster update / status / logs）"
   elif [[ -n "$SUDO" ]]; then
     if sudo ln -sf "$target" "$CTL_LINK" 2>/dev/null; then
-      ok "已安装快捷运维命令：$CTL_LINK（在任意目录可执行 poster-ctl update / status / logs）"
+      [[ -L "$LEGACY_CTL_LINK" ]] && sudo rm -f "$LEGACY_CTL_LINK" 2>/dev/null || true
+      ok "已安装快捷运维命令：$CTL_LINK（在任意目录可执行 poster update / status / logs）"
     fi
   fi
 }
@@ -441,6 +448,9 @@ cmd_uninstall() {
   if [[ -L "$CTL_LINK" ]]; then
     run_root rm -f "$CTL_LINK" 2>/dev/null || rm -f "$CTL_LINK" 2>/dev/null || true
     ok "已移除快捷命令：$CTL_LINK"
+  fi
+  if [[ -L "$LEGACY_CTL_LINK" ]]; then
+    run_root rm -f "$LEGACY_CTL_LINK" 2>/dev/null || rm -f "$LEGACY_CTL_LINK" 2>/dev/null || true
   fi
 
   if [[ "$PURGE_DATA" == "true" ]]; then
