@@ -743,10 +743,13 @@ class PosterService:
         *,
         parent_id: str = "",
         parent_display: str = "",
+        parent_icon: str = "",
+        parent_color: str = "",
         icon: str = "",
         icon_force: bool = False,
         color: str = "",
         allow_mutate_existing: bool = True,
+        owner_key_id: int | None = None,
     ) -> dict[str, Any]:
         clean_parent = ""
         parent_row: dict[str, Any] | None = None
@@ -757,7 +760,11 @@ class PosterService:
                     conn,
                     clean_parent,
                     parent_display or clean_parent,
+                    icon=parent_icon,
+                    icon_force=icon_force,
+                    color=parent_color,
                     allow_mutate_existing=allow_mutate_existing,
+                    owner_key_id=owner_key_id,
                 )
                 parent_map = self._load_channel_parent_map(conn)
                 # 最多三级分类：若父级本身已是三级分类，则回退至其父级（作为三级兄弟）。
@@ -770,6 +777,7 @@ class PosterService:
                             clean_parent,
                             clean_parent,
                             allow_mutate_existing=allow_mutate_existing,
+                            owner_key_id=owner_key_id,
                         )
                     else:
                         clean_parent = ""
@@ -777,6 +785,7 @@ class PosterService:
             else:
                 clean_parent = ""
 
+        clean_display = (display_name or "").strip()[:48]
         norm_icon = _normalize_channel_icon(icon, default="") if icon else ""
         norm_color = color if color in VALID_TONES else ""
 
@@ -785,6 +794,23 @@ class PosterService:
             rec = dict(row)
             updates: list[str] = []
             params: list[Any] = []
+            can_fill_defaults = allow_mutate_existing
+            if (
+                not can_fill_defaults
+                and owner_key_id is not None
+                and not int(rec.get("icon_locked") or 0)
+                and channel_id != "default"
+            ):
+                # 非默认密钥仅可为「无人共享且仍为默认占位」的自有频道补齐首次中文名/图标，
+                # 绝不覆写已配置的非默认名称/图标，也绝不修改其他信箱在用的频道。
+                subtree = self._channel_subtree_ids(conn, channel_id)
+                ph = ",".join("?" for _ in subtree)
+                other_row = conn.execute(
+                    f"SELECT 1 FROM messages WHERE channel_id IN ({ph}) AND owner_key_id != ? LIMIT 1",
+                    (*subtree, int(owner_key_id)),
+                ).fetchone()
+                can_fill_defaults = other_row is None
+
             # 仅允许管理员或默认信箱密钥在推送时覆写已有全局频道的父级/图标，
             # 防止任意自注册或普通推送密钥篡改全局频道图标或强行解锁 icon_locked。
             if allow_mutate_existing:
@@ -798,6 +824,26 @@ class PosterService:
                     params.append(norm_icon)
                     if icon_force:
                         updates.append("icon_locked=0")
+            elif can_fill_defaults:
+                if norm_icon and rec.get("icon") in ("", "📌") and rec.get("icon") != norm_icon:
+                    updates.append("icon=?")
+                    params.append(norm_icon)
+
+            if can_fill_defaults and channel_id != "default":
+                default_names = {"", channel_id}
+                if "." in channel_id:
+                    default_names.add(channel_id.rsplit(".", 1)[-1])
+                if clean_display and clean_display not in default_names and rec.get("name") in default_names:
+                    updates.append("name=?")
+                    params.append(clean_display)
+                if (
+                    norm_color
+                    and not int(rec.get("icon_locked") or 0)
+                    and rec.get("color") in ("", "accent")
+                    and rec.get("color") != norm_color
+                ):
+                    updates.append("color=?")
+                    params.append(norm_color)
             if updates:
                 params.append(channel_id)
                 conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id=?", params)
@@ -1693,10 +1739,13 @@ class PosterService:
                 p["channel_display"],
                 parent_id=p.get("parent_channel", ""),
                 parent_display=p.get("parent_channel_display", ""),
+                parent_icon=p.get("parent_channel_icon", ""),
+                parent_color=p.get("parent_channel_color", ""),
                 icon=p.get("channel_icon", ""),
                 icon_force=bool(p.get("channel_icon_force")),
                 color=p.get("channel_color", ""),
                 allow_mutate_existing=is_privileged_channel_owner,
+                owner_key_id=owner,
             )
             p["channel"] = str(ch.get("id") or p["channel"])
             effective_level = p["level"]

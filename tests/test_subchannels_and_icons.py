@@ -422,6 +422,115 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertEqual(self.svc.list_messages(channel="ops")["total"], 0)
         self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 0)
         self.assertEqual(self.svc.list_messages(channel="default")["total"], default_before)
+        self.assertEqual(self.svc.list_messages(kind="live_card")["total"], 0)
+
+    def test_parent_channel_metadata_create_and_backfill(self) -> None:
+        # 1. 解析 parent_channel_name / parent_channel_icon / parent_channel_color 及其驼峰别名
+        norm = normalize_push_payload(
+            {
+                "channel": "weather/live",
+                "channel_name": "实时天气",
+                "channel_icon": "🌤️",
+                "parentChannelName": "全球气象",
+                "parentChannelIcon": "🌦️",
+                "parentChannelColor": "indigo",
+                "title": "北京晴",
+            }
+        )
+        self.assertEqual(norm["parent_channel"], "weather")
+        self.assertEqual(norm["parent_channel_display"], "全球气象")
+        self.assertEqual(norm["parent_channel_icon"], "🌦️")
+        self.assertEqual(norm["parent_channel_color"], "indigo")
+
+        # 2. 全新推送二级频道：一次请求同时创建带中文名和图标的一级父频道与二级子频道
+        self.svc.push(
+            {
+                "channel": "weather/live",
+                "channel_name": "实时天气",
+                "channel_icon": "🌤️",
+                "parent_channel_name": "全球气象",
+                "parent_channel_icon": "🌦️",
+                "parent_channel_color": "teal",
+                "title": "北京 12°C",
+            }
+        )
+        chs = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs["weather"]["name"], "全球气象")
+        self.assertEqual(chs["weather"]["icon"], "🌦️")
+        self.assertEqual(chs["weather"]["color"], "teal")
+        self.assertEqual(chs["weather.live"]["name"], "实时天气")
+        self.assertEqual(chs["weather.live"]["icon"], "🌤️")
+
+        # 3. 历史已存在的默认英文名 + 默认图钉父频道：后续携带父频道元信息可自动补齐中文名与图标
+        self.svc.push({"channel": "alerts/snow", "channel_name": "降雪预警", "channel_icon": "❄️", "title": "旧版推送"})
+        chs_before = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_before["alerts"]["name"], "alerts")
+        self.assertEqual(chs_before["alerts"]["icon"], "📌")
+
+        self.svc.push(
+            {
+                "channel": "alerts/snow",
+                "channel_name": "降雪预警",
+                "channel_icon": "❄️",
+                "parent_channel_name": "气象告警",
+                "parent_channel_icon": "⚠️",
+                "parent_channel_color": "danger",
+                "title": "新版推送",
+            }
+        )
+        chs_after = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_after["alerts"]["name"], "气象告警")
+        self.assertEqual(chs_after["alerts"]["icon"], "⚠️")
+        self.assertEqual(chs_after["alerts"]["color"], "danger")
+
+        # 4. 已有自定义中文名的父频道不会被后续推送覆盖名称
+        self.svc.push(
+            {
+                "channel": "alerts/snow",
+                "parent_channel_name": "不应覆盖",
+                "title": "再次推送",
+            }
+        )
+        self.assertEqual({c["id"]: c for c in self.svc.list_channels()}["alerts"]["name"], "气象告警")
+
+        # 5. 非默认专用密钥：可补齐仅自己使用的默认占位频道，但绝不能篡改其他信箱在用的频道
+        default_owner = self.svc.default_owner_key_id()
+        key_rec = self.svc.create_push_key("weather-bot")
+        bot_owner = int(key_rec["id"])
+        self.assertNotEqual(bot_owner, default_owner)
+
+        self.svc.push({"channel": "meteo/live", "title": "旧推送"}, owner_key_id=bot_owner)
+        self.svc.push(
+            {
+                "channel": "meteo/live",
+                "channel_name": "实时天气",
+                "channel_icon": "🌤️",
+                "parent_channel_name": "全球气象",
+                "parent_channel_icon": "🌦️",
+                "title": "新推送",
+            },
+            owner_key_id=bot_owner,
+        )
+        chs_bot = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_bot["meteo"]["name"], "全球气象")
+        self.assertEqual(chs_bot["meteo"]["icon"], "🌦️")
+        self.assertEqual(chs_bot["meteo.live"]["name"], "实时天气")
+        self.assertEqual(chs_bot["meteo.live"]["icon"], "🌤️")
+
+        # 默认信箱创建的共享占位频道，非默认密钥无权修改其名称或图标
+        self.svc.push({"channel": "shared/sub", "title": "默认信箱消息"}, owner_key_id=default_owner)
+        self.svc.push(
+            {
+                "channel": "shared/sub",
+                "parent_channel_name": "越权改名",
+                "parent_channel_icon": "😈",
+                "title": "外部尝试",
+            },
+            owner_key_id=bot_owner,
+        )
+        chs_shared = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_shared["shared"]["name"], "shared")
+        self.assertEqual(chs_shared["shared"]["icon"], "📌")
 
 
 if __name__ == "__main__":
