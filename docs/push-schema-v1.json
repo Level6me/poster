@@ -1018,6 +1018,15 @@
     "mode": [
       "update_mode"
     ],
+    "parent_channel_color": [
+      "parentChannelColor"
+    ],
+    "parent_channel_icon": [
+      "parentChannelIcon"
+    ],
+    "parent_channel_name": [
+      "parentChannelName"
+    ],
     "schedule_at": [
       "scheduleAt",
       "delay"

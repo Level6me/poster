@@ -226,6 +226,9 @@ TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
     "channel_icon": ["channelIcon"],
     "channel_name": ["channelName"],
     "channel_color": ["channelColor"],
+    "parent_channel_name": ["parentChannelName"],
+    "parent_channel_icon": ["parentChannelIcon"],
+    "parent_channel_color": ["parentChannelColor"],
     "thread": ["topic"],
     "tone": ["color"],
     "body": ["content", "markdown"],
@@ -1735,6 +1738,22 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
     ).lower()
     channel_color = raw_ch_color if raw_ch_color in VALID_TONES else ""
 
+    explicit_parent_name = sanitize_single_line(
+        pick("parent_channel_name", "parentChannelName", default=""),
+        LIMITS["channel"],
+    )
+    if explicit_parent_name:
+        parent_channel_display = explicit_parent_name
+    parent_channel_icon = normalize_channel_icon(
+        pick("parent_channel_icon", "parentChannelIcon", default=""),
+        default="",
+    )
+    raw_parent_color = sanitize_single_line(
+        pick("parent_channel_color", "parentChannelColor", default=""),
+        24,
+    ).lower()
+    parent_channel_color = raw_parent_color if raw_parent_color in VALID_TONES else ""
+
     card_key_raw = sanitize_single_line(
         pick("card_key", "collapse_key", "collapseKey", "id", default=""),
         LIMITS["card_key"],
@@ -1882,6 +1901,8 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         "channel_display": channel_display,
         "parent_channel": parent_channel_id,
         "parent_channel_display": parent_channel_display,
+        "parent_channel_icon": parent_channel_icon,
+        "parent_channel_color": parent_channel_color,
         "channel_icon": channel_icon,
         "channel_icon_force": channel_icon_force,
         "channel_color": channel_color,
