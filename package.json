@@ -1,9 +1,0 @@
-{
-  "name": "poster-web-tests",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Zero-dependency Node built-in tests for Poster's pure web client logic.",
-  "scripts": {
-    "test": "node --test tests/web/*.test.js"
-  }
-}

@@ -12,9 +12,5 @@ data/
 .DS_Store
 .agents/
 *.log
-ios/Poster.xcodeproj/
-ios/Packages/PosterSharedKit/.build/
-ios/Packages/PosterSharedKit/.swiftpm/
-*.xcuserdatad/
 outputs/
 node_modules/
