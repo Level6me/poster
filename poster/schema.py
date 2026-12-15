@@ -100,6 +100,7 @@ LIMITS: dict[str, int] = {
     "html": 200_000,
     "max_media_bytes": 5 * 1024 * 1024,
     "meta_bytes": 4_096,
+    "card_min_refresh_interval_seconds": 1,
 }
 
 SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -385,6 +386,8 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）后自动流转为已结束并按 hide_after 自动隐藏（未设置时默认 0 秒立即隐藏）",
             "restore_behavior": "推送端主动更新 card_state=live 或将 ends_at/ends_in 延后至未来时间即可自动恢复显示",
         },
+        "min_refresh_interval_seconds": 1,
+        "refresh_rate_policy": "实时卡刷新频率由推送端自行控制，协议最低刷新间隔为 1 秒（每张卡每秒至多 1 次常规刷新）；低于 1 秒的高频刷新将按 1 秒周期合批，新增卡片与关键状态切换立即生效",
     },
     "levels": list(LEVEL_ORDER),
     "level_aliases": dict(sorted(_LEVEL_ALIASES.items())),
