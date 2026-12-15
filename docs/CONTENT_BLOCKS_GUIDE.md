@@ -321,29 +321,23 @@ WebUI「推测试」内置 6 个预设（`rich` / `html_card` / `bilingual` / `l
 
 ---
 
-## 9. 新增一种块类型：必须同步的 8 处
+## 9. 新增一种块类型：服务端契约同步清单
 
-跨端同步守卫（`tests/web/push_schema_contract.test.js`）会检查其中 8 处类型清单完全一致；**只改渲染不改清单会直接测试失败**。
+服务端契约测试（`tests/test_push_schema_contract.py`）会校验协议常量、归一化逻辑与导出的离线快照完全一致：
 
 | # | 文件 | 要改什么 |
 | --- | --- | --- |
 | 1 | `poster/schema.py` | `VALID_BLOCK_TYPES` 加类型；`normalize_blocks` 加分派；新增 `normalize_*` 函数；同步 `BLOCK_FIELD_ALIASES` / `BLOCK_LIMITS_SPEC` / `BLOCK_RENDERER_MAP` 与 `PUSH_SCHEMA_V1.blocks_spec` |
 | 2 | `poster/service.py` | `_slim_blocks_for_list`（lite 预览是否保留）、`patch_card` 简写覆盖层、`PUSH_SCHEMA_V1.endpoint_capabilities` 对应说明；`derive_summary` 在 `schema.py` 中同步派生顺序 |
-| 3 | `poster/web/assets/poster.js` | `buildBlockNode` 加分支；列表 lite / `card_patch` 相关分支按需处理 |
-| 4 | `poster/web/assets/poster.css` | 新增 `.xxx-block` 样式类名（契约 `renderers.web_css_class` 必须能在 CSS 里找到） |
-| 5 | `ios/Packages/PosterSharedKit/Sources/PosterSharedKit/Models/PosterModels.swift` | `PosterBlock` 枚举 case、`init(from:)` 解码 switch、`encode(to:)` 编码 switch **三处** |
-| 6 | `ios/PosterApp/Features/Blocks/BlockRendererView.swift` | `switch block` 加 case + 新增对应 SwiftUI View（契约 `renderers.ios_view`） |
-| 7 | 文档与契约产物 | `README.md` §2 速查表/能力矩阵、`docs/CONTENT_BLOCKS_GUIDE.md` 本指南、`docs/IOS_NATIVE_DEVELOPMENT_PLAN.md` §6.2 规格表；运行 `python tools/export_push_schema.py` 重新导出 `docs/push-schema-v1.json` |
-| 8 | 测试与示例 | `tests/web/push_schema_contract.test.js` 的期望清单、`tests/test_push_schema_contract.py` 参数化用例、`PosterSharedKitTests.swift` 七块解码用例、WebUI `applyBuilderPreset` 预设 |
+| 3 | 文档与契约产物 | `README.md` §2 速查表/能力矩阵、`docs/CONTENT_BLOCKS_GUIDE.md` 本指南；运行 `python tools/export_push_schema.py` 重新导出 `docs/push-schema-v1.json` |
+| 4 | 服务端测试 | `tests/test_push_schema_contract.py` 参数化用例与 `tests/test_poster_comprehensive.py` 回归用例 |
 
 **验收清单**
 
 ```bash
-npm test                                              # 跨端同步守卫 + Web 逻辑
-.venv/bin/python tools/export_push_schema.py --check  # 落盘契约与代码一致
-.venv/bin/python -m unittest discover -s tests -p 'test_*.py'
-cd ios/Packages/PosterSharedKit && swift test --disable-sandbox
-node --check poster/web/assets/poster.js
+python3 tools/export_push_schema.py --check
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m compileall -q poster integrations tools tests
 git diff --check
 ```
 

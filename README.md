@@ -1,6 +1,10 @@
-# Poster — 自托管富文本与实时卡片推送服务
+# Poster Server — 自托管富文本与实时卡片推送服务端
 
-Poster 是一款以 **iOS 原生客户端 + 服务端推送引擎**为核心的自托管推送通知中心，旨在全面突破传统推送工具的 4KB 字符与纯文本限制，同时提供 `poster.push.v1` 结构化协议与极简 `/p/<key>/...` URL 推送体验。
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 **Poster 开源服务端引擎**（采用 [Apache License 2.0](LICENSE) 协议开源），旨在全面突破传统推送工具的 4KB 字符与纯文本限制，提供 `poster.push.v1` 结构化协议、原生 APNs / SSE / Web Push 实时触达，以及极简 `/p/<key>/...` URL 推送体验。
+
+> 在线官网与完整接入文档：<https://level6me.github.io/poster-docs/>
 
 ## 核心特性
 
@@ -92,11 +96,11 @@ python3 -m poster
 - 升级旧库时会重建 `messages` 表，并把全部历史消息归属到第一把默认推送密钥；
 - **免密公开部署**：未携带密钥的匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要管理全部信箱，请设置 `POSTER_ADMIN_PASSWORD`（管理会话 = 全量视图）。
 
-## iOS 原生客户端接入（iOS 17+）
+## 客户端接入说明
 
 1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`）。
-2. 在 Xcode 中构建运行 `ios/Poster.xcodeproj`（`PosterApp`），打开 App 添加服务器地址即可自动注册独立 `pst_` 推送密钥与设备绑定证明（`device_secret`）。
-3. 如使用付费 Apple Developer 账号并配置 APNs `.p8` 密钥，客户端会自动上报 APNs Token 与 Live Activity Token 以接收离线推送与灵动岛实时更新。
+2. 在 Poster 客户端中添加该服务器地址，客户端将通过 `POST /api/v1/register` 自动注册独立 `pst_` 推送密钥与设备绑定证明（`device_secret`）。
+3. 如配置了 APNs `.p8` 密钥，客户端会自动上报 APNs Token 与 Live Activity Token 以接收离线推送与灵动岛实时更新；也可直接使用任意 HTTP 客户端通过 `/api/v1/stream`（SSE）与 REST API 构建自定义客户端。
 
 ---
 
@@ -295,9 +299,12 @@ curl -X PATCH "https://your-domain/api/v1/cards/oil-beijing" \
   .verify-venv/bin/python -m unittest discover -s tests -q
   .verify-venv/bin/python -m compileall -q poster integrations tools tests
   .verify-venv/bin/python tools/export_push_schema.py --check
-  swift test --package-path ios/Packages/PosterSharedKit
   # 校验完成后可删除：rm -rf .verify-venv
   ```
   离线或无法重建时不强制联网，直接用仓库内 `.venv` 运行同样的测试命令即可。
 - 更新依赖时先在隔离环境解锁版本、跑完整测试（含跨信箱隔离回归），确认无 API/行为变化后再提交新的 pin；不要直接放宽为 `>=`。
 - 安全修复可单独提前升级，但需同步复核 `poster/outbound.py` 的 SSRF 校验、`poster/webpush.py` 的 RFC 8291/8292 实现是否仍兼容。
+
+## 开源协议
+
+本服务端代码基于 [Apache License 2.0](LICENSE) 协议开源。

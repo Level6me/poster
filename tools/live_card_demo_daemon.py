@@ -512,16 +512,16 @@ def init_all_cards(client: PosterClient, base_url: str, *, release_no: int = 204
         "title": "iOS App Store 归档与回归流水线",
         "subtitle": "Workflow #912 · Poster iOS v1.0.19 (Build 20)",
         "summary": "进度停在 78% · 单元测试 30/30 通过，但 NotificationService 扩展描述文件已过期",
-        "tags": ["process", "failed", "iOS构建", "Xcode"],
-        "footer": "过程任务 · 失败态（failed / 自定义文案：签名失败）",
+        "tags": ["process", "failed", "CI构建", "Docker"],
+        "footer": "过程任务 · 失败态（failed / 自定义文案：镜像构建失败）",
         "blocks": [
-            {"type": "progress", "label": "构建与发布流水线", "percent": 78, "status": "Archive 签名阶段中止（Exit 65）", "tone": "danger"},
+            {"type": "progress", "label": "容器构建与发布流水线", "percent": 78, "status": "镜像推送阶段中止（Exit 1）", "tone": "danger"},
             {
                 "type": "metrics",
                 "title": "本次构建统计",
                 "items": [
-                    {"key": "pass", "label": "通过用例", "value": "30/30", "unit": "项", "delta": "100%", "tone": "success"},
-                    {"key": "fail", "label": "签名错误", "value": "1", "unit": "处", "delta": "阻塞", "tone": "danger"},
+                    {"key": "pass", "label": "通过用例", "value": "128/128", "unit": "项", "delta": "100%", "tone": "success"},
+                    {"key": "fail", "label": "发布错误", "value": "1", "unit": "处", "delta": "阻塞", "tone": "danger"},
                     {"key": "dur", "label": "已耗时", "value": "4m 18s", "unit": "", "delta": "中断", "tone": "muted"},
                 ],
             },
@@ -529,7 +529,7 @@ def init_all_cards(client: PosterClient, base_url: str, *, release_no: int = 204
                 "type": "html",
                 "html": (
                     "<section style=\"padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.14)\">"
-                    "<strong>❌ 失败定位</strong>：目标 <code>NotificationServiceExtension</code> 缺少匹配的 App Store 分发 Profile。"
+                    "<strong>❌ 失败定位</strong>：目标镜像仓库凭据已过期，导致 <code>docker push</code> 鉴权失败。"
                     "</section>"
                 ),
             },
@@ -538,8 +538,8 @@ def init_all_cards(client: PosterClient, base_url: str, *, release_no: int = 204
                 "text": (
                     "### 错误日志摘录\n"
                     "```text\n"
-                    "error: Provisioning profile \"Poster_NSE_Dist\" expired on 2026-12-01.\n"
-                    "** ARCHIVE FAILED ** (exit code 65)\n"
+                    "error: denied: requested access to the resource is denied (registry token expired).\n"
+                    "** DOCKER PUSH FAILED ** (exit code 1)\n"
                     "```"
                 ),
             },
@@ -547,13 +547,13 @@ def init_all_cards(client: PosterClient, base_url: str, *, release_no: int = 204
                 "type": "timeline",
                 "title": "阶段执行轨迹",
                 "items": [
-                    {"time": _now_str(), "title": "xcodebuild archive 失败", "text": "Exit Code 65: Provisioning profile expired", "tone": "danger"},
-                    {"time": "07:35", "title": "PosterSharedKit 单元测试全过", "text": "30 passed in 2.4s", "tone": "success"},
+                    {"time": _now_str(), "title": "镜像推送失败", "text": "Exit Code 1: Registry token expired", "tone": "danger"},
+                    {"time": "07:35", "title": "服务端单元测试全过", "text": "128 passed in 18.6s", "tone": "success"},
                 ],
             },
         ],
         "actions": [
-            {"type": "copy", "label": "复制重跑命令", "value": "xcodebuild -project ios/Poster.xcodeproj -scheme PosterApp archive"},
+            {"type": "copy", "label": "复制重跑命令", "value": "docker compose up -d --build"},
         ],
     })
 
