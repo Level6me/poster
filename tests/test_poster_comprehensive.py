@@ -295,6 +295,47 @@ class TestPosterServiceAndLiveCards(unittest.TestCase):
         rd = self.svc.mark_all_read("quiet-ch")
         self.assertEqual(rd["unread"], 0)
 
+    def test_live_card_default_unpinned_and_preserves_manual_pin(self) -> None:
+        # 1. 新建实时卡未传 pinned 时默认不置顶
+        c1 = self.svc.push(
+            {"mode": "upsert", "card_key": "default-unpinned-card", "title": "行情卡", "metrics": [{"key": "p", "label": "价格", "value": "100"}]},
+            sync_delivery=True,
+        )
+        self.assertEqual(c1["message"]["kind"], "live_card")
+        self.assertFalse(c1["message"]["pinned"])
+
+        # 2. 后续 upsert / patch 不传 pinned 时维持未置顶
+        c1_up = self.svc.push(
+            {"mode": "upsert", "card_key": "default-unpinned-card", "title": "行情卡", "metrics": [{"key": "p", "label": "价格", "value": "101"}]},
+            sync_delivery=True,
+        )
+        self.assertFalse(c1_up["message"]["pinned"])
+        c1_patch = self.svc.patch_card("default-unpinned-card", {"metrics": [{"key": "p", "label": "价格", "value": "102"}]})
+        assert c1_patch is not None
+        self.assertFalse(c1_patch["message"]["pinned"])
+
+        # 3. 手动置顶后，后续未显式传 pinned 的更新应保留置顶状态
+        pinned_mut = self.svc.mutate_message(c1["message"]["id"], "pin")
+        assert pinned_mut is not None
+        self.assertTrue(pinned_mut["message"]["pinned"])
+        c1_keep = self.svc.push(
+            {"mode": "upsert", "card_key": "default-unpinned-card", "title": "行情卡", "metrics": [{"key": "p", "label": "价格", "value": "103"}]},
+            sync_delivery=True,
+        )
+        self.assertTrue(c1_keep["message"]["pinned"])
+
+        # 4. 显式传 pinned=True 创建实时卡时生效；显式传 pinned=False 可取消置顶
+        c2 = self.svc.push(
+            {"mode": "upsert", "card_key": "explicit-pinned-card", "title": "置顶卡", "pinned": True},
+            sync_delivery=True,
+        )
+        self.assertTrue(c2["message"]["pinned"])
+        c2_unpin = self.svc.push(
+            {"mode": "upsert", "card_key": "explicit-pinned-card", "title": "置顶卡", "pinned": False},
+            sync_delivery=True,
+        )
+        self.assertFalse(c2_unpin["message"]["pinned"])
+
 
 class TestPosterHTTPServer(unittest.TestCase):
     def setUp(self) -> None:

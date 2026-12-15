@@ -1926,7 +1926,7 @@ def normalize_push_payload(raw: dict[str, Any], *, default_source: str = "api") 
         "tone": tone,
         "level": level,
         "privacy": to_bool(pick("privacy", default=False), False),
-        "pinned": to_bool(pick("pinned", default=(kind == "live_card")), kind == "live_card"),
+        "pinned": to_bool(pick("pinned", default=False), False),
         "pinned_explicit": pinned_explicit,
         "is_archive": to_bool(pick("is_archive", default=True), True),
         "delete": to_bool(pick("delete", default=False), False),
