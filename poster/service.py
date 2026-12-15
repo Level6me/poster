@@ -986,24 +986,62 @@ class PosterService:
 
     def list_channels(self, owner_key_id: int | None = None) -> list[dict[str, Any]]:
         now = time.time()
-        owner_join = "" if owner_key_id is None else " AND m.owner_key_id = ?"
-        ch_params: list[Any] = [now, now, now] + ([] if owner_key_id is None else [owner_key_id])
         with self.db.tx(write=False) as conn:
+            if owner_key_id is None:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        c.*,
+                        COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                        COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
+                        COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
+                    FROM channels c
+                    LEFT JOIN messages m ON m.channel_id = c.id
+                    GROUP BY c.id
+                    ORDER BY c.sort_order ASC, c.created_at ASC
+                    """,
+                    [now, now, now],
+                ).fetchall()
+                return self._rollup_channel_stats([dict(r) for r in rows])
+
             rows = conn.execute(
-                f"""
+                """
                 SELECT
                     c.*,
-                    COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
-                    COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
-                    COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
+                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
+                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards,
+                    COALESCE(SUM(CASE WHEN m.owner_key_id != ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS _other_total
                 FROM channels c
-                LEFT JOIN messages m ON m.channel_id = c.id{owner_join}
+                LEFT JOIN messages m ON m.channel_id = c.id
                 GROUP BY c.id
                 ORDER BY c.sort_order ASC, c.created_at ASC
                 """,
-                ch_params,
+                [owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now],
             ).fetchall()
-            return self._rollup_channel_stats([dict(r) for r in rows])
+            raw_items = [dict(r) for r in rows]
+            rolled = self._rollup_channel_stats(raw_items)
+            # 同步上卷其他信箱在各频道及子频道下的有效记录数，隐藏仅属于其他信箱的专属频道（含纯实时卡频道）。
+            by_id = {str(it["id"]): it for it in rolled}
+            other_rolled: dict[str, int] = {str(it["id"]): int(it.pop("_other_total", 0) or 0) for it in rolled}
+            for it in rolled:
+                cid = str(it["id"])
+                direct_other = other_rolled.get(cid, 0)
+                if direct_other <= 0:
+                    continue
+                seen = {cid}
+                pid = str(it.get("parent_id") or "")
+                while pid and pid in by_id and pid not in seen:
+                    seen.add(pid)
+                    other_rolled[pid] = other_rolled.get(pid, 0) + direct_other
+                    pid = str(by_id[pid].get("parent_id") or "")
+            return [
+                it
+                for it in rolled
+                if str(it["id"]) == "default"
+                or int(it.get("total") or 0) > 0
+                or other_rolled.get(str(it["id"]), 0) == 0
+            ]
 
     def upsert_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_id = str(payload.get("id") or payload.get("name") or "").strip()
