@@ -436,11 +436,13 @@
       "auto_unpin_after",
       "complete_ttl"
     ],
+    "min_refresh_interval_seconds": 1,
     "process_defaults": {
       "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）后自动流转为已结束并按 hide_after 自动隐藏（未设置时默认 0 秒立即隐藏）",
       "hide_after": 0,
       "restore_behavior": "推送端主动更新 card_state=live 或将 ends_at/ends_in 延后至未来时间即可自动恢复显示"
-    }
+    },
+    "refresh_rate_policy": "实时卡刷新频率由推送端自行控制，协议最低刷新间隔为 1 秒（每张卡每秒至多 1 次常规刷新）；低于 1 秒的高频刷新将按 1 秒周期合批，新增卡片与关键状态切换立即生效"
   },
   "card_modes": [
     "persistent",
@@ -919,6 +921,7 @@
     "bilingual_text": 100000,
     "body": 200000,
     "card_key": 80,
+    "card_min_refresh_interval_seconds": 1,
     "channel": 48,
     "copy": 2000,
     "footer": 240,
