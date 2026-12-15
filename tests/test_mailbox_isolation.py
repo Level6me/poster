@@ -792,6 +792,47 @@ class TestServerHardening(unittest.TestCase):
         st, _, _ = self.req("DELETE", "/api/app/channels/shared-parent", headers={"X-Poster-Key": legacy_key})
         self.assertEqual(st, 403)
 
+    def test_other_mailbox_exclusive_channels_hidden_from_list_channels(self) -> None:
+        _, id_iphone = self._register_key("iPhone")
+        _, id_ipad = self._register_key("iPad")
+
+        # iPhone 信箱推送实时卡，自动建立「服务器监控」父子频道
+        self.svc.push(
+            {
+                "channel": "srv-monitor/node1",
+                "parent_channel_name": "服务器监控",
+                "channel_name": "节点 1",
+                "card_key": "node1-load",
+                "kind": "live_card",
+                "title": "CPU 负载",
+            },
+            sync_delivery=True,
+            owner_key_id=id_iphone,
+        )
+        # iPad 自己推送一条普通消息到自有频道
+        self.svc.push(
+            {"channel": "ipad-notes", "channel_name": "个人笔记", "title": "备忘"},
+            sync_delivery=True,
+            owner_key_id=id_ipad,
+        )
+
+        iphone_ids = {c["id"] for c in self.svc.list_channels(owner_key_id=id_iphone)}
+        ipad_ids = {c["id"] for c in self.svc.list_channels(owner_key_id=id_ipad)}
+        admin_ids = {c["id"] for c in self.svc.list_channels(owner_key_id=None)}
+
+        self.assertIn("srv-monitor", iphone_ids)
+        self.assertIn("srv-monitor.node1", iphone_ids)
+        self.assertNotIn("ipad-notes", iphone_ids)
+
+        # iPad 视图绝不泄露 iPhone 专属的「服务器监控」父子频道
+        self.assertNotIn("srv-monitor", ipad_ids)
+        self.assertNotIn("srv-monitor.node1", ipad_ids)
+        self.assertIn("ipad-notes", ipad_ids)
+
+        # 管理员全量视图仍可看到全部频道
+        self.assertIn("srv-monitor", admin_ids)
+        self.assertIn("ipad-notes", admin_ids)
+
 
 if __name__ == "__main__":
     unittest.main()
