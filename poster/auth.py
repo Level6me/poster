@@ -1465,3 +1465,228 @@ class AuthManager:
             "reset_required": False,
             "has_more": has_more,
         }
+
+    # ------------------------------------------------------------------
+    # Admin Console Management APIs
+    # ------------------------------------------------------------------
+
+    def admin_overview(self) -> dict[str, Any]:
+        now = time.time()
+        with self.db.tx(write=False) as conn:
+            users_total = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            users_active = int(conn.execute("SELECT COUNT(*) FROM users WHERE status='active'").fetchone()[0])
+            admins_active = int(
+                conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
+            )
+            passkeys_total = int(conn.execute("SELECT COUNT(*) FROM passkeys").fetchone()[0])
+            sessions_active = int(
+                conn.execute("SELECT COUNT(*) FROM user_sessions WHERE revoked_at=0 AND expires_at>?", (now,)).fetchone()[0]
+            )
+            invites_active = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM auth_invites WHERE used_at=0 AND expires_at>? AND purpose!='bind_passkey'",
+                    (now,),
+                ).fetchone()[0]
+            )
+            keys_total = int(conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0])
+            devices_active = int(conn.execute("SELECT COUNT(*) FROM devices WHERE active=1").fetchone()[0])
+            messages_total = int(conn.execute("SELECT COUNT(*) FROM messages WHERE kind='message'").fetchone()[0])
+            live_cards_total = int(conn.execute("SELECT COUNT(*) FROM messages WHERE kind='live_card'").fetchone()[0])
+            channels_total = int(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0])
+        return {
+            "users_total": users_total,
+            "users_active": users_active,
+            "admins_active": admins_active,
+            "passkeys_total": passkeys_total,
+            "sessions_active": sessions_active,
+            "invites_active": invites_active,
+            "keys_total": keys_total,
+            "devices_active": devices_active,
+            "messages_total": messages_total,
+            "live_cards_total": live_cards_total,
+            "channels_total": channels_total,
+        }
+
+    def list_users_with_stats(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    u.id, u.username, u.display_name, u.role, u.status, u.created_at, u.updated_at,
+                    (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count,
+                    (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id = u.id AND s.revoked_at = 0 AND s.expires_at > ?) AS active_session_count,
+                    (SELECT COUNT(*) FROM push_keys k WHERE k.user_id = u.id) AS key_count,
+                    (SELECT COUNT(*) FROM devices d JOIN push_keys k ON d.owner_key_id = k.id WHERE k.user_id = u.id AND d.active = 1) AS device_count,
+                    (SELECT MAX(last_seen_at) FROM user_sessions s WHERE s.user_id = u.id) AS last_active_at
+                FROM users u
+                ORDER BY u.id ASC
+                """,
+                (now,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                out.append({
+                    "id": int(r["id"]),
+                    "username": str(r["username"]),
+                    "display_name": str(r["display_name"] or r["username"]),
+                    "role": str(r["role"] or "member"),
+                    "status": str(r["status"] or "active"),
+                    "passkey_count": int(r["passkey_count"] or 0),
+                    "active_session_count": int(r["active_session_count"] or 0),
+                    "key_count": int(r["key_count"] or 0),
+                    "device_count": int(r["device_count"] or 0),
+                    "last_active_at": float(r["last_active_at"] or 0),
+                    "created_at": float(r["created_at"] or 0),
+                    "updated_at": float(r["updated_at"] or 0),
+                })
+            return out
+
+    def update_user(
+        self,
+        user_id: int,
+        *,
+        role: str | None = None,
+        status: str | None = None,
+        display_name: str | None = None,
+        actor_user_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        uid = int(user_id)
+        now = time.time()
+        revoke_all = False
+        bump_ver = False
+        with self.db.tx(write=True) as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not row:
+                return None
+            cur_role = str(row["role"] or "member")
+            cur_status = str(row["status"] or "active")
+            cur_display = str(row["display_name"] or row["username"])
+
+            next_role = cur_role
+            if role is not None:
+                clean_role = str(role).strip().lower()
+                if clean_role not in {"admin", "member"}:
+                    raise ValueError("角色仅支持 admin 或 member")
+                next_role = clean_role
+
+            next_status = cur_status
+            if status is not None:
+                clean_status = str(status).strip().lower()
+                if clean_status not in {"active", "disabled"}:
+                    raise ValueError("状态仅支持 active 或 disabled")
+                next_status = clean_status
+
+            next_display = cur_display
+            if display_name is not None:
+                trimmed = str(display_name).strip()[:48]
+                if not trimmed:
+                    raise ValueError("展示名不能为空")
+                next_display = trimmed
+
+            if actor_user_id is not None and int(actor_user_id) == uid:
+                if next_role != cur_role or next_status == "disabled":
+                    raise ValueError("不能降级或停用当前登录的管理员账号")
+
+            losing_admin = (cur_role == "admin" and cur_status == "active") and (
+                next_role != "admin" or next_status != "active"
+            )
+            if losing_admin:
+                active_admins = int(
+                    conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
+                )
+                if active_admins <= 1:
+                    raise ValueError("系统至少需要保留一名启用中的管理员")
+
+            if next_status == "disabled" and cur_status != "disabled":
+                revoke_all = True
+                bump_ver = True
+            elif next_role != cur_role:
+                bump_ver = True
+
+            next_ver = int(row["token_version"] or 1) + (1 if bump_ver else 0)
+            conn.execute(
+                "UPDATE users SET role=?, status=?, display_name=?, token_version=?, updated_at=? WHERE id=?",
+                (next_role, next_status, next_display, next_ver, now, uid),
+            )
+            updated = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+
+        if revoke_all:
+            self.revoke_all_user_sessions(uid)
+        else:
+            self.invalidate_user_cache(uid)
+        return self.public_user(self._user_row_to_dict(updated))
+
+    def delete_user(self, user_id: int, *, actor_user_id: int | None = None) -> bool:
+        uid = int(user_id)
+        if actor_user_id is not None and int(actor_user_id) == uid:
+            raise ValueError("不能删除当前登录的管理员账号")
+        with self.db.tx(write=True) as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not row:
+                return False
+            if str(row["role"]) == "admin" and str(row["status"]) == "active":
+                active_admins = int(
+                    conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
+                )
+                if active_admins <= 1:
+                    raise ValueError("不能删除最后一名管理员")
+            sids = [
+                str(r["id"])
+                for r in conn.execute("SELECT id FROM user_sessions WHERE user_id=? AND revoked_at=0", (uid,)).fetchall()
+            ]
+            conn.execute("DELETE FROM passkeys WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM user_sessions WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM user_preferences WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM user_view_history WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM sync_events WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM auth_challenges WHERE user_id=?", (uid,))
+            conn.execute("UPDATE push_keys SET user_id=0 WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM users WHERE id=?", (uid,))
+        self.invalidate_user_cache(uid)
+        for sid in sids:
+            self._notify_session_revoked(uid, sid)
+        return True
+
+    def list_all_sessions(self, limit: int = 100) -> list[dict[str, Any]]:
+        now = time.time()
+        cap = max(1, min(300, int(limit)))
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.user_id, u.username, u.display_name, u.role,
+                       s.auth_method, s.device_name, s.device_id, s.ip, s.created_at, s.last_seen_at, s.expires_at
+                FROM user_sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.revoked_at = 0 AND s.expires_at > ?
+                ORDER BY s.last_seen_at DESC
+                LIMIT ?
+                """,
+                (now, cap),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def admin_revoke_session(self, session_id: str) -> bool:
+        now = time.time()
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        with self.db.tx(write=True) as conn:
+            row = conn.execute("SELECT user_id FROM user_sessions WHERE id=? AND revoked_at=0", (sid,)).fetchone()
+            if not row:
+                return False
+            uid = int(row["user_id"])
+            conn.execute("UPDATE user_sessions SET revoked_at=? WHERE id=?", (now, sid))
+        self.invalidate_session_cache(sid)
+        self._notify_session_revoked(uid, sid)
+        return True
+
+    def revoke_invite(self, invite_id: str) -> bool:
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE auth_invites SET used_at=? WHERE id=? AND used_at=0",
+                (now, str(invite_id or "").strip()),
+            )
+            return cur.rowcount > 0
+

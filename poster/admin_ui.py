@@ -1,0 +1,906 @@
+"""AUI 2.0 (Apple HIG Frosted Glass WebUI) Admin Console for Poster Server (/admin)."""
+from __future__ import annotations
+
+import html
+import json
+
+
+def render_admin_console(*, rp_name: str = "Poster", version: str = "1.2.0", has_users: bool = True) -> str:
+    safe_title = html.escape(rp_name or "Poster")
+    cfg = json.dumps(
+        {
+            "rpName": rp_name or "Poster",
+            "version": version,
+            "hasUsers": bool(has_users),
+        },
+        ensure_ascii=False,
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto" data-aui-hash>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>{safe_title} · 管理后台</title>
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<script>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
+<link rel="stylesheet" href="/admin/assets/aui.bundle.css">
+<style>
+.auth-modal-sheet {{ max-width: 410px; padding: 26px 24px 24px; }}
+.auth-brand {{ display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 18px; }}
+.auth-logo {{
+  width: 52px; height: 52px; border-radius: 16px;
+  background: var(--accent-soft); color: var(--accent);
+  display: inline-flex; align-items: center; justify-content: center;
+}}
+.auth-title {{ margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }}
+.auth-submit {{ width: 100%; justify-content: center; padding: 12px 16px; font-size: 14.5px; border-radius: 12px; }}
+.code-callout {{
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin-bottom: 14px;
+}}
+.kv-admin-grid {{
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;
+}}
+</style>
+</head>
+<body>
+
+<div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
+
+<div class="container" id="app-shell" style="display:none;">
+  <header class="header">
+    <div class="header-left">
+      <div class="date-badge">
+        <span class="status-dot"></span>
+        <span id="header-badge">{safe_title.upper()} · v{html.escape(version)}</span>
+      </div>
+      <h1 class="title" id="page-title">概览</h1>
+    </div>
+    <div class="header-actions">
+      <button class="pill-btn" data-aui-cmd title="快捷命令 (⌘K)" aria-label="快捷命令">
+        <svg class="aui-icon sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
+        <span class="pill-text">命令</span>
+        <span class="kbd">⌘K</span>
+      </button>
+      <button class="pill-btn" onclick="cycleTheme()" title="切换主题" aria-label="切换主题">
+        <span id="theme-icon">🌓</span>
+        <span id="theme-label" class="pill-text">自动</span>
+      </button>
+      <button class="pill-btn" id="btn-refresh" onclick="refreshActivePage()" title="刷新" aria-label="刷新">
+        <svg class="aui-icon sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        <span class="pill-text">刷新</span>
+      </button>
+      <button class="pill-btn" id="btn-logout" onclick="handleLogout()" title="退出登录" aria-label="退出登录">
+        <svg class="aui-icon sm" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span class="pill-text" id="me-pill">退出</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Page 1: Overview -->
+  <main id="p-overview" class="page active">
+    <div class="grid-4" id="ov-stats-top"></div>
+    <div class="grid-4" id="ov-stats-bottom"></div>
+    <div class="card">
+      <div class="card-header">
+        <div class="card-title">运行状态</div>
+        <div class="header-action-wrap">
+          <button class="pill-btn accent" onclick="openInviteModal()">
+            <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span class="pill-text">生成邀请码</span>
+          </button>
+        </div>
+      </div>
+      <div class="kv-admin-grid" id="ov-runtime"></div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </main>
+
+  <!-- Page 2: Users & Permissions -->
+  <section id="p-users" class="page">
+    <div class="sticky-toolbar">
+      <div class="controls-bar">
+        <div class="search-box" style="flex:1;">
+          <svg class="aui-icon sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
+          <input type="text" id="user-search" placeholder="搜索用户名 / 展示名" oninput="renderUsersTable()">
+        </div>
+        <div class="segmented-control" id="user-filter-seg">
+          <button class="segment-btn active" onclick="setUserFilter('all', this)">全部</button>
+          <button class="segment-btn" onclick="setUserFilter('admin', this)">管理员</button>
+          <button class="segment-btn" onclick="setUserFilter('disabled', this)">已停用</button>
+        </div>
+        <button class="pill-btn accent" onclick="openInviteModal()">
+          <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span class="pill-text">邀请用户</span>
+        </button>
+      </div>
+    </div>
+    <div id="user-recover-banner"></div>
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>用户</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th class="col-right">密钥 / 会话 / 设备</th>
+              <th>最近活跃</th>
+              <th class="col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody"></tbody>
+        </table>
+      </div>
+      <div id="users-empty" class="empty-state" style="display:none;">
+        <div class="empty-state-title">暂无匹配用户</div>
+      </div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </section>
+
+  <!-- Page 3: Devices -->
+  <section id="p-devices" class="page">
+    <div class="sticky-toolbar">
+      <div class="controls-bar">
+        <div class="search-box" style="flex:1;">
+          <svg class="aui-icon sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
+          <input type="text" id="dev-search" placeholder="搜索设备名 / 平台 / 版本" oninput="renderDevicesTable()">
+        </div>
+        <div class="segmented-control" id="dev-filter-seg">
+          <button class="segment-btn active" onclick="setDevFilter('all', this)">全部</button>
+          <button class="segment-btn" onclick="setDevFilter('active', this)">在线</button>
+          <button class="segment-btn" onclick="setDevFilter('muted', this)">已静音</button>
+        </div>
+      </div>
+    </div>
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>设备</th>
+              <th>状态</th>
+              <th>版本</th>
+              <th>最近心跳</th>
+              <th>最近状态</th>
+              <th class="col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="devices-tbody"></tbody>
+        </table>
+      </div>
+      <div id="devices-empty" class="empty-state" style="display:none;">
+        <div class="empty-state-title">暂无推送设备</div>
+      </div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </section>
+
+  <!-- Page 4: Active Sessions -->
+  <section id="p-sessions" class="page">
+    <div class="card card-flush">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th>设备</th>
+              <th>来源 IP</th>
+              <th>最近活跃</th>
+              <th>到期时间</th>
+              <th class="col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody"></tbody>
+        </table>
+      </div>
+      <div id="sessions-empty" class="empty-state" style="display:none;">
+        <div class="empty-state-title">暂无活跃会话</div>
+      </div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </section>
+
+  <!-- Page 5: Invites -->
+  <section id="p-invites" class="page">
+    <div id="invite-code-banner"></div>
+    <div class="card card-flush">
+      <div class="table-toolbar">
+        <div class="table-toolbar-summary" id="invites-summary">有效邀请码</div>
+        <button class="pill-btn accent" onclick="openInviteModal()">
+          <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span class="pill-text">生成邀请码</span>
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>角色</th>
+              <th>类型</th>
+              <th>备注</th>
+              <th>过期时间</th>
+              <th class="col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="invites-tbody"></tbody>
+        </table>
+      </div>
+      <div id="invites-empty" class="empty-state" style="display:none;">
+        <div class="empty-state-title">暂无有效邀请码</div>
+        <button class="pill-btn accent" onclick="openInviteModal()">生成邀请码</button>
+      </div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </section>
+
+  <!-- Page 6: Push Keys -->
+  <section id="p-keys" class="page">
+    <div id="key-new-banner"></div>
+    <div class="card card-flush">
+      <div class="table-toolbar">
+        <div class="table-toolbar-summary" id="keys-summary">推送密钥</div>
+        <button class="pill-btn accent" onclick="openKeyModal()">
+          <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span class="pill-text">新建密钥</span>
+        </button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>名称</th>
+              <th>密钥</th>
+              <th>归属用户</th>
+              <th>频道范围</th>
+              <th>最近使用</th>
+              <th class="col-right">操作</th>
+            </tr>
+          </thead>
+          <tbody id="keys-tbody"></tbody>
+        </table>
+      </div>
+      <div id="keys-empty" class="empty-state" style="display:none;">
+        <div class="empty-state-title">暂无推送密钥</div>
+      </div>
+    </div>
+    <div class="bottom-spacer"></div>
+  </section>
+</div>
+
+<!-- Floating Glass Dock -->
+<nav class="dock" id="main-dock" aria-label="主导航" style="display:none;">
+  <button class="dock-btn active" data-page="p-overview" onclick="navTo('p-overview', '概览', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+    <span>概览</span>
+  </button>
+  <button class="dock-btn" data-page="p-users" onclick="navTo('p-users', '用户与权限', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+    <span>用户</span>
+  </button>
+  <button class="dock-btn" data-page="p-devices" onclick="navTo('p-devices', '设备', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+    <span>设备</span>
+  </button>
+  <button class="dock-btn" data-page="p-sessions" onclick="navTo('p-sessions', '活跃会话', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+    <span>会话</span>
+  </button>
+  <button class="dock-btn" data-page="p-invites" onclick="navTo('p-invites', '邀请码', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+    <span>邀请</span>
+  </button>
+  <button class="dock-btn" data-page="p-keys" onclick="navTo('p-keys', '推送密钥', this)">
+    <svg class="aui-icon" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+    <span>密钥</span>
+  </button>
+</nav>
+
+<!-- Forced Passkey Login Modal -->
+<div class="modal-overlay forced-login" id="modal-login">
+  <div class="modal-sheet auth-modal-sheet">
+    <div class="auth-brand">
+      <div class="auth-logo">
+        <svg class="aui-icon lg" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+      </div>
+      <h1 class="auth-title">{safe_title} 管理后台</h1>
+    </div>
+    <div class="segmented-control" id="auth-seg" style="width:100%;margin-bottom:18px;">
+      <button class="segment-btn active" style="flex:1;" id="atab-login" onclick="setAuthTab('login', this)">通行密钥登录</button>
+      <button class="segment-btn" style="flex:1;" id="atab-reg" onclick="setAuthTab('reg', this)">邀请码初始化</button>
+    </div>
+    <div id="apane-login">
+      <button class="pill-btn accent auth-submit" id="btn-pk-login" type="button">使用通行密钥登录</button>
+    </div>
+    <div id="apane-reg" style="display:none;">
+      <div class="form-group"><label class="form-label">邀请码</label><input class="form-control mono" id="reg-invite" placeholder="pinv_..." autocomplete="off"></div>
+      <div class="form-group"><label class="form-label">管理员用户名</label><input class="form-control" id="reg-user" placeholder="例如：admin" autocomplete="username"></div>
+      <div class="form-group"><label class="form-label">密钥备注</label><input class="form-control" id="reg-name" placeholder="例如：MacBook Safari" autocomplete="off"></div>
+      <button class="pill-btn accent auth-submit" id="btn-pk-reg" type="button">创建通行密钥并进入后台</button>
+    </div>
+    <div class="form-error" id="auth-err" style="text-align:center;margin-top:12px;"></div>
+  </div>
+</div>
+
+<!-- Modal: Create Invite -->
+<div class="modal-overlay" id="modal-invite">
+  <div class="modal-sheet">
+    <div class="sheet-grabber" aria-hidden="true"></div>
+    <div class="modal-header">
+      <h3 class="modal-title">生成邀请码</h3>
+      <button class="modal-close" data-aui-close-modal="modal-invite" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">账号角色</label>
+        <div class="segmented-control" style="width:100%;">
+          <button class="segment-btn active" style="flex:1;" onclick="setNewInviteRole('member', this)">成员</button>
+          <button class="segment-btn" style="flex:1;" onclick="setNewInviteRole('admin', this)">管理员</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">有效期</label>
+        <select class="form-control" id="m-inv-ttl">
+          <option value="900">15 分钟</option>
+          <option value="3600">1 小时</option>
+          <option value="86400">24 小时</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注</label>
+        <input class="form-control" id="m-inv-note" placeholder="可选，例如：团队成员">
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="pill-btn" data-aui-close-modal="modal-invite">取消</button>
+      <button class="pill-btn accent" onclick="submitCreateInvite()">生成</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: Create Push Key -->
+<div class="modal-overlay" id="modal-key">
+  <div class="modal-sheet">
+    <div class="sheet-grabber" aria-hidden="true"></div>
+    <div class="modal-header">
+      <h3 class="modal-title">新建推送密钥</h3>
+      <button class="modal-close" data-aui-close-modal="modal-key" aria-label="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">密钥名称</label>
+        <input class="form-control" id="m-key-name" placeholder="例如：告警推送专线">
+      </div>
+      <div class="form-group">
+        <label class="form-label">限定频道</label>
+        <input class="form-control mono" id="m-key-scope" placeholder="留空表示全部频道">
+      </div>
+      <div class="form-group">
+        <label class="form-label">归属用户</label>
+        <select class="form-control" id="m-key-uid"></select>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="pill-btn" data-aui-close-modal="modal-key">取消</button>
+      <button class="pill-btn accent" onclick="submitCreateKey()">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- Shared Frosted Context Popover Menu -->
+<div class="popover-menu" id="row-popover"></div>
+
+<script src="/admin/assets/aui.bundle.js"></script>
+<script>
+const CFG = {cfg};
+const $ = id => document.getElementById(id);
+let activePage = 'p-overview';
+let currentUser = null;
+let accessToken = sessionStorage.getItem('poster_admin_at') || '';
+let refreshToken = sessionStorage.getItem('poster_admin_rt') || '';
+let usersCache = [];
+let devicesCache = [];
+let userFilter = 'all';
+let devFilter = 'all';
+let newInviteRole = 'member';
+
+const b64ToBuf = s => {{
+  const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
+  const bin = atob(p); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}};
+const bufToB64 = buf => {{
+  const bytes = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+}};
+const timeCell = ts => ts ? formatTimeStack(ts * 1000) : '<span class="val-sub">—</span>';
+
+async function api(method, path, body, retry = true) {{
+  const headers = {{}};
+  if (accessToken) headers['Authorization'] = 'Bearer ' + accessToken;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const res = await fetch(path, {{
+    method, headers, credentials: 'same-origin',
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  }});
+  if (res.status === 401 && retry && refreshToken) {{
+    const rr = await fetch('/api/app/auth/refresh', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{refresh_token: refreshToken}}),
+    }});
+    if (rr.ok) {{
+      const rb = await rr.json();
+      accessToken = rb.access_token || '';
+      refreshToken = rb.refresh_token || '';
+      sessionStorage.setItem('poster_admin_at', accessToken);
+      sessionStorage.setItem('poster_admin_rt', refreshToken);
+      return api(method, path, body, false);
+    }}
+  }}
+  const data = await res.json().catch(() => ({{}}));
+  if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+  return data;
+}}
+
+function setAuthTab(mode, btn) {{
+  const isReg = mode === 'reg';
+  $('apane-login').style.display = isReg ? 'none' : '';
+  $('apane-reg').style.display = isReg ? '' : 'none';
+  if (btn) switchSubView('.noop', 'none', btn);
+  setAuthErr('');
+}}
+function setAuthErr(msg) {{
+  const el = $('auth-err');
+  el.textContent = msg || '';
+  el.classList.toggle('active', !!msg);
+}}
+function showLoginGate(tab) {{
+  $('app-shell').style.display = 'none';
+  $('main-dock').style.display = 'none';
+  openModal('modal-login');
+  const btn = $(tab === 'reg' ? 'atab-reg' : 'atab-login');
+  setAuthTab(tab || (CFG.hasUsers ? 'login' : 'reg'), btn);
+}}
+function enterConsole() {{
+  closeModal('modal-login');
+  $('app-shell').style.display = '';
+  $('main-dock').style.display = '';
+  $('me-pill').textContent = currentUser ? ('@' + currentUser.username) : '退出';
+  AUI.refreshSegmentedControls();
+  loadPageData(activePage);
+}}
+
+$('btn-pk-login').onclick = async () => {{
+  if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
+  $('btn-pk-login').disabled = true; setAuthErr('');
+  try {{
+    const opt = await api('POST', '/api/app/auth/passkey/login/options', {{}}, false);
+    const pub = opt.publicKey;
+    pub.challenge = b64ToBuf(pub.challenge);
+    if (pub.allowCredentials) pub.allowCredentials = pub.allowCredentials.map(c => ({{...c, id: b64ToBuf(c.id)}}));
+    const cred = await navigator.credentials.get({{publicKey: pub}});
+    const bundle = await api('POST', '/api/app/auth/passkey/login/verify', {{
+      challenge_id: opt.challenge_id,
+      device_name: 'Web 管理后台',
+      credential: {{
+        id: cred.id, rawId: bufToB64(cred.rawId), type: cred.type,
+        response: {{
+          clientDataJSON: bufToB64(cred.response.clientDataJSON),
+          authenticatorData: bufToB64(cred.response.authenticatorData),
+          signature: bufToB64(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64(cred.response.userHandle) : ''
+        }}
+      }}
+    }}, false);
+    if (bundle.user && bundle.user.role !== 'admin') throw new Error('仅管理员账号可进入后台');
+    accessToken = bundle.access_token || '';
+    refreshToken = bundle.refresh_token || '';
+    sessionStorage.setItem('poster_admin_at', accessToken);
+    sessionStorage.setItem('poster_admin_rt', refreshToken);
+    currentUser = bundle.user;
+    enterConsole();
+    showToast('已通过通行密钥登录', {{type: 'success'}});
+  }} catch (e) {{
+    setAuthErr(e.message || '认证已取消');
+  }} finally {{
+    $('btn-pk-login').disabled = false;
+  }}
+}};
+
+$('btn-pk-reg').onclick = async () => {{
+  if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
+  const invite = $('reg-invite').value.trim();
+  const username = $('reg-user').value.trim();
+  const name = $('reg-name').value.trim() || 'Web 管理后台';
+  if (!invite) return setAuthErr('请输入邀请码');
+  $('btn-pk-reg').disabled = true; setAuthErr('');
+  try {{
+    const opt = await api('POST', '/api/app/auth/passkey/register/options', {{
+      invite_code: invite, username, display_name: username
+    }}, false);
+    const pub = opt.publicKey;
+    pub.challenge = b64ToBuf(pub.challenge);
+    pub.user.id = b64ToBuf(pub.user.id);
+    if (pub.excludeCredentials) pub.excludeCredentials = pub.excludeCredentials.map(c => ({{...c, id: b64ToBuf(c.id)}}));
+    const cred = await navigator.credentials.create({{publicKey: pub}});
+    const transports = cred.response.getTransports ? cred.response.getTransports() : ['internal'];
+    const bundle = await api('POST', '/api/app/auth/passkey/register/verify', {{
+      challenge_id: opt.challenge_id, name, device_name: name,
+      credential: {{
+        id: cred.id, rawId: bufToB64(cred.rawId), type: cred.type, transports,
+        response: {{
+          clientDataJSON: bufToB64(cred.response.clientDataJSON),
+          attestationObject: bufToB64(cred.response.attestationObject)
+        }}
+      }}
+    }}, false);
+    if (bundle.user && bundle.user.role !== 'admin') throw new Error('该邀请码非管理员角色');
+    accessToken = bundle.access_token || '';
+    refreshToken = bundle.refresh_token || '';
+    sessionStorage.setItem('poster_admin_at', accessToken);
+    sessionStorage.setItem('poster_admin_rt', refreshToken);
+    currentUser = bundle.user;
+    enterConsole();
+    showToast('管理员通行密钥已创建', {{type: 'success'}});
+  }} catch (e) {{
+    setAuthErr(e.message || '注册已取消');
+  }} finally {{
+    $('btn-pk-reg').disabled = false;
+  }}
+}};
+
+async function handleLogout() {{
+  const ok = await auiConfirm('退出当前管理后台会话？', {{title: '退出登录', confirmText: '退出', cancelText: '取消', danger: true}});
+  if (!ok) return;
+  try {{ await api('POST', '/api/app/auth/logout', {{}}); }} catch (_) {{}}
+  accessToken = ''; refreshToken = ''; currentUser = null;
+  sessionStorage.removeItem('poster_admin_at');
+  sessionStorage.removeItem('poster_admin_rt');
+  showLoginGate('login');
+}}
+
+function navTo(pageId, title, btnEl) {{
+  activePage = pageId;
+  switchPage(pageId, title, btnEl);
+  loadPageData(pageId);
+}}
+function refreshActivePage() {{ loadPageData(activePage); }}
+
+async function loadPageData(pageId) {{
+  try {{
+    if (pageId === 'p-overview') await loadOverview();
+    else if (pageId === 'p-users') await loadUsers();
+    else if (pageId === 'p-devices') await loadDevices();
+    else if (pageId === 'p-sessions') await loadSessions();
+    else if (pageId === 'p-invites') await loadInvites();
+    else if (pageId === 'p-keys') await loadKeys();
+  }} catch (e) {{
+    if (e.message.includes('401') || e.message.includes('登录') || e.message.includes('管理员')) {{
+      showLoginGate('login');
+      setAuthErr(e.message);
+      return;
+    }}
+    showToast(e.message, {{type: 'danger'}});
+  }}
+}}
+
+async function loadOverview() {{
+  const data = await api('GET', '/api/admin/overview');
+  const s = data.stats;
+  $('ov-stats-top').innerHTML = `
+    <div class="card interactive" tabindex="0" onclick="navTo('p-users','用户与权限')">
+      <div class="val-sub" style="color:var(--accent);">● 活跃用户</div>
+      <div class="val-big" style="color:var(--accent);">${{s.users_active}}</div>
+      <div class="val-sub">共 ${{s.users_total}} 位 · ${{s.admins_active}} 管理员</div>
+    </div>
+    <div class="card interactive" tabindex="0" onclick="navTo('p-sessions','活跃会话')">
+      <div class="val-sub" style="color:var(--success);">● 活跃会话</div>
+      <div class="val-big" style="color:var(--success);">${{s.sessions_active}}</div>
+      <div class="val-sub">${{s.passkeys_total}} 把通行密钥</div>
+    </div>
+    <div class="card interactive" tabindex="0" onclick="navTo('p-devices','设备')">
+      <div class="val-sub" style="color:var(--purple);">● 推送设备</div>
+      <div class="val-big" style="color:var(--purple);">${{s.devices_active}}</div>
+      <div class="val-sub">${{s.keys_total}} 把发件密钥</div>
+    </div>
+    <div class="card interactive" tabindex="0" onclick="navTo('p-invites','邀请码')">
+      <div class="val-sub" style="color:var(--warning);">● 有效邀请码</div>
+      <div class="val-big" style="color:var(--warning);">${{s.invites_active}}</div>
+      <div class="val-sub">${{s.channels_total}} 个频道</div>
+    </div>`;
+  $('ov-stats-bottom').innerHTML = `
+    <div class="card"><div class="val-sub">收件箱消息</div><div class="val-big">${{s.messages_total}}</div></div>
+    <div class="card"><div class="val-sub">实时卡</div><div class="val-big">${{s.live_cards_total}}</div></div>
+    <div class="card"><div class="val-sub">认证模式</div><div class="val-big" style="font-size:20px;color:var(--accent);">${{escapeHtml(data.auth_mode)}}</div></div>
+    <div class="card"><div class="val-sub">APNs 通道</div><div class="val-big" style="font-size:20px;color:${{data.apns.configured?'var(--success)':'var(--warning)'}};">${{data.apns.configured ? data.apns.default_env : '未配置'}}</div></div>`;
+  $('ov-runtime').innerHTML = `
+    <div class="kv-panel"><div class="kv-label">Passkey RP ID</div><div class="kv-value mono">${{escapeHtml(data.rp_id)}}</div></div>
+    <div class="kv-panel"><div class="kv-label">AASA App IDs</div><div class="kv-value mono">${{data.apple_app_ids.length ? escapeHtml(data.apple_app_ids.join(', ')) : '未配置'}}</div></div>`;
+}}
+
+// --- Users ---
+async function loadUsers() {{
+  const data = await api('GET', '/api/admin/users');
+  usersCache = data.items || [];
+  renderUsersTable();
+}}
+function setUserFilter(f, btn) {{
+  userFilter = f;
+  switchSubView('.noop', 'none', btn);
+  renderUsersTable();
+}}
+function renderUsersTable() {{
+  const q = ($('user-search')?.value || '').trim().toLowerCase();
+  const list = usersCache.filter(u => {{
+    if (userFilter === 'admin' && u.role !== 'admin') return false;
+    if (userFilter === 'disabled' && u.status !== 'disabled') return false;
+    if (q && !(u.username.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q))) return false;
+    return true;
+  }});
+  $('users-empty').style.display = list.length ? 'none' : 'flex';
+  $('users-tbody').innerHTML = list.map(u => {{
+    const isSelf = currentUser && currentUser.id === u.id;
+    return `<tr>
+      <td>
+        <div style="font-weight:600;">${{escapeHtml(u.display_name)}}</div>
+        <div class="geo-subline mono">@${{escapeHtml(u.username)}}</div>
+      </td>
+      <td><span class="tag ${{u.role==='admin'?'accent':'neutral'}}">${{u.role==='admin'?'管理员':'成员'}}</span></td>
+      <td><span class="tag ${{u.status==='active'?'success':'danger'}}">${{u.status==='active'?'● 正常':'已停用'}}</span></td>
+      <td class="col-right mono tabular">${{u.passkey_count}} / ${{u.active_session_count}} / ${{u.device_count}}</td>
+      <td>${{timeCell(u.last_active_at)}}</td>
+      <td class="col-right">
+        <div class="cell-actions" style="justify-content:flex-end;">
+          <button class="action-btn" onclick="issueUserRecover(${{u.id}},'${{escapeHtml(u.username)}}')">恢复码</button>
+          <button class="icon-btn" onclick="openUserMenu(this,${{u.id}},${{isSelf}})" aria-label="更多操作">⋯</button>
+        </div>
+      </td>
+    </tr>`;
+  }}).join('');
+}}
+function openUserMenu(trigger, uid, isSelf) {{
+  const u = usersCache.find(x => x.id === uid);
+  if (!u) return;
+  const menu = $('row-popover');
+  const nextRole = u.role === 'admin' ? 'member' : 'admin';
+  const nextStatus = u.status === 'active' ? 'disabled' : 'active';
+  menu.innerHTML = `
+    <button class="popover-item" ${{isSelf?'disabled':''}} onclick="closePopovers();updateUser(${{u.id}},{{role:'${{nextRole}}'}})">${{u.role==='admin'?'降级为成员':'设为管理员'}}</button>
+    <button class="popover-item ${{nextStatus==='disabled'?'danger':''}}" ${{isSelf?'disabled':''}} onclick="closePopovers();toggleUserStatus(${{u.id}},'${{nextStatus}}')">${{u.status==='active'?'停用账号':'启用账号'}}</button>
+    <div class="popover-divider"></div>
+    <button class="popover-item danger" ${{isSelf?'disabled':''}} onclick="closePopovers();removeUser(${{u.id}},'${{escapeHtml(u.username)}}')">删除用户</button>`;
+  togglePopover(trigger, 'row-popover');
+}}
+async function updateUser(id, patch) {{
+  try {{ await api('PATCH', `/api/admin/users/${{id}}`, patch); showToast('账号已更新', {{type:'success'}}); loadUsers(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function toggleUserStatus(id, status) {{
+  if (status === 'disabled') {{
+    const ok = await auiConfirm('停用后该账号的全部设备会话会立即强制下线。', {{title:'停用账号', confirmText:'确认停用', danger:true}});
+    if (!ok) return;
+  }}
+  await updateUser(id, {{status}});
+}}
+async function issueUserRecover(id, uname) {{
+  try {{
+    const res = await api('POST', `/api/admin/users/${{id}}/recover`, {{ttl_seconds: 600}});
+    $('user-recover-banner').innerHTML = `<div class="callout accent code-callout"><span>@${{escapeHtml(uname)}} 恢复码（10 分钟）</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span></div>`;
+    showToast('恢复码已生成', {{type:'success'}});
+  }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function removeUser(id, uname) {{
+  const ok = await auiConfirm(`将永久删除 @${{uname}} 及其通行密钥与会话记录。`, {{title:'删除用户', confirmText:'删除', danger:true}});
+  if (!ok) return;
+  try {{ await api('DELETE', `/api/admin/users/${{id}}`); showToast('用户已删除', {{type:'success'}}); loadUsers(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+
+// --- Devices ---
+async function loadDevices() {{
+  const data = await api('GET', '/api/admin/devices');
+  devicesCache = data.items || [];
+  renderDevicesTable();
+}}
+function setDevFilter(f, btn) {{
+  devFilter = f;
+  switchSubView('.noop', 'none', btn);
+  renderDevicesTable();
+}}
+function renderDevicesTable() {{
+  const q = ($('dev-search')?.value || '').trim().toLowerCase();
+  const list = devicesCache.filter(d => {{
+    if (devFilter === 'active' && !d.active) return false;
+    if (devFilter === 'muted' && !d.muted) return false;
+    if (q && !(`${{d.name}} ${{d.platform}} ${{d.app_version}}`.toLowerCase().includes(q))) return false;
+    return true;
+  }});
+  $('devices-empty').style.display = list.length ? 'none' : 'flex';
+  $('devices-tbody').innerHTML = list.map(d => {{
+    const tag = !d.active ? '<span class="tag danger">离线</span>' : (d.muted ? '<span class="tag warning">已静音</span>' : '<span class="tag success">● 在线</span>');
+    const encId = encodeURIComponent(d.id);
+    return `<tr>
+      <td><div style="font-weight:600;">${{escapeHtml(d.name || '未命名设备')}}</div><div class="geo-subline">${{escapeHtml(d.platform || d.channel_type)}}</div></td>
+      <td>${{tag}}</td>
+      <td class="mono tabular">${{escapeHtml(d.app_version || '—')}}</td>
+      <td>${{timeCell(d.last_seen_at)}}</td>
+      <td class="cell-truncate" style="color:var(--danger);">${{escapeHtml(d.last_error || '')}}</td>
+      <td class="col-right">
+        <div class="cell-actions" style="justify-content:flex-end;">
+          <button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>
+          <button class="icon-btn" onclick="openDevMenu(this,'${{encId}}',${{!!d.muted}})" aria-label="更多操作">⋯</button>
+        </div>
+      </td>
+    </tr>`;
+  }}).join('');
+}}
+function openDevMenu(trigger, encId, isMuted) {{
+  const menu = $('row-popover');
+  menu.innerHTML = `
+    <button class="popover-item" onclick="closePopovers();setDevMute('${{encId}}',${{!isMuted}})">${{isMuted ? '取消静音' : '静音设备'}}</button>
+    <div class="popover-divider"></div>
+    <button class="popover-item danger" onclick="closePopovers();removeDev('${{encId}}')">移除设备</button>`;
+  togglePopover(trigger, 'row-popover');
+}}
+async function sendDevTest(encId) {{
+  try {{ await api('POST', `/api/admin/devices/${{encId}}/test`, {{}}); showToast('测试推送已发送', {{type:'success'}}); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function setDevMute(encId, muted) {{
+  try {{ await api('PATCH', `/api/admin/devices/${{encId}}`, {{muted}}); showToast(muted?'已静音':'已恢复通知', {{type:'success'}}); loadDevices(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function removeDev(encId) {{
+  const ok = await auiConfirm('移除后该设备将不再收到推送。', {{title:'移除设备', confirmText:'移除', danger:true}});
+  if (!ok) return;
+  try {{ await api('DELETE', `/api/admin/devices/${{encId}}`); showToast('设备已移除', {{type:'success'}}); loadDevices(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+
+// --- Sessions ---
+async function loadSessions() {{
+  const data = await api('GET', '/api/admin/sessions');
+  const items = data.items || [];
+  $('sessions-empty').style.display = items.length ? 'none' : 'flex';
+  $('sessions-tbody').innerHTML = items.map(s => `<tr>
+    <td><div style="font-weight:600;">${{escapeHtml(s.display_name)}}</div><div class="geo-subline mono">@${{escapeHtml(s.username)}}</div></td>
+    <td>${{escapeHtml(s.device_name || '—')}}</td>
+    <td class="mono">${{escapeHtml(s.ip || '—')}}</td>
+    <td>${{timeCell(s.last_seen_at)}}</td>
+    <td>${{timeCell(s.expires_at)}}</td>
+    <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeURIComponent(s.id)}}')">强制下线</button></td>
+  </tr>`).join('');
+}}
+async function revokeSess(encSid) {{
+  const ok = await auiConfirm('该设备将立即失去访问权限并退出登录。', {{title:'强制下线', confirmText:'下线', danger:true}});
+  if (!ok) return;
+  try {{ await api('DELETE', `/api/admin/sessions/${{encSid}}`); showToast('会话已吊销', {{type:'success'}}); loadSessions(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+
+// --- Invites ---
+async function loadInvites() {{
+  const data = await api('GET', '/api/admin/invites');
+  const items = data.items || [];
+  $('invites-summary').textContent = `${{items.length}} 条有效邀请码`;
+  $('invites-empty').style.display = items.length ? 'none' : 'flex';
+  $('invites-tbody').innerHTML = items.map(i => `<tr>
+    <td><span class="tag ${{i.role==='admin'?'accent':'neutral'}}">${{i.role==='admin'?'管理员':'成员'}}</span></td>
+    <td class="mono">${{escapeHtml(i.purpose)}}</td>
+    <td>${{escapeHtml(i.note || '—')}}</td>
+    <td>${{timeCell(i.expires_at)}}</td>
+    <td class="col-right"><button class="action-btn danger" onclick="revokeInv('${{encodeURIComponent(i.id)}}')">作废</button></td>
+  </tr>`).join('');
+}}
+function openInviteModal() {{
+  $('m-inv-note').value = '';
+  openModal('modal-invite');
+  setTimeout(() => AUI.refreshSegmentedControls(), 30);
+}}
+function setNewInviteRole(role, btn) {{
+  newInviteRole = role;
+  switchSubView('.noop', 'none', btn);
+}}
+async function submitCreateInvite() {{
+  try {{
+    const res = await api('POST', '/api/admin/invites', {{
+      role: newInviteRole,
+      ttl_seconds: parseInt($('m-inv-ttl').value, 10) || 900,
+      note: $('m-inv-note').value.trim(),
+    }});
+    closeModal('modal-invite');
+    navTo('p-invites', '邀请码');
+    $('invite-code-banner').innerHTML = `<div class="callout accent code-callout"><span>新邀请码</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span></div>`;
+    showToast('邀请码已生成', {{type:'success'}});
+  }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function revokeInv(encId) {{
+  try {{ await api('DELETE', `/api/admin/invites/${{encId}}`); showToast('已作废', {{type:'success'}}); loadInvites(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+
+// --- Push Keys ---
+async function loadKeys() {{
+  const [kData, uData] = await Promise.all([api('GET', '/api/admin/keys'), api('GET', '/api/admin/users')]);
+  usersCache = uData.items || [];
+  const items = kData.items || [];
+  const uMap = Object.fromEntries(usersCache.map(u => [u.id, '@' + u.username]));
+  $('keys-summary').textContent = `${{items.length}} 把推送密钥`;
+  $('keys-empty').style.display = items.length ? 'none' : 'flex';
+  $('keys-tbody').innerHTML = items.map(k => {{
+    const mask = k.token.length > 14 ? (k.token.slice(0, 10) + '…' + k.token.slice(-4)) : k.token;
+    return `<tr>
+      <td style="font-weight:600;">${{escapeHtml(k.name)}}</td>
+      <td><span class="copy-chip mono" data-aui-copy="${{escapeHtml(k.token)}}">${{escapeHtml(mask)}}</span></td>
+      <td class="mono">${{escapeHtml(uMap[k.user_id] || '—')}}</td>
+      <td class="mono">${{escapeHtml(k.channel_scope || '全部频道')}}</td>
+      <td>${{timeCell(k.last_used_at)}}</td>
+      <td class="col-right"><button class="action-btn danger" onclick="removeKey(${{k.id}})">删除</button></td>
+    </tr>`;
+  }}).join('');
+}}
+async function openKeyModal() {{
+  if (!usersCache.length) {{
+    try {{ usersCache = (await api('GET', '/api/admin/users')).items || []; }} catch (_) {{}}
+  }}
+  $('m-key-name').value = '';
+  $('m-key-scope').value = '';
+  $('m-key-uid').innerHTML = '<option value="0">未绑定用户</option>' + usersCache.map(u => `<option value="${{u.id}}">${{escapeHtml(u.display_name)}} (@${{escapeHtml(u.username)}})</option>`).join('');
+  openModal('modal-key');
+}}
+async function submitCreateKey() {{
+  try {{
+    const res = await api('POST', '/api/admin/keys', {{
+      name: $('m-key-name').value.trim() || '新密钥',
+      channel_scope: $('m-key-scope').value.trim(),
+      user_id: parseInt($('m-key-uid').value, 10) || 0,
+    }});
+    closeModal('modal-key');
+    await loadKeys();
+    if (res.token) {{
+      $('key-new-banner').innerHTML = `<div class="callout success code-callout"><span>新推送密钥</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.token)}}">${{escapeHtml(res.token)}}</span></div>`;
+    }}
+    showToast('推送密钥已创建', {{type:'success'}});
+  }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+async function removeKey(id) {{
+  const ok = await auiConfirm('删除后使用该密钥的推送将返回 401。', {{title:'删除推送密钥', confirmText:'删除', danger:true}});
+  if (!ok) return;
+  try {{ await api('DELETE', `/api/admin/keys/${{id}}`); showToast('密钥已删除', {{type:'success'}}); loadKeys(); }}
+  catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
+
+AUI.registerCommands([
+  {{ label: '生成邀请码', hint: '邀请', action: () => openInviteModal() }},
+  {{ label: '新建推送密钥', hint: '密钥', action: () => openKeyModal() }},
+  {{ label: '刷新当前页面', hint: '数据', action: () => refreshActivePage() }},
+  {{ label: '退出管理后台', hint: '会话', action: () => handleLogout() }},
+]);
+
+(async function boot() {{
+  try {{
+    const st = await api('GET', '/api/app/auth/status');
+    if (st.authenticated && st.user && st.user.role === 'admin') {{
+      currentUser = st.user;
+      enterConsole();
+      return;
+    }}
+    if (st.authenticated && !st.user) {{
+      try {{
+        await api('GET', '/api/admin/overview');
+        currentUser = null;
+        enterConsole();
+        return;
+      }} catch (_) {{}}
+    }}
+  }} catch (_) {{}}
+  showLoginGate(CFG.hasUsers ? 'login' : 'reg');
+}})();
+</script>
+</body>
+</html>"""

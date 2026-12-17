@@ -25,6 +25,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from .admin_ui import render_admin_console
 from .auth import SessionPrincipal
 from .db import PosterDB
 from .service import PosterService
@@ -595,6 +596,48 @@ class PosterHandler(BaseHTTPRequestHandler):
             return None
         return principal
 
+    _ADMIN_ASSETS = {
+        "/admin/assets/aui.bundle.css": ("aui.bundle.css", "text/css; charset=utf-8"),
+        "/admin/assets/aui.bundle.js": ("aui.bundle.js", "application/javascript; charset=utf-8"),
+    }
+
+    def _serve_admin_asset(self, path: str) -> bool:
+        entry = self._ADMIN_ASSETS.get(path)
+        if not entry:
+            return False
+        fname, ctype = entry
+        fpath = Path(__file__).resolve().parent / "assets" / fname
+        if not fpath.is_file():
+            self._respond_json(404, {"error": "not_found"})
+            return True
+        raw = fpath.read_bytes()
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        if self.headers.get("If-None-Match", "").strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self._send_connection_headers()
+            self.end_headers()
+            return True
+        accept_enc = self.headers.get("Accept-Encoding", "").lower()
+        body = raw
+        use_gzip = "gzip" in accept_enc and len(raw) > 1024
+        if use_gzip:
+            body = gzip.compress(raw, compresslevel=6)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_connection_headers()
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def _respond_html(self, status: int, html_text: str) -> None:
         raw = html_text.encode("utf-8")
         self.send_response(status)
@@ -649,6 +692,27 @@ class PosterHandler(BaseHTTPRequestHandler):
         with self.svc.db.tx(write=True) as conn:
             conn.execute("UPDATE push_keys SET device_secret_hash=? WHERE id=?", (digest, int(key_id)))
         return secret
+
+    def _require_admin_actor(self) -> tuple[bool, int | None]:
+        """严格校验管理后台身份：仅 Passkey admin 用户或非 passkey_only 下的旧管理员放行。"""
+        principal = self._session_principal()
+        if principal is not None:
+            if principal.is_admin:
+                return True, principal.user_id
+            self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+            return False, None
+        if not self._is_passkey_only_mode() and self._admin_identity():
+            return True, None
+        self._respond_json(401, {"error": "unauthorized", "message": "请使用管理员通行密钥登录"})
+        return False, None
+
+    def _passkey_session_cookie_header(self, access_token: str) -> dict[str, str]:
+        secure_flag = "; Secure" if self._is_https_request() else ""
+        cookie = (
+            f"poster_session={access_token}; "
+            f"Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=1800"
+        )
+        return {"Set-Cookie": cookie}
 
     def _is_passkey_only_mode(self) -> bool:
         return getattr(self.server, "auth_mode", "") == "passkey_only"
@@ -1476,6 +1540,57 @@ class PosterHandler(BaseHTTPRequestHandler):
         if self._handle_shorthand_push(path, parsed.query, allow_body=False):
             return
 
+        if self._serve_admin_asset(path):
+            return
+
+        if path in ("/admin", "/admin/"):
+            html_page = render_admin_console(
+                rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
+                version=__version__,
+                has_users=self.svc.auth.user_count() > 0,
+            )
+            self._respond_html(200, html_page)
+            return
+
+        if path.startswith("/api/admin/"):
+            ok_adm, _actor_uid = self._require_admin_actor()
+            if not ok_adm:
+                return
+            if path == "/api/admin/overview":
+                apns_st = self.svc.apns_status()
+                has_users = self.svc.auth.user_count() > 0
+                passkey_only = self._is_passkey_only_mode() or has_users
+                self._respond_json(
+                    200,
+                    {
+                        "version": __version__,
+                        "auth_mode": "passkey_only" if passkey_only else "legacy",
+                        "rp_id": self._effective_rp_id(),
+                        "apple_app_ids": list(getattr(self.server, "apple_app_ids", [])),
+                        "apns": apns_st,
+                        "stats": self.svc.auth.admin_overview(),
+                    },
+                )
+                return
+            if path == "/api/admin/users":
+                self._respond_json(200, {"items": self.svc.auth.list_users_with_stats()})
+                return
+            if path == "/api/admin/devices":
+                self._respond_json(200, {"items": self.svc.list_devices()})
+                return
+            if path == "/api/admin/sessions":
+                self._respond_json(200, {"items": self.svc.auth.list_all_sessions()})
+                return
+            if path == "/api/admin/invites":
+                self._respond_json(200, {"items": self.svc.auth.list_active_invites()})
+                return
+            if path == "/api/admin/keys":
+                keys = [self._public_push_key(k) for k in self.svc.list_push_keys()]
+                self._respond_json(200, {"items": keys})
+                return
+            self._respond_json(404, {"error": "not_found"})
+            return
+
         if path == "/.well-known/apple-app-site-association":
             apps = list(getattr(self.server, "apple_app_ids", []))
             self._respond_json(200, {"webcredentials": {"apps": apps}})
@@ -1799,6 +1914,65 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path.startswith("/api/admin/"):
+            ok_adm, actor_uid = self._require_admin_actor()
+            if not ok_adm:
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            m_rec = re.fullmatch(r"/api/admin/users/([0-9]+)/recover", path)
+            if m_rec:
+                target = self.svc.auth.get_user(int(m_rec.group(1)))
+                if not target:
+                    self._respond_json(404, {"error": "not_found", "message": "用户不存在"})
+                    return
+                try:
+                    inv = self.svc.auth.create_invite(
+                        purpose="recover_user",
+                        role=target["role"],
+                        target_user_id=target["id"],
+                        ttl_seconds=int(body.get("ttl_seconds") or 600),
+                        note=f"Admin recover {target['username']}",
+                        created_by_user_id=actor_uid,
+                    )
+                    self._respond_json(200, inv)
+                except (ValueError, TypeError) as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            m_dtest = re.fullmatch(r"/api/admin/devices/([^/]+)/test", path)
+            if m_dtest:
+                self._respond_json(200, self.svc.send_device_test(unquote(m_dtest.group(1)), owner_key_id=None))
+                return
+            if path == "/api/admin/invites":
+                try:
+                    inv = self.svc.auth.create_invite(
+                        purpose=str(body.get("purpose") or "invite_member").strip(),
+                        role=str(body.get("role") or "member").strip(),
+                        ttl_seconds=int(body.get("ttl_seconds") or 900),
+                        note=str(body.get("note") or ""),
+                        created_by_user_id=actor_uid,
+                    )
+                    self._respond_json(200, inv)
+                except (ValueError, TypeError) as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            if path == "/api/admin/keys":
+                rec = self.svc.create_push_key(
+                    str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
+                )
+                target_uid = int(body.get("user_id") or 0)
+                if target_uid > 0:
+                    self.svc.auth.assign_push_key_to_user(int(rec["id"]), target_uid)
+                out = self._public_push_key(rec)
+                out["device_secret"] = self._generate_device_secret(int(rec["id"]))
+                self._respond_json(200, out)
+                return
+            self._respond_json(404, {"error": "not_found"})
+            return
+
         if path == "/api/app/auth/passkey/bind-ticket":
             principal = self._require_user_principal()
             if principal is None:
@@ -1867,7 +2041,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     )
                     self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
                 else:
-                    self._respond_json(200, bundle)
+                    self._respond_json(
+                        200,
+                        bundle,
+                        extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                    )
             except (ValueError, WebAuthnError) as exc:
                 limiter.record(ip)
                 self._respond_json(400, {"error": "passkey_verify_failed", "message": str(exc)})
@@ -1917,7 +2095,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     )
                     self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
                 else:
-                    self._respond_json(200, bundle)
+                    self._respond_json(
+                        200,
+                        bundle,
+                        extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                    )
             except (ValueError, WebAuthnError) as exc:
                 limiter.record(ip)
                 self._respond_json(401, {"error": "passkey_login_failed", "message": str(exc)})
@@ -2376,6 +2558,42 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path.startswith("/api/admin/"):
+            ok_adm, actor_uid = self._require_admin_actor()
+            if not ok_adm:
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
+            if m_u:
+                try:
+                    updated = self.svc.auth.update_user(
+                        int(m_u.group(1)),
+                        role=body.get("role") if "role" in body else None,
+                        status=body.get("status") if "status" in body else None,
+                        display_name=body.get("display_name") if "display_name" in body else None,
+                        actor_user_id=actor_uid,
+                    )
+                    if updated is None:
+                        self._respond_json(404, {"error": "not_found", "message": "用户不存在"})
+                        return
+                    self._respond_json(200, {"ok": True, "user": updated})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            m_dev = re.fullmatch(r"/api/admin/devices/([^/]+)", path)
+            if m_dev:
+                try:
+                    self._respond_json(200, self.svc.update_device(unquote(m_dev.group(1)), body, owner_key_id=None))
+                except KeyError as exc:
+                    self._respond_json(404, {"error": "not_found", "message": str(exc)})
+                return
+            self._respond_json(404, {"error": "not_found"})
+            return
+
         if path == "/api/app/preferences":
             principal = self._require_user_principal()
             if principal is None:
@@ -2431,6 +2649,44 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
+            return
+
+        if path.startswith("/api/admin/"):
+            ok_adm, actor_uid = self._require_admin_actor()
+            if not ok_adm:
+                return
+            m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
+            if m_u:
+                try:
+                    deleted = self.svc.auth.delete_user(int(m_u.group(1)), actor_user_id=actor_uid)
+                    self._respond_json(200 if deleted else 404, {"ok": deleted})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            m_sess = re.fullmatch(r"/api/admin/sessions/([^/]+)", path)
+            if m_sess:
+                ok = self.svc.auth.admin_revoke_session(unquote(m_sess.group(1)))
+                self._respond_json(200 if ok else 404, {"ok": ok})
+                return
+            m_dev = re.fullmatch(r"/api/admin/devices/([^/]+)", path)
+            if m_dev:
+                deleted = self.svc.delete_device(unquote(m_dev.group(1)), owner_key_id=None)
+                self._respond_json(200 if deleted else 404, {"ok": deleted})
+                return
+            m_inv = re.fullmatch(r"/api/admin/invites/([^/]+)", path)
+            if m_inv:
+                ok = self.svc.auth.revoke_invite(unquote(m_inv.group(1)))
+                self._respond_json(200 if ok else 404, {"ok": ok})
+                return
+            m_key = re.fullmatch(r"/api/admin/keys/([0-9]+)", path)
+            if m_key:
+                try:
+                    deleted = self.svc.delete_push_key(int(m_key.group(1)))
+                    self._respond_json(200 if deleted else 404, {"ok": deleted})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            self._respond_json(404, {"error": "not_found"})
             return
 
         m_pk_del = re.fullmatch(r"/api/app/auth/passkeys/([^/]+)", path)

@@ -441,52 +441,47 @@ def render_passkey_auth_page(
         ensure_ascii=False,
     )
     title = html.escape(rp_name or "Poster")
-    return f"""<!doctype html>
-<html lang="zh-CN">
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="auto">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{title} · 通行密钥</title>
+<meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<script>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
+<link rel="stylesheet" href="/admin/assets/aui.bundle.css">
 <style>
-:root{{color-scheme:light dark;--bg:#f5f5f7;--card:#ffffff;--fg:#111827;--muted:#6b7280;--accent:#007aff;--border:rgba(60,60,67,.14);--danger:#ff3b30}}
-@media(prefers-color-scheme:dark){{:root{{--bg:#000000;--card:#1c1c1e;--fg:#f5f5f7;--muted:#9ca3af;--accent:#0a84ff;--border:rgba(255,255,255,.12)}}}}
-*{{box-sizing:border-box;-webkit-tap-highlight-color:transparent}}
-body{{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif}}
-.card{{width:100%;max-width:400px;background:var(--card);border:1px solid var(--border);border-radius:24px;padding:28px 24px;box-shadow:0 12px 40px rgba(0,0,0,.08)}}
-.logo{{width:52px;height:52px;border-radius:14px;background:rgba(0,122,255,.12);color:var(--accent);display:flex;align-items:center;justify-content:center;font-size:26px;margin:0 auto 16px}}
-h1{{margin:0 0 6px;font-size:22px;font-weight:700;text-align:center}}
-.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(128,128,128,.12);padding:4px;border-radius:12px;margin:18px 0 20px}}
-.tab{{border:0;background:transparent;color:var(--muted);font-size:14px;font-weight:600;padding:8px;border-radius:9px;cursor:pointer}}
-.tab.active{{background:var(--card);color:var(--fg);box-shadow:0 1px 4px rgba(0,0,0,.1)}}
-.field{{margin-bottom:12px}}
-input{{width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--border);background:transparent;color:var(--fg);font-size:15px;outline:none}}
-input:focus{{border-color:var(--accent)}}
-button.primary{{width:100%;margin-top:8px;padding:14px;border:0;border-radius:14px;background:var(--accent);color:#fff;font-size:16px;font-weight:600;cursor:pointer}}
-button.primary:disabled{{opacity:.5}}
-.msg{{margin-top:14px;font-size:13px;text-align:center;color:var(--muted);min-height:18px;word-break:break-word}}
-.msg.err{{color:var(--danger)}}
-.hidden{{display:none}}
+body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px}}
+.pk-card{{width:100%;max-width:400px;background:var(--modal-bg);backdrop-filter:var(--glass-thick);-webkit-backdrop-filter:var(--glass-thick);border:1px solid var(--border);border-radius:22px;padding:28px 24px;box-shadow:var(--shadow-modal),var(--glass-rim)}}
+.pk-logo{{width:52px;height:52px;border-radius:16px;background:var(--accent-soft);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}}
+.pk-title{{margin:0 0 18px;font-size:21px;font-weight:700;text-align:center;letter-spacing:-0.02em}}
+.pk-btn{{width:100%;justify-content:center;padding:12px 16px;font-size:15px;border-radius:12px;margin-top:6px}}
+.pk-msg{{margin-top:14px;font-size:13px;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
+.pk-msg.err{{color:var(--danger)}}
+.hidden{{display:none!important}}
 </style>
 </head>
 <body>
-<div class="card">
-  <div class="logo">🔑</div>
-  <h1>{title}</h1>
-  <div id="tabs-bar" class="tabs">
-    <button id="tab-login" class="tab" type="button">通行密钥登录</button>
-    <button id="tab-reg" class="tab" type="button">邀请码注册</button>
+<div class="pk-card">
+  <div class="pk-logo"><svg class="aui-icon lg" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
+  <h1 class="pk-title">{title}</h1>
+  <div id="tabs-bar" class="segmented-control" style="width:100%;margin-bottom:18px;">
+    <button id="tab-login" class="segment-btn active" style="flex:1;" type="button">通行密钥登录</button>
+    <button id="tab-reg" class="segment-btn" style="flex:1;" type="button">邀请码注册</button>
   </div>
   <div id="pane-login">
-    <button id="btn-login" class="primary" type="button">使用面容 / 触控 ID 登录</button>
+    <button id="btn-login" class="pill-btn accent pk-btn" type="button">使用面容 / 触控 ID 登录</button>
   </div>
   <div id="pane-reg" class="hidden">
-    <div id="field-invite" class="field"><input id="inp-invite" placeholder="邀请码（pinv_...）" autocomplete="off"></div>
-    <div id="field-user" class="field"><input id="inp-user" placeholder="用户名（如 alice）" autocomplete="username"></div>
-    <div class="field"><input id="inp-name" placeholder="设备/密钥名称（可选）" autocomplete="off"></div>
-    <button id="btn-reg" class="primary" type="button">创建通行密钥并登录</button>
+    <div id="field-invite" class="form-group"><label class="form-label">邀请码</label><input id="inp-invite" class="form-control mono" placeholder="pinv_..." autocomplete="off"></div>
+    <div id="field-user" class="form-group"><label class="form-label">用户名</label><input id="inp-user" class="form-control" placeholder="例如：alice" autocomplete="username"></div>
+    <div class="form-group"><label class="form-label">密钥名称</label><input id="inp-name" class="form-control" placeholder="可选，例如：iCloud 钥匙串" autocomplete="off"></div>
+    <button id="btn-reg" class="pill-btn accent pk-btn" type="button">创建通行密钥并登录</button>
   </div>
-  <div id="status" class="msg"></div>
+  <div id="status" class="pk-msg"></div>
 </div>
+<script src="/admin/assets/aui.bundle.js"></script>
 <script>
 const CFG = {cfg};
 const $ = id => document.getElementById(id);
@@ -502,7 +497,7 @@ const bufToB64 = buf => {{
   return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 }};
 const setStatus = (t, isErr) => {{
-  const el = $('status'); el.textContent = t || ''; el.className = isErr ? 'msg err' : 'msg';
+  const el = $('status'); el.textContent = t || ''; el.className = isErr ? 'pk-msg err' : 'pk-msg';
 }};
 function setTab(mode) {{
   const isAdd = mode === 'add';
@@ -511,8 +506,9 @@ function setTab(mode) {{
   $('field-invite').classList.toggle('hidden', isAdd);
   $('field-user').classList.toggle('hidden', isAdd);
   $('btn-reg').textContent = isAdd ? '绑定新的通行密钥' : '创建通行密钥并登录';
-  $('tab-login').classList.toggle('active', !isReg);
-  $('tab-reg').classList.toggle('active', isReg);
+  if (!isAdd && window.switchSubView) {{
+    switchSubView('.noop', 'none', $(isReg ? 'tab-reg' : 'tab-login'));
+  }}
   $('pane-login').classList.toggle('hidden', isReg);
   $('pane-reg').classList.toggle('hidden', !isReg);
   setStatus('');
