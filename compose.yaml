@@ -15,6 +15,13 @@ services:
       POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-mailto:noreply@poster.app}"
       POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:-}"
       POSTER_ALLOW_PUBLIC: "${POSTER_ALLOW_PUBLIC:-}"
+      # 认证模式：留空为兼容模式；设为 passkey_only 启用纯无密码 Passkey 认证。
+      POSTER_AUTH_MODE: "${POSTER_AUTH_MODE:-}"
+      # WebAuthn / Passkey Relying Party 配置（留空时从 Host / X-Forwarded-Host 自动推导）。
+      POSTER_PASSKEY_RP_ID: "${POSTER_PASSKEY_RP_ID:-}"
+      POSTER_PASSKEY_RP_NAME: "${POSTER_PASSKEY_RP_NAME:-Poster}"
+      # Apple Associated Domains (AASA) 应用标识列表，逗号分隔，例如 TEAMID.com.example.poster。
+      POSTER_APPLE_APP_IDS: "${POSTER_APPLE_APP_IDS:-}"
       # 开启后，已设置 POSTER_ADMIN_PASSWORD 时全新 /api/v1/register 需携带管理密码。
       POSTER_REQUIRE_PASSWORD_FOR_REGISTER: "${POSTER_REQUIRE_PASSWORD_FOR_REGISTER:-0}"
       # 单个有效密钥的推送频控上限（次/60s，默认 240）。
