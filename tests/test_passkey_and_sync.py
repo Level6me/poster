@@ -347,18 +347,28 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         )
         self.assertEqual(st, 200, hist_res)
 
-        # 3. Mark message read on iPhone -> triggers silent APNs badge sync ONLY to iPad!
+        # 3. Mark message read on iPhone -> triggers trailing-coalesced silent APNs badge sync ONLY to iPad!
         self.apns_calls.clear()
         st, mut = self._req("POST", f"/api/app/messages/{msg_id}/read", {}, headers=hdr_iphone)
         self.assertEqual(st, 200, mut)
-        # Wait briefly for thread pool silent badge dispatch
-        time.sleep(0.15)
+        # Wait for 0.35s trailing coalescing timer
+        time.sleep(0.55)
         self.assertEqual(len(self.apns_calls), 1)
         self.assertEqual(self.apns_calls[0]["token"], "b" * 64)
         self.assertEqual(self.apns_calls[0]["kwargs"]["push_type"], "background")
         self.assertEqual(self.apns_calls[0]["payload"]["aps"]["badge"], 0)
+        self.assertTrue(self.apns_calls[0]["payload"]["poster"]["sync_badge"])
 
-        # 4. iPad calls /api/app/sync/delta?since=base_seq and receives preference + message + history + read deltas!
+        # 4. Channel upsert appears in Passkey user's /api/app/sync/delta
+        st, _ = self._req(
+            "POST",
+            "/api/app/channels",
+            {"id": "devops", "name": "运维告警", "icon": "🛠️"},
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200)
+
+        # iPad calls /api/app/sync/delta?since=base_seq and receives preference + message + history + channel deltas!
         st, delta = self._req("GET", f"/api/app/sync/delta?since={base_seq}", headers=hdr_iphone)
         self.assertEqual(st, 200, delta)
         self.assertFalse(delta["reset_required"])
@@ -366,12 +376,95 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertIn("preference", entity_types)
         self.assertIn("message", entity_types)
         self.assertIn("view_history", entity_types)
+        self.assertIn("channel", entity_types)
 
-        # History GET reflects synced entry
+        # History GET reflects synced entry, and deleting message cascades view_history cleanup!
         st, hist_list = self._req("GET", "/api/app/history", headers=hdr_iphone)
         self.assertEqual(st, 200)
         self.assertEqual(len(hist_list["items"]), 1)
-        self.assertEqual(hist_list["items"][0]["id"], f"msg:{msg_id}")
+        st, del_res = self._req("DELETE", f"/api/app/messages/{msg_id}", headers=hdr_iphone)
+        self.assertEqual(st, 200, del_res)
+        st, hist_after = self._req("GET", "/api/app/history", headers=hdr_iphone)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(hist_after["items"]), 0)
+
+    def test_bind_ticket_passkey_only_enforcement_and_trailing_badge_coalesce(self) -> None:
+        self.server.auth_mode = "passkey_only"
+        self.server.admin_password = "legacy-should-be-blocked"
+        bundle, _, _ = self._register_admin_with_passkey("carol")
+        hdr = {
+            "Authorization": f"Bearer {bundle['access_token']}",
+            "X-Poster-Device-Id": "dev-iphone",
+        }
+
+        # passkey_only blocks password login and anonymous /api/v1/register
+        st_pwd, _ = self._req("POST", "/api/app/auth/login", {"password": "legacy-should-be-blocked"})
+        self.assertEqual(st_pwd, 403)
+        st_anon, _ = self._req("POST", "/api/v1/register", {"name": "rogue"})
+        self.assertEqual(st_anon, 403)
+
+        # Authenticated Passkey user CAN bind second device's APNs token via /api/v1/register without device_secret
+        st_bind, bind_res = self._req(
+            "POST",
+            "/api/v1/register",
+            {
+                "key": bundle["push_key"],
+                "name": "Carol iPad",
+                "apns_token": "c" * 64,
+                "device_id": "dev-ipad-carol",
+            },
+            headers=hdr,
+        )
+        self.assertEqual(st_bind, 200, bind_res)
+        self.assertIsNotNone(bind_res.get("device"))
+
+        # Logged-in user creates bind_ticket and binds 2nd Passkey without any invite code!
+        st_tk, tk_res = self._req("POST", "/api/app/auth/passkey/bind-ticket", {}, headers=hdr)
+        self.assertEqual(st_tk, 200, tk_res)
+        self.assertTrue(tk_res["ticket"].startswith("pbt_"))
+
+        # /auth/passkey?mode=add&ticket=... renders add-passkey ceremony page
+        st_pg, pg = self._req("GET", f"/auth/passkey?mode=add&ticket={tk_res['ticket']}")
+        self.assertEqual(st_pg, 200)
+        self.assertIn("bindTicket", pg["_raw"])
+
+        st_opt, opt2 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"bind_ticket": tk_res["ticket"]},
+        )
+        self.assertEqual(st_opt, 200, opt2)
+        _, cose2 = _make_es256_keypair()
+        cred2 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt2["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose2,
+        )
+        st_v2, v2 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt2["challenge_id"], "name": "Carol Mac", "credential": cred2},
+        )
+        self.assertEqual(st_v2, 200, v2)
+        st_pks, pks = self._req("GET", "/api/app/auth/passkeys", headers=hdr)
+        self.assertEqual(st_pks, 200)
+        self.assertEqual(len(pks["items"]), 2)
+
+        # Trailing coalescing badge sync: burst 3 reads -> sends 1 APNs push with final badge=0!
+        owner_id = self.svc.verify_push_key(bundle["push_key"])["id"]
+        ids = []
+        for i in range(3):
+            r = self.svc.push({"title": f"M{i}", "body": "b", "notify": False}, owner_key_id=owner_id)
+            ids.append(r["message"]["id"])
+        self.apns_calls.clear()
+        for mid in ids:
+            st_r, _ = self._req("POST", f"/api/app/messages/{mid}/read", {}, headers=hdr)
+            self.assertEqual(st_r, 200)
+        time.sleep(0.55)
+        self.assertEqual(len(self.apns_calls), 1)
+        self.assertEqual(self.apns_calls[0]["payload"]["aps"]["badge"], 0)
 
 
 if __name__ == "__main__":
