@@ -447,16 +447,19 @@ def render_passkey_auth_page(
 <html lang="zh-CN" data-theme="auto">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,minimum-scale=1.0,user-scalable=no,viewport-fit=cover">
 <title>{title} · 通行密钥</title>
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <script>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
 <link rel="stylesheet" href="/admin/assets/aui.bundle.css">
 <style>
-body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px}}
-.pk-card{{width:100%;max-width:400px;background:var(--modal-bg);backdrop-filter:var(--glass-thick);-webkit-backdrop-filter:var(--glass-thick);border:1px solid var(--border);border-radius:22px;padding:28px 24px;box-shadow:var(--shadow-modal),var(--glass-rim)}}
-.pk-logo{{width:52px;height:52px;border-radius:16px;background:var(--accent-soft);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}}
+html,body{{touch-action:manipulation;-webkit-text-size-adjust:100%;text-size-adjust:100%;overscroll-behavior-x:none}}
+button,a,input,select,textarea,label{{touch-action:manipulation}}
+@media (max-width:768px),(pointer:coarse){{input,select,textarea,.form-control{{font-size:16px!important}}}}
+body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:max(24px,env(safe-area-inset-top,24px)) 20px max(24px,env(safe-area-inset-bottom,24px))}}
+.pk-card{{width:100%;max-width:400px;background:var(--modal-bg);backdrop-filter:var(--glass-thick);-webkit-backdrop-filter:var(--glass-thick);border:1px solid var(--border);border-radius:22px;padding:28px 24px;box-shadow:var(--shadow-lg),var(--glass-rim)}}
+.pk-logo{{width:52px;height:52px;border-radius:16px;background:var(--accent-bg);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}}
 .pk-title{{margin:0 0 18px;font-size:21px;font-weight:700;text-align:center;letter-spacing:-0.02em}}
 .pk-btn{{width:100%;justify-content:center;padding:12px 16px;font-size:15px;border-radius:12px;margin-top:6px}}
 .pk-msg{{margin-top:14px;font-size:13px;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
@@ -491,6 +494,22 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
 const CFG = {cfg};
 const $ = id => document.getElementById(id);
 let showOptionalInvite = !!CFG.inviteCode;
+(function lockMobileZoom() {{
+  const block = e => {{ e.preventDefault(); }};
+  document.addEventListener('gesturestart', block, {{ passive: false }});
+  document.addEventListener('gesturechange', block, {{ passive: false }});
+  document.addEventListener('gestureend', block, {{ passive: false }});
+  document.addEventListener('touchstart', e => {{ if (e.touches && e.touches.length > 1) e.preventDefault(); }}, {{ passive: false }});
+  document.addEventListener('touchmove', e => {{ if (e.touches && e.touches.length > 1) e.preventDefault(); }}, {{ passive: false }});
+  let lastTapAt = 0;
+  document.addEventListener('touchend', e => {{
+    const now = Date.now();
+    if (now - lastTapAt <= 300 && !(e.target && e.target.closest && e.target.closest('button,a,input,select,textarea,label'))) {{
+      e.preventDefault();
+    }}
+    lastTapAt = now;
+  }}, {{ passive: false }});
+}})();
 const b64ToBuf = s => {{
   const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
   const bin = atob(p); const out = new Uint8Array(bin.length);
@@ -532,6 +551,11 @@ $('tab-reg').onclick = () => setTab('register');
 $('btn-toggle-invite').onclick = () => {{ showOptionalInvite = true; setTab('register'); $('inp-invite').focus(); }};
 if (CFG.inviteCode) $('inp-invite').value = CFG.inviteCode;
 setTab(CFG.mode);
+requestAnimationFrame(() => {{ if (window.AUI) AUI.refreshSegmentedControls(); }});
+['inp-invite', 'inp-user', 'inp-name'].forEach(id => {{
+  const el = $(id);
+  if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') $('btn-reg').click(); }});
+}});
 
 function finishRedirect(data) {{
   if (data.auth_code && CFG.redirectUri) {{

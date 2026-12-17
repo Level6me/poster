@@ -26,40 +26,88 @@ def render_admin_console(
 <html lang="zh-CN" data-theme="auto" data-aui-hash>
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>{safe_title} · 管理后台</title>
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <script>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
 <link rel="stylesheet" href="/admin/assets/aui.bundle.css">
 <style>
-.auth-modal-sheet {{ max-width: 410px; padding: 26px 24px 24px; }}
+html, body {{
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  overscroll-behavior-x: none;
+}}
+button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wrap {{
+  touch-action: manipulation;
+}}
+@media (max-width: 768px), (pointer: coarse) {{
+  input, select, textarea, .form-control, .search-box input, .cmd-input-wrap input {{
+    font-size: 16px !important;
+  }}
+}}
+#modal-login {{
+  align-items: center !important;
+  justify-content: center !important;
+  padding: max(20px, env(safe-area-inset-top, 20px)) 16px max(20px, env(safe-area-inset-bottom, 20px)) !important;
+  overflow-y: auto;
+}}
+#modal-login .auth-modal-sheet {{
+  max-width: 410px !important;
+  width: 100% !important;
+  border-radius: 22px !important;
+  border-bottom: 1px solid var(--border) !important;
+  padding: 26px 22px 24px !important;
+  animation: auiSheetIn 0.24s var(--ease-spring) !important;
+}}
+#modal-login .sheet-grabber {{ display: none !important; }}
 .auth-brand {{ display: flex; flex-direction: column; align-items: center; gap: 10px; margin-bottom: 18px; }}
 .auth-logo {{
   width: 52px; height: 52px; border-radius: 16px;
-  background: var(--accent-soft); color: var(--accent);
+  background: var(--accent-bg); color: var(--accent);
   display: inline-flex; align-items: center; justify-content: center;
 }}
 .auth-title {{ margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }}
-.auth-submit {{ width: 100%; justify-content: center; padding: 12px 16px; font-size: 14.5px; border-radius: 12px; }}
+.auth-submit {{ width: 100%; justify-content: center; padding: 12px 16px; font-size: 15px; border-radius: 12px; }}
 .code-callout {{
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
   flex-wrap: wrap; margin-bottom: 14px;
 }}
+.code-callout-right {{ display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
 .kv-admin-grid {{
   display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;
 }}
+.kv-admin-grid .kv-panel {{ margin-bottom: 0; }}
 .switch-row {{
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 12px 14px; border-radius: 12px; background: var(--surface-alt);
+  padding: 14px 16px; border-radius: 14px; background: var(--card-sec);
   border: 1px solid var(--border);
 }}
-.switch-row-title {{ font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; }}
+.switch-row-title {{ font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }}
+.controls-actions {{
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: space-between;
+}}
 .inline-reg-pill {{
   display: inline-flex; align-items: center; gap: 8px;
   padding: 5px 10px 5px 12px; border-radius: 999px;
-  background: var(--surface-alt); border: 1px solid var(--border);
-  font-size: 13px; font-weight: 500; white-space: nowrap;
+  background: var(--card-sec); border: 1px solid var(--border);
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+}}
+.popover-item:disabled {{
+  opacity: 0.4; cursor: not-allowed; pointer-events: none;
+}}
+.is-spinning svg {{
+  animation: posterSpin 0.7s linear infinite;
+}}
+@keyframes posterSpin {{
+  from {{ transform: rotate(0deg); }}
+  to {{ transform: rotate(360deg); }}
+}}
+@media (max-width: 480px) {{
+  .dock {{ padding: 0 4px; }}
+  .dock-btn {{ min-width: 0; flex: 1; padding: 4px 2px; }}
+  .dock-btn span {{ font-size: 10px; white-space: nowrap; }}
 }}
 </style>
 </head>
@@ -120,7 +168,7 @@ def render_admin_console(
   <section id="p-users" class="page">
     <div class="sticky-toolbar">
       <div class="controls-bar">
-        <div class="search-box" style="flex:1;">
+        <div class="search-box" style="flex:1;min-width:0;">
           <svg class="aui-icon sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
           <input type="text" id="user-search" placeholder="搜索用户名 / 展示名" oninput="renderUsersTable()">
         </div>
@@ -129,22 +177,24 @@ def render_admin_console(
           <button class="segment-btn" onclick="setUserFilter('admin', this)">管理员</button>
           <button class="segment-btn" onclick="setUserFilter('disabled', this)">已停用</button>
         </div>
-        <div class="inline-reg-pill">
-          <span>开放注册</span>
-          <label class="switch" aria-label="开放注册">
-            <input type="checkbox" id="sw-open-reg-users" onchange="togglePublicRegistration(this.checked)">
-            <span class="slider"></span>
-          </label>
+        <div class="controls-actions">
+          <div class="inline-reg-pill">
+            <span>开放注册</span>
+            <label class="switch" aria-label="开放注册">
+              <input type="checkbox" id="sw-open-reg-users" onchange="togglePublicRegistration(this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <button class="pill-btn accent" onclick="openInviteModal()">
+            <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span class="pill-text">邀请用户</span>
+          </button>
         </div>
-        <button class="pill-btn accent" onclick="openInviteModal()">
-          <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          <span class="pill-text">邀请用户</span>
-        </button>
       </div>
     </div>
     <div id="user-recover-banner"></div>
     <div class="card card-flush">
-      <div class="table-wrap">
+      <div class="table-wrap" id="users-table-wrap">
         <table>
           <thead>
             <tr>
@@ -170,7 +220,7 @@ def render_admin_console(
   <section id="p-devices" class="page">
     <div class="sticky-toolbar">
       <div class="controls-bar">
-        <div class="search-box" style="flex:1;">
+        <div class="search-box" style="flex:1;min-width:0;">
           <svg class="aui-icon sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="16.65" y1="16.65" x2="21" y2="21"/></svg>
           <input type="text" id="dev-search" placeholder="搜索设备名 / 平台 / 版本" oninput="renderDevicesTable()">
         </div>
@@ -182,7 +232,7 @@ def render_admin_console(
       </div>
     </div>
     <div class="card card-flush">
-      <div class="table-wrap">
+      <div class="table-wrap" id="devices-table-wrap">
         <table>
           <thead>
             <tr>
@@ -207,7 +257,7 @@ def render_admin_console(
   <!-- Page 4: Active Sessions -->
   <section id="p-sessions" class="page">
     <div class="card card-flush">
-      <div class="table-wrap">
+      <div class="table-wrap" id="sessions-table-wrap">
         <table>
           <thead>
             <tr>
@@ -240,7 +290,7 @@ def render_admin_console(
           <span class="pill-text">生成邀请码</span>
         </button>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" id="invites-table-wrap">
         <table>
           <thead>
             <tr>
@@ -273,7 +323,7 @@ def render_admin_console(
           <span class="pill-text">新建密钥</span>
         </button>
       </div>
-      <div class="table-wrap">
+      <div class="table-wrap" id="keys-table-wrap">
         <table>
           <thead>
             <tr>
@@ -427,6 +477,7 @@ const CFG = {cfg};
 const $ = id => document.getElementById(id);
 let activePage = 'p-overview';
 let currentUser = null;
+let currentSessionId = '';
 let accessToken = sessionStorage.getItem('poster_admin_at') || '';
 let refreshToken = sessionStorage.getItem('poster_admin_rt') || '';
 let usersCache = [];
@@ -436,6 +487,29 @@ let devFilter = 'all';
 let newInviteRole = 'member';
 let openRegistration = !!CFG.allowPublicRegistration;
 let showOptionalAdminInvite = false;
+
+// 禁用 iOS Safari / 移动端双指捏合缩放与双击放大
+(function lockMobileZoom() {{
+  const block = e => {{ e.preventDefault(); }};
+  document.addEventListener('gesturestart', block, {{ passive: false }});
+  document.addEventListener('gesturechange', block, {{ passive: false }});
+  document.addEventListener('gestureend', block, {{ passive: false }});
+  document.addEventListener('touchstart', e => {{
+    if (e.touches && e.touches.length > 1) e.preventDefault();
+  }}, {{ passive: false }});
+  document.addEventListener('touchmove', e => {{
+    if (e.touches && e.touches.length > 1) e.preventDefault();
+  }}, {{ passive: false }});
+  let lastTapAt = 0;
+  const interactiveSel = 'button,a,input,select,textarea,label,[role="button"],.copy-chip,.switch,.popover-item,.dock-btn,.segment-btn,.pill-btn,.action-btn,.icon-btn';
+  document.addEventListener('touchend', e => {{
+    const now = Date.now();
+    if (now - lastTapAt <= 300 && !(e.target && e.target.closest && e.target.closest(interactiveSel))) {{
+      e.preventDefault();
+    }}
+    lastTapAt = now;
+  }}, {{ passive: false }});
+}})();
 
 const b64ToBuf = s => {{
   const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
@@ -448,7 +522,37 @@ const bufToB64 = buf => {{
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 }};
-const timeCell = ts => ts ? formatTimeStack(ts * 1000) : '<span class="val-sub">—</span>';
+const pad2 = n => String(n).padStart(2, '0');
+function formatLocalDateTime(ts) {{
+  if (ts === null || ts === undefined || ts === '' || ts === 0 || ts === '0') return '';
+  let d;
+  if (typeof ts === 'number' || (typeof ts === 'string' && /^\\d+(\\.\\d+)?$/.test(ts.trim()))) {{
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    d = new Date(num < 1e12 ? num * 1000 : num);
+  }} else {{
+    d = new Date(ts);
+  }}
+  if (Number.isNaN(d.getTime())) return '';
+  return `${{d.getFullYear()}}-${{pad2(d.getMonth() + 1)}}-${{pad2(d.getDate())}} ${{pad2(d.getHours())}}:${{pad2(d.getMinutes())}}:${{pad2(d.getSeconds())}}`;
+}}
+const timeCell = ts => {{
+  const formatted = formatLocalDateTime(ts);
+  return formatted ? formatTimeStack(formatted) : '<span class="val-sub">—</span>';
+}};
+const INVITE_PURPOSE_LABEL = {{
+  invite_member: '成员邀请',
+  bootstrap_admin: '管理员初始化',
+  recover_user: '账号恢复',
+}};
+const AUTH_MODE_LABEL = {{
+  passkey_only: '通行密钥',
+  legacy: '兼容模式',
+}};
+const APNS_ENV_LABEL = {{
+  production: '生产环境',
+  sandbox: '沙盒环境',
+}};
 
 async function api(method, path, body, retry = true) {{
   const headers = {{}};
@@ -474,7 +578,11 @@ async function api(method, path, body, retry = true) {{
     }}
   }}
   const data = await res.json().catch(() => ({{}}));
-  if (!res.ok) throw new Error(data.message || data.error || ('HTTP ' + res.status));
+  if (!res.ok) {{
+    const err = new Error(data.message || data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
+  }}
   return data;
 }}
 
@@ -550,6 +658,7 @@ $('btn-pk-login').onclick = async () => {{
     if (bundle.user && bundle.user.role !== 'admin') throw new Error('仅管理员账号可进入后台');
     accessToken = bundle.access_token || '';
     refreshToken = bundle.refresh_token || '';
+    currentSessionId = bundle.session_id || (bundle.user && bundle.user.session_id) || '';
     sessionStorage.setItem('poster_admin_at', accessToken);
     sessionStorage.setItem('poster_admin_rt', refreshToken);
     currentUser = bundle.user;
@@ -597,6 +706,7 @@ $('btn-pk-reg').onclick = async () => {{
     }}
     accessToken = bundle.access_token || '';
     refreshToken = bundle.refresh_token || '';
+    currentSessionId = bundle.session_id || (bundle.user && bundle.user.session_id) || '';
     sessionStorage.setItem('poster_admin_at', accessToken);
     sessionStorage.setItem('poster_admin_rt', refreshToken);
     currentUser = bundle.user;
@@ -613,7 +723,7 @@ async function handleLogout() {{
   const ok = await auiConfirm('退出当前管理后台会话？', {{title: '退出登录', confirmText: '退出', cancelText: '取消', danger: true}});
   if (!ok) return;
   try {{ await api('POST', '/api/app/auth/logout', {{}}); }} catch (_) {{}}
-  accessToken = ''; refreshToken = ''; currentUser = null;
+  accessToken = ''; refreshToken = ''; currentUser = null; currentSessionId = '';
   sessionStorage.removeItem('poster_admin_at');
   sessionStorage.removeItem('poster_admin_rt');
   showLoginGate('login');
@@ -622,11 +732,22 @@ async function handleLogout() {{
 function navTo(pageId, title, btnEl) {{
   activePage = pageId;
   switchPage(pageId, title, btnEl);
-  loadPageData(pageId);
 }}
 function refreshActivePage() {{ loadPageData(activePage); }}
 
+window.addEventListener('aui:pagechange', e => {{
+  const pid = e && e.detail && e.detail.pageId;
+  if (pid) {{
+    activePage = pid;
+    if ($('app-shell') && $('app-shell').style.display !== 'none') {{
+      loadPageData(pid);
+    }}
+  }}
+}});
+
 async function loadPageData(pageId) {{
+  const refBtn = $('btn-refresh');
+  if (refBtn) refBtn.classList.add('is-spinning');
   try {{
     if (pageId === 'p-overview') await loadOverview();
     else if (pageId === 'p-users') await loadUsers();
@@ -635,12 +756,14 @@ async function loadPageData(pageId) {{
     else if (pageId === 'p-invites') await loadInvites();
     else if (pageId === 'p-keys') await loadKeys();
   }} catch (e) {{
-    if (e.message.includes('401') || e.message.includes('登录') || e.message.includes('管理员')) {{
+    if (e && (e.status === 401 || e.status === 403)) {{
       showLoginGate('login');
       setAuthErr(e.message);
       return;
     }}
-    showToast(e.message, {{type: 'danger'}});
+    showToast((e && e.message) || '加载失败', {{type: 'danger'}});
+  }} finally {{
+    if (refBtn) refBtn.classList.remove('is-spinning');
   }}
 }}
 
@@ -674,31 +797,33 @@ async function loadOverview() {{
   const s = data.stats;
   openRegistration = !!data.allow_public_registration;
   $('ov-stats-top').innerHTML = `
-    <div class="card interactive" tabindex="0" onclick="navTo('p-users','用户与权限')">
+    <div class="card interactive" role="button" tabindex="0" onclick="navTo('p-users','用户与权限')" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();navTo('p-users','用户与权限');}}">
       <div class="val-sub" style="color:var(--accent);">● 活跃用户</div>
       <div class="val-big" style="color:var(--accent);">${{s.users_active}}</div>
       <div class="val-sub">共 ${{s.users_total}} 位 · ${{s.admins_active}} 管理员</div>
     </div>
-    <div class="card interactive" tabindex="0" onclick="navTo('p-sessions','活跃会话')">
+    <div class="card interactive" role="button" tabindex="0" onclick="navTo('p-sessions','活跃会话')" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();navTo('p-sessions','活跃会话');}}">
       <div class="val-sub" style="color:var(--success);">● 活跃会话</div>
       <div class="val-big" style="color:var(--success);">${{s.sessions_active}}</div>
       <div class="val-sub">${{s.passkeys_total}} 把通行密钥</div>
     </div>
-    <div class="card interactive" tabindex="0" onclick="navTo('p-devices','设备')">
+    <div class="card interactive" role="button" tabindex="0" onclick="navTo('p-devices','设备')" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();navTo('p-devices','设备');}}">
       <div class="val-sub" style="color:var(--purple);">● 推送设备</div>
       <div class="val-big" style="color:var(--purple);">${{s.devices_active}}</div>
       <div class="val-sub">${{s.keys_total}} 把发件密钥</div>
     </div>
-    <div class="card interactive" tabindex="0" onclick="navTo('p-invites','邀请码')">
+    <div class="card interactive" role="button" tabindex="0" onclick="navTo('p-invites','邀请码')" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();navTo('p-invites','邀请码');}}">
       <div class="val-sub" style="color:var(--warning);">● 有效邀请码</div>
       <div class="val-big" style="color:var(--warning);">${{s.invites_active}}</div>
       <div class="val-sub">${{s.channels_total}} 个频道</div>
     </div>`;
+  const authLabel = AUTH_MODE_LABEL[data.auth_mode] || data.auth_mode;
+  const apnsLabel = data.apns.configured ? (APNS_ENV_LABEL[data.apns.default_env] || data.apns.default_env) : '未配置';
   $('ov-stats-bottom').innerHTML = `
     <div class="card"><div class="val-sub">收件箱消息</div><div class="val-big">${{s.messages_total}}</div></div>
     <div class="card"><div class="val-sub">实时卡</div><div class="val-big">${{s.live_cards_total}}</div></div>
-    <div class="card"><div class="val-sub">认证模式</div><div class="val-big" style="font-size:20px;color:var(--accent);">${{escapeHtml(data.auth_mode)}}</div></div>
-    <div class="card"><div class="val-sub">APNs 通道</div><div class="val-big" style="font-size:20px;color:${{data.apns.configured?'var(--success)':'var(--warning)'}};">${{data.apns.configured ? data.apns.default_env : '未配置'}}</div></div>`;
+    <div class="card"><div class="val-sub">认证模式</div><div class="val-big" style="font-size:20px;color:var(--accent);">${{escapeHtml(authLabel)}}</div></div>
+    <div class="card"><div class="val-sub">APNs 通道</div><div class="val-big" style="font-size:20px;color:${{data.apns.configured?'var(--success)':'var(--warning)'}};">${{escapeHtml(apnsLabel)}}</div></div>`;
   $('ov-runtime').innerHTML = `
     <div class="switch-row">
       <div class="switch-row-title">
@@ -735,6 +860,7 @@ function renderUsersTable() {{
     if (q && !(u.username.toLowerCase().includes(q) || u.display_name.toLowerCase().includes(q))) return false;
     return true;
   }});
+  $('users-table-wrap').style.display = list.length ? '' : 'none';
   $('users-empty').style.display = list.length ? 'none' : 'flex';
   $('users-tbody').innerHTML = list.map(u => {{
     const isSelf = currentUser && currentUser.id === u.id;
@@ -749,14 +875,15 @@ function renderUsersTable() {{
       <td>${{timeCell(u.last_active_at)}}</td>
       <td class="col-right">
         <div class="cell-actions" style="justify-content:flex-end;">
-          <button class="action-btn" onclick="issueUserRecover(${{u.id}},'${{escapeHtml(u.username)}}')">恢复码</button>
-          <button class="icon-btn" onclick="openUserMenu(this,${{u.id}},${{isSelf}})" aria-label="更多操作">⋯</button>
+          <button class="action-btn" onclick="issueUserRecover(${{u.id}})">恢复码</button>
+          <button class="icon-btn" onclick="openUserMenu(event,this,${{u.id}},${{isSelf}})" aria-label="更多操作">⋯</button>
         </div>
       </td>
     </tr>`;
   }}).join('');
 }}
-function openUserMenu(trigger, uid, isSelf) {{
+function openUserMenu(ev, trigger, uid, isSelf) {{
+  if (ev) ev.stopPropagation();
   const u = usersCache.find(x => x.id === uid);
   if (!u) return;
   const menu = $('row-popover');
@@ -766,7 +893,7 @@ function openUserMenu(trigger, uid, isSelf) {{
     <button class="popover-item" ${{isSelf?'disabled':''}} onclick="closePopovers();updateUser(${{u.id}},{{role:'${{nextRole}}'}})">${{u.role==='admin'?'降级为成员':'设为管理员'}}</button>
     <button class="popover-item ${{nextStatus==='disabled'?'danger':''}}" ${{isSelf?'disabled':''}} onclick="closePopovers();toggleUserStatus(${{u.id}},'${{nextStatus}}')">${{u.status==='active'?'停用账号':'启用账号'}}</button>
     <div class="popover-divider"></div>
-    <button class="popover-item danger" ${{isSelf?'disabled':''}} onclick="closePopovers();removeUser(${{u.id}},'${{escapeHtml(u.username)}}')">删除用户</button>`;
+    <button class="popover-item danger" ${{isSelf?'disabled':''}} onclick="closePopovers();removeUser(${{u.id}})">删除用户</button>`;
   togglePopover(trigger, 'row-popover');
 }}
 async function updateUser(id, patch) {{
@@ -780,14 +907,18 @@ async function toggleUserStatus(id, status) {{
   }}
   await updateUser(id, {{status}});
 }}
-async function issueUserRecover(id, uname) {{
+async function issueUserRecover(id) {{
+  const u = usersCache.find(x => x.id === id);
+  const uname = u ? u.username : String(id);
   try {{
     const res = await api('POST', `/api/admin/users/${{id}}/recover`, {{ttl_seconds: 600}});
-    $('user-recover-banner').innerHTML = `<div class="callout accent code-callout"><span>@${{escapeHtml(uname)}} 恢复码（10 分钟）</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span></div>`;
+    $('user-recover-banner').innerHTML = `<div class="callout accent code-callout"><span>@${{escapeHtml(uname)}} 恢复码（10 分钟）</span><div class="code-callout-right"><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span><button class="icon-btn" onclick="$('user-recover-banner').innerHTML=''" aria-label="关闭">✕</button></div></div>`;
     showToast('恢复码已生成', {{type:'success'}});
   }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
-async function removeUser(id, uname) {{
+async function removeUser(id) {{
+  const u = usersCache.find(x => x.id === id);
+  const uname = u ? u.username : String(id);
   const ok = await auiConfirm(`将永久删除 @${{uname}} 及其通行密钥与会话记录。`, {{title:'删除用户', confirmText:'删除', danger:true}});
   if (!ok) return;
   try {{ await api('DELETE', `/api/admin/users/${{id}}`); showToast('用户已删除', {{type:'success'}}); loadUsers(); }}
@@ -813,26 +944,29 @@ function renderDevicesTable() {{
     if (q && !(`${{d.name}} ${{d.platform}} ${{d.app_version}}`.toLowerCase().includes(q))) return false;
     return true;
   }});
+  $('devices-table-wrap').style.display = list.length ? '' : 'none';
   $('devices-empty').style.display = list.length ? 'none' : 'flex';
   $('devices-tbody').innerHTML = list.map(d => {{
     const tag = !d.active ? '<span class="tag danger">离线</span>' : (d.muted ? '<span class="tag warning">已静音</span>' : '<span class="tag success">● 在线</span>');
     const encId = encodeURIComponent(d.id);
+    const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
     return `<tr>
       <td><div style="font-weight:600;">${{escapeHtml(d.name || '未命名设备')}}</div><div class="geo-subline">${{escapeHtml(d.platform || d.channel_type)}}</div></td>
       <td>${{tag}}</td>
       <td class="mono tabular">${{escapeHtml(d.app_version || '—')}}</td>
       <td>${{timeCell(d.last_seen_at)}}</td>
-      <td class="cell-truncate" style="color:var(--danger);">${{escapeHtml(d.last_error || '')}}</td>
+      <td>${{errText}}</td>
       <td class="col-right">
         <div class="cell-actions" style="justify-content:flex-end;">
           <button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>
-          <button class="icon-btn" onclick="openDevMenu(this,'${{encId}}',${{!!d.muted}})" aria-label="更多操作">⋯</button>
+          <button class="icon-btn" onclick="openDevMenu(event,this,'${{encId}}',${{!!d.muted}})" aria-label="更多操作">⋯</button>
         </div>
       </td>
     </tr>`;
   }}).join('');
 }}
-function openDevMenu(trigger, encId, isMuted) {{
+function openDevMenu(ev, trigger, encId, isMuted) {{
+  if (ev) ev.stopPropagation();
   const menu = $('row-popover');
   menu.innerHTML = `
     <button class="popover-item" onclick="closePopovers();setDevMute('${{encId}}',${{!isMuted}})">${{isMuted ? '取消静音' : '静音设备'}}</button>
@@ -859,15 +993,19 @@ async function removeDev(encId) {{
 async function loadSessions() {{
   const data = await api('GET', '/api/admin/sessions');
   const items = data.items || [];
+  $('sessions-table-wrap').style.display = items.length ? '' : 'none';
   $('sessions-empty').style.display = items.length ? 'none' : 'flex';
-  $('sessions-tbody').innerHTML = items.map(s => `<tr>
-    <td><div style="font-weight:600;">${{escapeHtml(s.display_name)}}</div><div class="geo-subline mono">@${{escapeHtml(s.username)}}</div></td>
-    <td>${{escapeHtml(s.device_name || '—')}}</td>
-    <td class="mono">${{escapeHtml(s.ip || '—')}}</td>
-    <td>${{timeCell(s.last_seen_at)}}</td>
-    <td>${{timeCell(s.expires_at)}}</td>
-    <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeURIComponent(s.id)}}')">强制下线</button></td>
-  </tr>`).join('');
+  $('sessions-tbody').innerHTML = items.map(s => {{
+    const isCur = currentSessionId && s.id === currentSessionId;
+    return `<tr>
+      <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;">${{escapeHtml(s.display_name)}}${{isCur ? '<span class="tag accent">当前</span>' : ''}}</div><div class="geo-subline mono">@${{escapeHtml(s.username)}}</div></td>
+      <td>${{escapeHtml(s.device_name || '—')}}</td>
+      <td class="mono">${{escapeHtml(s.ip || '—')}}</td>
+      <td>${{timeCell(s.last_seen_at)}}</td>
+      <td>${{timeCell(s.expires_at)}}</td>
+      <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeURIComponent(s.id)}}')">强制下线</button></td>
+    </tr>`;
+  }}).join('');
 }}
 async function revokeSess(encSid) {{
   const ok = await auiConfirm('该设备将立即失去访问权限并退出登录。', {{title:'强制下线', confirmText:'下线', danger:true}});
@@ -881,10 +1019,11 @@ async function loadInvites() {{
   const data = await api('GET', '/api/admin/invites');
   const items = data.items || [];
   $('invites-summary').textContent = `${{items.length}} 条有效邀请码`;
+  $('invites-table-wrap').style.display = items.length ? '' : 'none';
   $('invites-empty').style.display = items.length ? 'none' : 'flex';
   $('invites-tbody').innerHTML = items.map(i => `<tr>
     <td><span class="tag ${{i.role==='admin'?'accent':'neutral'}}">${{i.role==='admin'?'管理员':'成员'}}</span></td>
-    <td class="mono">${{escapeHtml(i.purpose)}}</td>
+    <td>${{escapeHtml(INVITE_PURPOSE_LABEL[i.purpose] || i.purpose)}}</td>
     <td>${{escapeHtml(i.note || '—')}}</td>
     <td>${{timeCell(i.expires_at)}}</td>
     <td class="col-right"><button class="action-btn danger" onclick="revokeInv('${{encodeURIComponent(i.id)}}')">作废</button></td>
@@ -908,7 +1047,7 @@ async function submitCreateInvite() {{
     }});
     closeModal('modal-invite');
     navTo('p-invites', '邀请码');
-    $('invite-code-banner').innerHTML = `<div class="callout accent code-callout"><span>新邀请码</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span></div>`;
+    $('invite-code-banner').innerHTML = `<div class="callout accent code-callout"><span>新邀请码</span><div class="code-callout-right"><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.code)}}">${{escapeHtml(res.code)}}</span><button class="icon-btn" onclick="$('invite-code-banner').innerHTML=''" aria-label="关闭">✕</button></div></div>`;
     showToast('邀请码已生成', {{type:'success'}});
   }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
@@ -924,12 +1063,14 @@ async function loadKeys() {{
   const items = kData.items || [];
   const uMap = Object.fromEntries(usersCache.map(u => [u.id, '@' + u.username]));
   $('keys-summary').textContent = `${{items.length}} 把推送密钥`;
+  $('keys-table-wrap').style.display = items.length ? '' : 'none';
   $('keys-empty').style.display = items.length ? 'none' : 'flex';
   $('keys-tbody').innerHTML = items.map(k => {{
-    const mask = k.token.length > 14 ? (k.token.slice(0, 10) + '…' + k.token.slice(-4)) : k.token;
+    const tok = String(k.token || '');
+    const mask = tok.length > 14 ? (tok.slice(0, 10) + '…' + tok.slice(-4)) : tok;
     return `<tr>
       <td style="font-weight:600;">${{escapeHtml(k.name)}}</td>
-      <td><span class="copy-chip mono" data-aui-copy="${{escapeHtml(k.token)}}">${{escapeHtml(mask)}}</span></td>
+      <td><span class="copy-chip mono" data-aui-copy="${{escapeHtml(tok)}}">${{escapeHtml(mask)}}</span></td>
       <td class="mono">${{escapeHtml(uMap[k.user_id] || '—')}}</td>
       <td class="mono">${{escapeHtml(k.channel_scope || '全部频道')}}</td>
       <td>${{timeCell(k.last_used_at)}}</td>
@@ -956,7 +1097,7 @@ async function submitCreateKey() {{
     closeModal('modal-key');
     await loadKeys();
     if (res.token) {{
-      $('key-new-banner').innerHTML = `<div class="callout success code-callout"><span>新推送密钥</span><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.token)}}">${{escapeHtml(res.token)}}</span></div>`;
+      $('key-new-banner').innerHTML = `<div class="callout success code-callout"><span>新推送密钥</span><div class="code-callout-right"><span class="copy-chip mono" data-aui-copy="${{escapeHtml(res.token)}}">${{escapeHtml(res.token)}}</span><button class="icon-btn" onclick="$('key-new-banner').innerHTML=''" aria-label="关闭">✕</button></div></div>`;
     }}
     showToast('推送密钥已创建', {{type:'success'}});
   }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
@@ -968,15 +1109,29 @@ async function removeKey(id) {{
   catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
 
+['reg-invite', 'reg-user', 'reg-name'].forEach(id => {{
+  const el = $(id);
+  if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') $('btn-pk-reg').click(); }});
+}});
+if ($('m-inv-note')) $('m-inv-note').addEventListener('keydown', e => {{ if (e.key === 'Enter') submitCreateInvite(); }});
+['m-key-name', 'm-key-scope'].forEach(id => {{
+  const el = $(id);
+  if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') submitCreateKey(); }});
+}});
+
 AUI.registerCommands([
-  {{ label: '切换开放自主注册', hint: '权限', action: () => togglePublicRegistration(!openRegistration) }},
-  {{ label: '生成邀请码', hint: '邀请', action: () => openInviteModal() }},
-  {{ label: '新建推送密钥', hint: '密钥', action: () => openKeyModal() }},
-  {{ label: '刷新当前页面', hint: '数据', action: () => refreshActivePage() }},
-  {{ label: '退出管理后台', hint: '会话', action: () => handleLogout() }},
+  {{ group: '权限与注册', title: '切换开放自主注册', subtitle: '允许或禁止免邀请码注册新账号', action: () => togglePublicRegistration(!openRegistration) }},
+  {{ group: '快捷操作', title: '生成邀请码', subtitle: '创建一次性成员或管理员邀请码', action: () => openInviteModal() }},
+  {{ group: '快捷操作', title: '新建推送密钥', subtitle: '签发新的发件 Push Key', action: () => openKeyModal() }},
+  {{ group: '视图', title: '刷新当前页面', subtitle: '重新拉取服务端最新数据', action: () => refreshActivePage() }},
+  {{ group: '账号', title: '退出管理后台', subtitle: '吊销当前浏览器会话', action: () => handleLogout() }},
 ]);
 
 (async function boot() {{
+  const hashId = window.location.hash ? window.location.hash.slice(1) : '';
+  if (hashId && document.getElementById(hashId) && document.getElementById(hashId).classList.contains('page')) {{
+    activePage = hashId;
+  }}
   try {{
     const st = await api('GET', '/api/app/auth/status');
     if (typeof st.has_users === 'boolean') CFG.hasUsers = st.has_users;
@@ -986,6 +1141,7 @@ AUI.registerCommands([
     }}
     if (st.authenticated && st.user && st.user.role === 'admin') {{
       currentUser = st.user;
+      currentSessionId = st.user.session_id || '';
       enterConsole();
       return;
     }}
@@ -993,6 +1149,7 @@ AUI.registerCommands([
       try {{
         await api('GET', '/api/admin/overview');
         currentUser = null;
+        currentSessionId = '';
         enterConsole();
         return;
       }} catch (_) {{}}
