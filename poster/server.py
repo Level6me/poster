@@ -650,6 +650,12 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _has_presented_v2_bearer(self) -> bool:
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip().startswith("v2.")
+        return False
+
     def _mailbox_scope(self) -> tuple[int | None, bool] | None:
         """解析本次请求可见的信箱范围，返回 (owner_key_id, is_admin)。
 
@@ -666,6 +672,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                     return (int(key_rec["id"]), principal.is_admin)
             owner_id = principal.primary_key_id if principal.primary_key_id > 0 else None
             return (owner_id, principal.is_admin)
+
+        # 若客户端显式携带了 Passkey v2 Bearer 令牌，但已过期或被吊销，严禁静默降级到 X-Poster-Key 返回 200：
+        # 必须返回 401 强制客户端走无感刷新，否则 bootstrap / sync/delta / SSE 会丢失用户级偏好与历史同步。
+        if self._has_presented_v2_bearer():
+            self._respond_json(401, {"error": "token_expired", "message": "登录令牌已过期，请刷新会话"})
+            return None
 
         key_rec = self._device_key()
         # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
