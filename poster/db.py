@@ -767,10 +767,20 @@ class PosterDB:
                     image TEXT NOT NULL DEFAULT '',
                     starred INTEGER NOT NULL DEFAULT 0,
                     viewed_at REAL NOT NULL,
+                    read_page INTEGER NOT NULL DEFAULT 0,
+                    read_ratio REAL NOT NULL DEFAULT 0.0,
+                    read_full_text INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY(user_id, item_id)
                 )
                 """
             )
+            vh_cols = {r[1] for r in conn.execute("PRAGMA table_info(user_view_history)").fetchall()}
+            if "read_page" not in vh_cols:
+                conn.execute("ALTER TABLE user_view_history ADD COLUMN read_page INTEGER NOT NULL DEFAULT 0")
+            if "read_ratio" not in vh_cols:
+                conn.execute("ALTER TABLE user_view_history ADD COLUMN read_ratio REAL NOT NULL DEFAULT 0.0")
+            if "read_full_text" not in vh_cols:
+                conn.execute("ALTER TABLE user_view_history ADD COLUMN read_full_text INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_user_view_history_time ON user_view_history(user_id, viewed_at DESC)"
             )
