@@ -378,7 +378,9 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertIn("view_history", entity_types)
         self.assertIn("channel", entity_types)
 
-        # Reading position sync: upsert progress, then re-open without progress fields preserves saved position!
+        # Reading position sync: upsert progress with anchor & read_updated_at, reject stale overwrites,
+        # and re-open without progress fields preserves saved position!
+        now_ts = time.time()
         st, prog_res = self._req(
             "POST",
             "/api/app/history",
@@ -391,6 +393,8 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
                 "read_page": 2,
                 "read_ratio": 0.6425,
                 "read_full_text": True,
+                "read_anchor": "h:0:14:0.35",
+                "read_updated_at": now_ts + 10.0,
             },
             headers=hdr_iphone,
         )
@@ -398,6 +402,29 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(prog_res["item"]["read_page"], 2)
         self.assertAlmostEqual(prog_res["item"]["read_ratio"], 0.6425, places=4)
         self.assertTrue(prog_res["item"]["read_full_text"])
+        self.assertEqual(prog_res["item"]["read_anchor"], "h:0:14:0.35")
+
+        # Stale progress from another device with older read_updated_at must NOT overwrite newer anchor
+        st, stale_res = self._req(
+            "POST",
+            "/api/app/history",
+            {
+                "id": f"msg:{msg_id}",
+                "message_id": msg_id,
+                "kind": "message",
+                "channel": "default",
+                "title": "同步测试",
+                "read_page": 0,
+                "read_ratio": 0.1,
+                "read_full_text": False,
+                "read_anchor": "h:0:2:0.10",
+                "read_updated_at": now_ts + 1.0,
+            },
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200, stale_res)
+        self.assertEqual(stale_res["item"]["read_anchor"], "h:0:14:0.35")
+        self.assertAlmostEqual(stale_res["item"]["read_ratio"], 0.6425, places=4)
 
         st, reopen_res = self._req(
             "POST",
@@ -415,6 +442,7 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(reopen_res["item"]["read_page"], 2)
         self.assertAlmostEqual(reopen_res["item"]["read_ratio"], 0.6425, places=4)
         self.assertTrue(reopen_res["item"]["read_full_text"])
+        self.assertEqual(reopen_res["item"]["read_anchor"], "h:0:14:0.35")
 
         # History GET reflects synced entry & reading position, and deleting message cascades view_history cleanup!
         st, hist_list = self._req("GET", "/api/app/history", headers=hdr_iphone)
