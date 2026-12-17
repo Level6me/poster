@@ -1,3 +1,3 @@
 """Poster — Rich, Stateful, PWA-First Push Notification Platform."""
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
