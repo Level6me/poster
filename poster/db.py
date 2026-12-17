@@ -326,6 +326,11 @@ class PosterDB:
             pk_cols = {r[1] for r in conn.execute("PRAGMA table_info(push_keys)").fetchall()}
             if "device_secret_hash" not in pk_cols:
                 conn.execute("ALTER TABLE push_keys ADD COLUMN device_secret_hash TEXT NOT NULL DEFAULT ''")
+            if "user_id" not in pk_cols:
+                conn.execute("ALTER TABLE push_keys ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_push_keys_user_id ON push_keys(user_id)"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS devices (
@@ -626,6 +631,166 @@ class PosterDB:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_pushes(status, run_at)"
+            )
+
+            # Passwordless Passkey Auth & Multi-Device Real-time Sync tables
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'member',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    webauthn_user_handle TEXT UNIQUE NOT NULL,
+                    token_version INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS passkeys (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    credential_id TEXT UNIQUE NOT NULL,
+                    public_key_cose BLOB NOT NULL,
+                    sign_count INTEGER NOT NULL DEFAULT 0,
+                    transports TEXT NOT NULL DEFAULT '[]',
+                    backup_eligible INTEGER NOT NULL DEFAULT 0,
+                    backup_state INTEGER NOT NULL DEFAULT 0,
+                    aaguid TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_used_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_passkeys_user_id ON passkeys(user_id)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auth_challenges (
+                    id TEXT PRIMARY KEY,
+                    purpose TEXT NOT NULL,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    challenge TEXT NOT NULL,
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    expires_at REAL NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auth_invites (
+                    id TEXT PRIMARY KEY,
+                    code_hash TEXT UNIQUE NOT NULL,
+                    purpose TEXT NOT NULL,
+                    target_user_id INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'member',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_by_user_id INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL NOT NULL,
+                    used_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auth_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    session_id TEXT NOT NULL,
+                    bundle_json TEXT NOT NULL,
+                    pkce_challenge TEXT NOT NULL DEFAULT '',
+                    redirect_uri TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL,
+                    used_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_sessions (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    refresh_hash TEXT UNIQUE NOT NULL,
+                    prev_refresh_hash TEXT NOT NULL DEFAULT '',
+                    auth_method TEXT NOT NULL DEFAULT 'passkey',
+                    device_name TEXT NOT NULL DEFAULT '',
+                    device_id TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL,
+                    revoked_at REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, revoked_at, expires_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_preferences (
+                    user_id INTEGER NOT NULL,
+                    pref_key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    rev INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    updated_by_device TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY(user_id, pref_key)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_view_history (
+                    user_id INTEGER NOT NULL,
+                    item_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL DEFAULT 0,
+                    kind TEXT NOT NULL DEFAULT 'message',
+                    card_key TEXT NOT NULL DEFAULT '',
+                    channel TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    subtitle TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    image TEXT NOT NULL DEFAULT '',
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    viewed_at REAL NOT NULL,
+                    PRIMARY KEY(user_id, item_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_user_view_history_time ON user_view_history(user_id, viewed_at DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sync_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
+                    entity_type TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    op TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    origin_device_id TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_user_seq ON sync_events(user_id, seq)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_owner_seq ON sync_events(owner_key_id, seq)"
             )
 
             self._ensure_fts_trigram(conn)

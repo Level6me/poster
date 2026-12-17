@@ -24,8 +24,11 @@ import traceback
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import __version__
+from .auth import SessionPrincipal
 from .db import PosterDB
 from .service import PosterService
+from .webauthn import WebAuthnError, render_passkey_auth_page
 
 logger = logging.getLogger("poster.server")
 
@@ -187,6 +190,14 @@ class PosterHTTPServer(ThreadingHTTPServer):
                     raise ValueError(f"无效的 POSTER_TRUSTED_PROXIES 地址段: {item}") from exc
         raw_secret = service.get_setting("session_secret", "")
         self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
+        # Keep AuthManager signing secret synchronized with PosterHTTPServer
+        service.auth.session_secret = self.session_secret
+        self.passkey_rp_id = os.getenv("POSTER_PASSKEY_RP_ID", "").strip()
+        self.passkey_rp_name = os.getenv("POSTER_PASSKEY_RP_NAME", "Poster").strip() or "Poster"
+        self.apple_app_ids = [
+            x.strip() for x in os.getenv("POSTER_APPLE_APP_IDS", "").split(",") if x.strip()
+        ]
+        self.auth_mode = os.getenv("POSTER_AUTH_MODE", "").strip().lower()
         # 公开模式默认是只读的：写操作必须显式开启 POSTER_ALLOW_PUBLIC_WRITES，
         # 或由持有有效设备密钥 / 管理会话的调用方发起。None 表示读取环境变量。
         if public_writes_enabled is None:
@@ -526,13 +537,93 @@ class PosterHandler(BaseHTTPRequestHandler):
         limiter.record(ip)
         return None
 
+    def _origin_device_id(self) -> str:
+        return self.headers.get("X-Poster-Device-Id", "").strip()[:80]
+
+    def _effective_rp_id(self) -> str:
+        configured = str(getattr(self.server, "passkey_rp_id", "") or "").strip()
+        if configured:
+            return configured.lower()
+        host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or self.headers.get("Host", "").strip()
+        if ":" in host and not host.startswith("["):
+            host = host.rsplit(":", 1)[0]
+        return (host or "localhost").lower()
+
+    def _expected_origins(self) -> set[str]:
+        origins: set[str] = set()
+        rp = self._effective_rp_id()
+        origins.add(f"https://{rp}")
+        host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or self.headers.get("Host", "").strip()
+        if host:
+            scheme = "https" if self._is_https_request() else "http"
+            origins.add(f"{scheme}://{host}")
+        req_origin = self.headers.get("Origin", "").strip()
+        if req_origin:
+            parsed = urlsplit(req_origin)
+            if parsed.scheme in ("https", "http") and (parsed.hostname or "").lower() in (rp, "localhost", "127.0.0.1"):
+                origins.add(req_origin.rstrip("/"))
+        return origins
+
+    def _session_principal(self) -> SessionPrincipal | None:
+        cached = getattr(self, "_cached_principal", ...)
+        if cached is not ...:
+            return cached  # type: ignore[return-value]
+        token = ""
+        auth = self.headers.get("Authorization", "").strip()
+        if auth.lower().startswith("bearer "):
+            cand = auth[7:].strip()
+            if cand.startswith("v2."):
+                token = cand
+        if not token:
+            cookie_hdr = self.headers.get("Cookie", "")
+            if cookie_hdr:
+                c = SimpleCookie()
+                try:
+                    c.load(cookie_hdr)
+                    if "poster_session" in c and str(c["poster_session"].value).startswith("v2."):
+                        token = str(c["poster_session"].value)
+                except Exception:
+                    pass
+        principal = self.svc.auth.verify_access_token(token) if token else None
+        self._cached_principal = principal
+        return principal
+
+    def _require_user_principal(self) -> SessionPrincipal | None:
+        principal = self._session_principal()
+        if principal is None:
+            self._respond_json(401, {"error": "unauthorized", "message": "请使用通行密钥登录"})
+            return None
+        return principal
+
+    def _respond_html(self, status: int, html_text: str) -> None:
+        raw = html_text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Length", str(len(raw)))
+        self._send_connection_headers()
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _mailbox_scope(self) -> tuple[int | None, bool] | None:
         """解析本次请求可见的信箱范围，返回 (owner_key_id, is_admin)。
 
-        owner_key_id=None 表示管理端全量视图；整数表示严格按该密钥信箱过滤。
-        未授权时已写回 401 并返回 None。设备密钥优先于管理身份，避免注册接口
-        下发的会话 token 把 App 误判成管理端、重新看到全部历史消息。
+        优先解析 Passkey 多用户会话（v2 Access Token），其次按设备密钥与旧管理身份兜底，
+        完全兼容既有信箱隔离与推送密钥模型。
         """
+        principal = self._session_principal()
+        if principal is not None:
+            self._device_key_present = True
+            header_key = self.headers.get("X-Poster-Key", "").strip()
+            if header_key:
+                key_rec = self.svc.verify_push_key(header_key)
+                if key_rec and (principal.is_admin or int(key_rec["id"]) in principal.owned_key_ids):
+                    return (int(key_rec["id"]), principal.is_admin)
+            owner_id = principal.primary_key_id if principal.primary_key_id > 0 else None
+            return (owner_id, principal.is_admin)
+
         key_rec = self._device_key()
         # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
         self._device_key_present = key_rec is not None
@@ -541,7 +632,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         if self._admin_identity():
             return (None, True)
         if self._is_app_authed():  # 免密公开部署：匿名请求落到默认信箱
-            return (self.svc.default_owner_key_id(), False)
+            if self.svc.auth.user_count() == 0 and getattr(self.server, "auth_mode", "") != "passkey_only":
+                return (self.svc.default_owner_key_id(), False)
         self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
         return None
 
@@ -582,8 +674,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         )
 
     def _require_mailbox_write(self, owner: int | None, is_admin: bool) -> bool:
-        """信箱级写操作：管理端 / 持有有效设备密钥 / 显式开启的公开默认信箱。"""
-        if is_admin or getattr(self, "_device_key_present", False) or self._public_write_allowed(owner):
+        """信箱级写操作：管理端 / 已登录用户会话 / 持有有效设备密钥 / 显式开启的公开默认信箱。"""
+        if is_admin or self._session_principal() is not None or getattr(self, "_device_key_present", False) or self._public_write_allowed(owner):
             return True
         self._respond_json(403, {"error": "forbidden", "message": "该操作需要设备密钥或已开启公开写权限"})
         return False
@@ -692,7 +784,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             )
         ):
             return True
-        if owner is not None and self._has_verified_device_secret(owner):
+        if owner is not None and (self._session_principal() is not None or self._has_verified_device_secret(owner)):
             if channel_id and self._channel_used_by_other_mailbox(channel_id, int(owner)):
                 self._respond_json(
                     403,
@@ -1200,6 +1292,9 @@ class PosterHandler(BaseHTTPRequestHandler):
         if scope is None:
             return
         owner = scope[0]
+        principal = self._session_principal()
+        uid = principal.user_id if principal is not None else None
+        sid = principal.session_id if principal is not None else ""
         # Release short-request concurrency slot; SSE connections are bounded separately by SSEHub
         req_local = getattr(self.server, "_req_local", None)
         rel = getattr(req_local, "release_sem", None) if req_local is not None else None
@@ -1210,11 +1305,20 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         except OSError:
             pass
-        sub = self.svc.hub.subscribe(owner)
-        # EventSource / SSEClient 在重连时会自动回传 Last-Event-ID。服务端不保存全量事件日志，
-        # 但会在 connected 事件里标记 resync，让客户端执行一次增量/全量补拉，避免断线窗口丢事件。
+        sub = self.svc.hub.subscribe(owner, user_id=uid, session_id=sid)
+        # EventSource / SSEClient 在重连时会自动回传 Last-Event-ID。
+        # 若为合法数字游标，尝试直接从持久化 sync_events 补发漏掉的增量；超出窗口则通知 resync。
         last_event_id = self.headers.get("Last-Event-ID", "").strip()
-        resync = bool(last_event_id and re.fullmatch(r"[0-9]{1,20}", last_event_id))
+        last_seq = int(last_event_id) if (last_event_id and re.fullmatch(r"[0-9]{1,20}", last_event_id)) else 0
+        replay_events: list[dict[str, Any]] = []
+        resync = False
+        if last_seq > 0:
+            delta = self.svc.auth.get_sync_delta(since_seq=last_seq, user_id=uid, owner_key_id=owner, limit=200)
+            if delta["reset_required"] or delta["has_more"] or last_seq > delta["latest_seq"]:
+                resync = True
+            else:
+                replay_events = delta["events"]
+        latest_seq = self.svc.auth.latest_sync_seq(user_id=uid, owner_key_id=owner)
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1222,13 +1326,16 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            init_id = self.svc.hub.next_event_id()
+            init_id = latest_seq if latest_seq > 0 else self.svc.hub.next_event_id()
             init_data = json.dumps(
-                {"unread": self.svc.unread_count(owner_key_id=owner), "resync": resync},
+                {"unread": self.svc.unread_count(owner_key_id=owner), "resync": resync, "latest_seq": latest_seq},
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
             self.wfile.write(f"id: {init_id}\nevent: connected\ndata: {init_data}\n\n".encode("utf-8"))
+            for ev_obj in replay_events:
+                wire = json.dumps(ev_obj, ensure_ascii=False, separators=(",", ":"))
+                self.wfile.write(f"id: {ev_obj['seq']}\nevent: sync_delta\ndata: {wire}\n\n".encode("utf-8"))
             self.wfile.flush()
             while True:
                 try:
@@ -1237,11 +1344,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
-                event_id = self.svc.hub.next_event_id()
+                event_id = int(payload.get("seq")) if (ev == "sync_delta" and isinstance(payload, dict) and payload.get("seq")) else self.svc.hub.next_event_id()
                 wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 self.wfile.write(f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n".encode("utf-8"))
                 self.wfile.flush()
-                if ev == "close":
+                if ev in ("close", "session_revoked"):
                     break
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
@@ -1337,7 +1444,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
-                    "version": "1.0.0",
+                    "version": __version__,
                     "schema_version": 1,
                 },
             )
@@ -1352,18 +1459,108 @@ class PosterHandler(BaseHTTPRequestHandler):
         if self._handle_shorthand_push(path, parsed.query, allow_body=False):
             return
 
+        if path == "/.well-known/apple-app-site-association":
+            apps = list(getattr(self.server, "apple_app_ids", []))
+            self._respond_json(200, {"webcredentials": {"apps": apps}})
+            return
+
+        if path == "/auth/passkey":
+            q = self._query_dict(parsed.query)
+            html_page = render_passkey_auth_page(
+                mode=str(q.get("mode") or "login"),
+                invite_code=str(q.get("invite") or ""),
+                pkce_challenge=str(q.get("code_challenge") or ""),
+                state=str(q.get("state") or ""),
+                redirect_uri=str(q.get("redirect_uri") or "poster://auth-callback"),
+                device_name=str(q.get("device_name") or ""),
+                device_id=str(q.get("device_id") or ""),
+                rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
+                has_users=self.svc.auth.user_count() > 0,
+            )
+            self._respond_html(200, html_page)
+            return
+
         if path == "/api/app/stream":
             self._handle_sse()
             return
 
         if path == "/api/app/auth/status":
+            principal = self._session_principal()
+            has_users = self.svc.auth.user_count() > 0
+            passkey_only = getattr(self.server, "auth_mode", "") == "passkey_only" or has_users
+            auth_req = bool(getattr(self.server, "admin_password", "")) or passkey_only
+            authed = (principal is not None) or (self._is_app_authed() if not passkey_only else self._admin_identity())
             self._respond_json(
                 200,
                 {
-                    "auth_required": bool(getattr(self.server, "admin_password", "")),
-                    "authenticated": self._is_app_authed(),
+                    "auth_required": auth_req,
+                    "authenticated": authed,
+                    "auth_mode": "passkey_only" if passkey_only else "legacy",
+                    "has_users": has_users,
+                    "passkey": {
+                        "enabled": True,
+                        "rp_id": self._effective_rp_id(),
+                        "rp_name": str(getattr(self.server, "passkey_rp_name", "Poster")),
+                        "native_associated_domains": bool(getattr(self.server, "apple_app_ids", [])),
+                    },
+                    "user": (
+                        {
+                            "id": principal.user_id,
+                            "username": principal.username,
+                            "display_name": principal.display_name,
+                            "role": principal.role,
+                            "session_id": principal.session_id,
+                        }
+                        if principal
+                        else None
+                    ),
                 },
             )
+            return
+
+        if path == "/api/app/auth/me":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            user = self.svc.auth.get_user(principal.user_id)
+            if not user:
+                self._respond_json(401, {"error": "unauthorized"})
+                return
+            self._respond_json(
+                200,
+                {
+                    "user": self.svc.auth.public_user(user),
+                    "session_id": principal.session_id,
+                    "passkeys": self.svc.auth.list_passkeys(principal.user_id),
+                    "sessions": self.svc.auth.list_sessions(principal.user_id, current_session_id=principal.session_id),
+                    "keys": self._visible_push_keys(principal.primary_key_id, principal.is_admin),
+                },
+            )
+            return
+
+        if path == "/api/app/auth/passkeys":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            self._respond_json(200, {"items": self.svc.auth.list_passkeys(principal.user_id)})
+            return
+
+        if path == "/api/app/auth/sessions":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            self._respond_json(
+                200,
+                {"items": self.svc.auth.list_sessions(principal.user_id, current_session_id=principal.session_id)},
+            )
+            return
+
+        if path == "/api/app/auth/invites":
+            principal = self._session_principal()
+            if not ((principal and principal.is_admin) or self._admin_identity()):
+                self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+                return
+            self._respond_json(200, {"items": self.svc.auth.list_active_invites()})
             return
 
         if path.startswith("/api/app/"):
@@ -1371,7 +1568,36 @@ class PosterHandler(BaseHTTPRequestHandler):
             if scope is None:
                 return
             owner, is_admin = scope
+            principal = self._session_principal()
+            uid = principal.user_id if principal is not None else None
             q = self._query_dict(parsed.query)
+            if path == "/api/app/sync/delta":
+                try:
+                    since_seq = int(q.get("since") or 0)
+                    limit_val = int(q.get("limit") or 200)
+                except (ValueError, TypeError):
+                    self._respond_json(400, {"error": "validation_error", "message": "since/limit 须为整数"})
+                    return
+                res = self.svc.auth.get_sync_delta(
+                    since_seq=since_seq,
+                    user_id=uid,
+                    owner_key_id=owner,
+                    limit=limit_val,
+                )
+                self._respond_json(200, res)
+                return
+            if path == "/api/app/preferences":
+                if principal is None:
+                    self._respond_json(401, {"error": "unauthorized", "message": "请使用通行密钥登录"})
+                    return
+                self._respond_json(200, self.svc.auth.get_preferences(principal.user_id))
+                return
+            if path == "/api/app/history":
+                if principal is None:
+                    self._respond_json(401, {"error": "unauthorized", "message": "请使用通行密钥登录"})
+                    return
+                self._respond_json(200, {"items": self.svc.auth.list_view_history(principal.user_id)})
+                return
             if path == "/api/app/bootstrap":
                 apns_st = self.svc.apns_status()
                 payload_out: dict[str, Any] = {
@@ -1381,6 +1607,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "devices": self.svc.list_devices() if is_admin else [],
                     "keys": self._visible_push_keys(owner, is_admin),
                     "unread": self.svc.unread_count(owner_key_id=owner),
+                    "latest_seq": self.svc.auth.latest_sync_seq(user_id=uid, owner_key_id=owner),
                     "settings": (
                         {
                             "vapid_subject": self.svc.get_setting("vapid_subject", "mailto:noreply@poster.app"),
@@ -1390,9 +1617,19 @@ class PosterHandler(BaseHTTPRequestHandler):
                         if is_admin
                         else self._safe_settings(apns_st)
                     ),
-                    "auth_required": bool(getattr(self.server, "admin_password", "")),
+                    "auth_required": bool(getattr(self.server, "admin_password", "")) or (self.svc.auth.user_count() > 0),
                     "mailbox": {"owner_key_id": owner, "is_admin": is_admin},
                 }
+                if principal is not None:
+                    payload_out["user"] = {
+                        "id": principal.user_id,
+                        "username": principal.username,
+                        "display_name": principal.display_name,
+                        "role": principal.role,
+                        "session_id": principal.session_id,
+                    }
+                    payload_out["preferences"] = self.svc.auth.get_preferences(principal.user_id)["preferences"]
+                    payload_out["view_history"] = self.svc.auth.list_view_history(principal.user_id)
                 if str(q.get("include_feed") or "") in {"1", "true"}:
                     try:
                         feed_limit = max(1, min(100, int(q.get("limit") or 25)))
@@ -1544,6 +1781,163 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path == "/api/app/auth/passkey/register/options":
+            limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "操作过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            principal = self._session_principal()
+            current_user = self.svc.auth.get_user(principal.user_id) if principal else None
+            try:
+                opts = self.svc.auth.begin_passkey_registration(
+                    rp_id=self._effective_rp_id(),
+                    rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
+                    invite_code=str(body.get("invite_code") or ""),
+                    current_user=current_user,
+                    username=str(body.get("username") or ""),
+                    display_name=str(body.get("display_name") or ""),
+                )
+                self._respond_json(200, opts)
+            except (ValueError, WebAuthnError) as exc:
+                limiter.record(ip)
+                self._respond_json(400, {"error": "passkey_register_error", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/passkey/register/verify":
+            limiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "操作过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            try:
+                bundle = self.svc.auth.finish_passkey_registration(
+                    challenge_id=str(body.get("challenge_id") or ""),
+                    credential=body.get("credential") or {},
+                    expected_origins=self._expected_origins(),
+                    expected_rp_id=self._effective_rp_id(),
+                    name=str(body.get("name") or ""),
+                    device_name=str(body.get("device_name") or ""),
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    ip=ip,
+                    user_agent=self.headers.get("User-Agent", ""),
+                )
+                limiter.clear(ip)
+                pkce_chg = str(body.get("pkce_challenge") or "").strip()
+                redirect_uri = str(body.get("redirect_uri") or "").strip()
+                if pkce_chg:
+                    auth_code = self.svc.auth.create_auth_code(
+                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri or "poster://auth-callback"
+                    )
+                    self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
+                else:
+                    self._respond_json(200, bundle)
+            except (ValueError, WebAuthnError) as exc:
+                limiter.record(ip)
+                self._respond_json(400, {"error": "passkey_verify_failed", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/passkey/login/options":
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            opts = self.svc.auth.begin_passkey_login(
+                rp_id=self._effective_rp_id(),
+                username=str(body.get("username") or ""),
+            )
+            self._respond_json(200, opts)
+            return
+
+        if path == "/api/app/auth/passkey/login/verify":
+            limiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "登录尝试过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            try:
+                bundle = self.svc.auth.finish_passkey_login(
+                    challenge_id=str(body.get("challenge_id") or ""),
+                    credential=body.get("credential") or {},
+                    expected_origins=self._expected_origins(),
+                    expected_rp_id=self._effective_rp_id(),
+                    device_name=str(body.get("device_name") or ""),
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    ip=ip,
+                    user_agent=self.headers.get("User-Agent", ""),
+                )
+                limiter.clear(ip)
+                pkce_chg = str(body.get("pkce_challenge") or "").strip()
+                redirect_uri = str(body.get("redirect_uri") or "").strip()
+                if pkce_chg:
+                    auth_code = self.svc.auth.create_auth_code(
+                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri or "poster://auth-callback"
+                    )
+                    self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
+                else:
+                    self._respond_json(200, bundle)
+            except (ValueError, WebAuthnError) as exc:
+                limiter.record(ip)
+                self._respond_json(401, {"error": "passkey_login_failed", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/exchange":
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            bundle = self.svc.auth.exchange_auth_code(
+                str(body.get("code") or ""),
+                pkce_verifier=str(body.get("code_verifier") or ""),
+            )
+            if not bundle:
+                self._respond_json(401, {"error": "invalid_code", "message": "授权码无效或已过期"})
+                return
+            self._respond_json(200, bundle)
+            return
+
+        if path == "/api/app/auth/invites":
+            principal = self._session_principal()
+            if not ((principal and principal.is_admin) or self._admin_identity()):
+                self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+                return
+            try:
+                body = self._read_json_body()
+                purpose = str(body.get("purpose") or "invite_member").strip()
+                role = str(body.get("role") or "member").strip()
+                target_uid = int(body.get("target_user_id") or 0) or None
+                ttl = int(body.get("ttl_seconds") or 900)
+                note = str(body.get("note") or "")
+                inv = self.svc.auth.create_invite(
+                    purpose=purpose,
+                    role=role,
+                    target_user_id=target_uid,
+                    ttl_seconds=ttl,
+                    note=note,
+                    created_by_user_id=principal.user_id if principal else None,
+                )
+                self._respond_json(200, inv)
+            except (ValueError, TypeError) as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
         if path == "/api/app/auth/login":
             expected = getattr(self.server, "admin_password", "")
             if not expected:
@@ -1579,6 +1973,20 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/refresh":
+            try:
+                body = self._read_json_body()
+            except ValueError:
+                body = {}
+            rt = str(body.get("refresh_token") or "").strip()
+            if rt:
+                refreshed = self.svc.auth.refresh_session(
+                    rt, ip=self._client_ip(), user_agent=self.headers.get("User-Agent", "")
+                )
+                if not refreshed:
+                    self._respond_json(401, {"error": "invalid_refresh_token", "message": "会话已失效，请重新使用通行密钥登录"})
+                    return
+                self._respond_json(200, refreshed)
+                return
             if not self._is_app_authed():
                 self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
                 return
@@ -1591,6 +1999,9 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/logout":
+            principal = self._session_principal()
+            if principal is not None:
+                self.svc.auth.revoke_session(principal.user_id, principal.session_id)
             # 撤销当前 Bearer 与 Cookie 的 jti，旧令牌立即失效，无需轮换全局密钥。
             auth = self.headers.get("Authorization", "").strip()
             tokens: list[str] = []
@@ -1622,6 +2033,16 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/revoke-all":
+            principal = self._session_principal()
+            if principal is not None:
+                self.svc.auth.revoke_all_user_sessions(principal.user_id)
+                secure_flag = "; Secure" if self._is_https_request() else ""
+                self._respond_json(
+                    200,
+                    {"ok": True},
+                    extra_headers={"Set-Cookie": f"poster_session=; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0"},
+                )
+                return
             # 全局注销：自增 session_epoch，令所有已签发令牌立即失效并清 Cookie。
             if not self._admin_identity():
                 self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
@@ -1655,18 +2076,40 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
+            if path == "/api/app/history":
+                principal = self._require_user_principal()
+                if principal is None:
+                    return
+                try:
+                    rec = self.svc.auth.record_view_history(
+                        principal.user_id, body, origin_device_id=self._origin_device_id()
+                    )
+                    self._respond_json(200, {"ok": True, "item": rec})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
             if path == "/api/app/messages/read-all":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
                 self._respond_json(
-                    200, self.svc.mark_all_read(str(body.get("channel") or ""), owner_key_id=owner)
+                    200,
+                    self.svc.mark_all_read(
+                        str(body.get("channel") or ""),
+                        owner_key_id=owner,
+                        origin_device_id=self._origin_device_id(),
+                    ),
                 )
                 return
             m_act = re.fullmatch(r"/api/app/messages/([0-9]+)/(read|unread|star|pin)", path)
             if m_act:
                 if not self._require_mailbox_write(owner, is_admin):
                     return
-                res = self.svc.mutate_message(int(m_act.group(1)), m_act.group(2), owner_key_id=owner)
+                res = self.svc.mutate_message(
+                    int(m_act.group(1)),
+                    m_act.group(2),
+                    owner_key_id=owner,
+                    origin_device_id=self._origin_device_id(),
+                )
                 if not res:
                     self._respond_json(404, {"error": "not_found"})
                     return
@@ -1901,6 +2344,36 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path == "/api/app/preferences":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                body = self._read_json_body()
+                updates = body.get("preferences") if isinstance(body.get("preferences"), dict) else body
+                res = self.svc.auth.patch_preferences(
+                    principal.user_id, updates, origin_device_id=self._origin_device_id()
+                )
+                self._respond_json(200, res)
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
+        m_pk = re.fullmatch(r"/api/app/auth/passkeys/([^/]+)", path)
+        if m_pk:
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                body = self._read_json_body()
+                ok = self.svc.auth.rename_passkey(
+                    principal.user_id, unquote(m_pk.group(1)), str(body.get("name") or "")
+                )
+                self._respond_json(200 if ok else 404, {"ok": ok})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
         self._respond_json(404, {"error": "not_found"})
 
     def do_DELETE(self) -> None:
@@ -1926,6 +2399,48 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
+            return
+
+        m_pk_del = re.fullmatch(r"/api/app/auth/passkeys/([^/]+)", path)
+        if m_pk_del:
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                deleted = self.svc.auth.delete_passkey(principal.user_id, unquote(m_pk_del.group(1)))
+                self._respond_json(200 if deleted else 404, {"ok": deleted})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
+        m_sess_del = re.fullmatch(r"/api/app/auth/sessions/([^/]+)", path)
+        if m_sess_del:
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            revoked = self.svc.auth.revoke_session(principal.user_id, unquote(m_sess_del.group(1)))
+            self._respond_json(200 if revoked else 404, {"ok": revoked})
+            return
+
+        if path == "/api/app/history":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            cleared = self.svc.auth.clear_view_history(
+                principal.user_id, origin_device_id=self._origin_device_id()
+            )
+            self._respond_json(200, {"ok": True, "cleared": cleared})
+            return
+
+        m_hist_del = re.fullmatch(r"/api/app/history/(.+)", path)
+        if m_hist_del:
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            deleted = self.svc.auth.remove_view_history(
+                principal.user_id, unquote(m_hist_del.group(1)), origin_device_id=self._origin_device_id()
+            )
+            self._respond_json(200 if deleted else 404, {"ok": deleted})
             return
 
         if path.startswith("/api/app/"):
