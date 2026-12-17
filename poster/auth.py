@@ -1,0 +1,1338 @@
+"""Passwordless Passkey Authentication, Multi-Device Sessions, Preferences & Delta Sync."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import time
+from typing import Any
+
+from .db import PosterDB
+from .webauthn import (
+    WebAuthnError,
+    b64url_decode,
+    b64url_encode,
+    verify_authentication_response,
+    verify_registration_response,
+)
+
+logger = logging.getLogger("poster.auth")
+
+ACCESS_TOKEN_TTL_SECONDS = 1800          # 30 minutes
+REFRESH_TOKEN_TTL_SECONDS = 86400 * 90   # 90 days
+CHALLENGE_TTL_SECONDS = 180              # 3 minutes
+AUTH_CODE_TTL_SECONDS = 60               # 1 minute (PKCE ASWebAuthenticationSession handoff)
+SYNC_EVENT_RETENTION_SECONDS = 86400 * 7 # 7 days
+SYNC_EVENT_MAX_PER_USER = 5000
+VIEW_HISTORY_MAX_ENTRIES = 120
+
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
+
+# Account-level preference keys allowed for cross-device sync.
+# Hardware/privacy-local settings (Face ID appLock, mediaCacheLimit, wifiOnlyImages,
+# device-specific page sizes) intentionally stay local to each device.
+SYNCABLE_PREFERENCE_KEYS = frozenset({
+    "quiet_hours_enabled",
+    "quiet_hours_start",
+    "quiet_hours_end",
+    "badge_mode",
+    "auto_pin_live_activity",
+    "auto_mark_read_on_open",
+    "appearance",
+    "accent_theme",
+    "accent_custom_hex",
+    "font_scale",
+    "list_density",
+    "show_list_thumbnails",
+    "bilingual_mode",
+    "swipe_right_action",
+    "swipe_right_deep_action",
+    "swipe_left_action",
+    "detail_swipe_message_enabled",
+    "detail_swipe_live_card_enabled",
+    "detail_long_content_paging",
+    "haptics_enabled",
+    "default_start_tab",
+})
+
+
+def _sha256_hex(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_username(raw: str) -> str:
+    return str(raw or "").strip().lower()
+
+
+@dataclass(frozen=True)
+class SessionPrincipal:
+    user_id: int
+    username: str
+    display_name: str
+    role: str
+    session_id: str
+    primary_key_id: int
+    owned_key_ids: tuple[int, ...]
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+
+class AuthManager:
+    """Passwordless Passkey auth + dual-token sessions + multi-device delta sync."""
+
+    def __init__(self, db: PosterDB, session_secret: bytes, hub: Any = None):
+        self.db = db
+        self.session_secret = session_secret
+        self.hub = hub
+
+    # ------------------------------------------------------------------
+    # Users & Push-Key Ownership
+    # ------------------------------------------------------------------
+
+    def user_count(self) -> int:
+        with self.db.tx(write=False) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+    def get_user(self, user_id: int) -> dict[str, Any] | None:
+        with self.db.tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
+            return self._user_row_to_dict(row) if row else None
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        uname = _normalize_username(username)
+        if not uname:
+            return None
+        with self.db.tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone()
+            return self._user_row_to_dict(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+            return [self._user_row_to_dict(r) for r in rows]
+
+    def owned_key_ids(self, user_id: int) -> list[int]:
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC",
+                (int(user_id),),
+            ).fetchall()
+            return [int(r["id"]) for r in rows]
+
+    def user_id_for_owner_key(self, owner_key_id: int | None) -> int | None:
+        if owner_key_id is None or int(owner_key_id) <= 0:
+            return None
+        with self.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT user_id FROM push_keys WHERE id=?",
+                (int(owner_key_id),),
+            ).fetchone()
+            if not row:
+                return None
+            uid = int(row["user_id"] or 0)
+            return uid if uid > 0 else None
+
+    def _ensure_user_primary_key(self, conn, user_id: int, username: str, *, adopt_unowned: bool = False) -> int:
+        existing = conn.execute(
+            "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC LIMIT 1",
+            (int(user_id),),
+        ).fetchone()
+        if existing:
+            return int(existing["id"])
+        if adopt_unowned:
+            unowned = conn.execute(
+                "SELECT id FROM push_keys WHERE user_id=0 ORDER BY id ASC"
+            ).fetchall()
+            if unowned:
+                conn.execute("UPDATE push_keys SET user_id=? WHERE user_id=0", (int(user_id),))
+                return int(unowned[0]["id"])
+        token = "pst_" + secrets.token_urlsafe(18)
+        cur = conn.execute(
+            "INSERT INTO push_keys(name, token, channel_scope, created_at, user_id) VALUES (?,?,?,?,?)",
+            (f"{username} 默认密钥", token, "", time.time(), int(user_id)),
+        )
+        return int(cur.lastrowid)
+
+    def create_user(
+        self,
+        username: str,
+        *,
+        display_name: str = "",
+        role: str = "member",
+        adopt_unowned_keys: bool = False,
+    ) -> dict[str, Any]:
+        uname = _normalize_username(username)
+        if not _USERNAME_RE.fullmatch(uname):
+            raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
+        clean_role = "admin" if role == "admin" else "member"
+        clean_display = str(display_name or uname).strip()[:48] or uname
+        handle = b64url_encode(secrets.token_bytes(32))
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM users WHERE username=?", (uname,)).fetchone():
+                raise ValueError(f"用户名已存在: {uname}")
+            cur = conn.execute(
+                "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (uname, clean_display, clean_role, "active", handle, 1, now, now),
+            )
+            uid = int(cur.lastrowid)
+            self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=adopt_unowned_keys)
+            row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            return self._user_row_to_dict(row)
+
+    @staticmethod
+    def _user_row_to_dict(row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "display_name": str(row["display_name"] or row["username"]),
+            "role": str(row["role"] or "member"),
+            "status": str(row["status"] or "active"),
+            "webauthn_user_handle": str(row["webauthn_user_handle"]),
+            "token_version": int(row["token_version"] or 1),
+            "created_at": float(row["created_at"] or 0),
+            "updated_at": float(row["updated_at"] or 0),
+        }
+
+    @staticmethod
+    def public_user(user: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": user["id"],
+            "username": user["username"],
+            "display_name": user["display_name"],
+            "role": user["role"],
+            "status": user["status"],
+            "created_at": user["created_at"],
+        }
+
+    # ------------------------------------------------------------------
+    # Invites / Bootstrap / Recovery Tokens (Passwordless onboarding)
+    # ------------------------------------------------------------------
+
+    def create_invite(
+        self,
+        *,
+        purpose: str = "invite_member",
+        role: str = "member",
+        target_user_id: int | None = None,
+        ttl_seconds: int = 900,
+        note: str = "",
+        created_by_user_id: int | None = None,
+    ) -> dict[str, Any]:
+        if purpose not in {"bootstrap_admin", "invite_member", "recover_user"}:
+            raise ValueError("不支持的邀请类型")
+        if purpose == "bootstrap_admin":
+            role = "admin"
+        if purpose == "recover_user" and not target_user_id:
+            raise ValueError("恢复令牌必须指定目标用户")
+        ttl = max(60, min(86400 * 7, int(ttl_seconds)))
+        now = time.time()
+        exp = now + ttl
+        inv_id = secrets.token_hex(12)
+        code = "pinv_" + secrets.token_urlsafe(24)
+        code_hash = _sha256_hex(code)
+        with self.db.tx(write=True) as conn:
+            conn.execute(
+                "INSERT INTO auth_invites(id, code_hash, purpose, target_user_id, role, note, created_by_user_id, expires_at, used_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,0,?)",
+                (
+                    inv_id,
+                    code_hash,
+                    purpose,
+                    int(target_user_id or 0),
+                    "admin" if role == "admin" else "member",
+                    str(note or "").strip()[:80],
+                    int(created_by_user_id or 0),
+                    exp,
+                    now,
+                ),
+            )
+        return {
+            "id": inv_id,
+            "code": code,
+            "purpose": purpose,
+            "role": "admin" if role == "admin" else "member",
+            "target_user_id": int(target_user_id or 0),
+            "note": str(note or "").strip()[:80],
+            "expires_at": exp,
+            "created_at": now,
+        }
+
+    def list_active_invites(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id, purpose, target_user_id, role, note, created_by_user_id, expires_at, created_at "
+                "FROM auth_invites WHERE used_at=0 AND expires_at>? ORDER BY created_at DESC LIMIT 50",
+                (now,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def peek_invite(self, code: str) -> dict[str, Any] | None:
+        raw = str(code or "").strip()
+        if not raw:
+            return None
+        code_hash = _sha256_hex(raw)
+        now = time.time()
+        with self.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM auth_invites WHERE code_hash=? AND used_at=0 AND expires_at>?",
+                (code_hash, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _consume_invite_tx(self, conn, invite_id: str) -> bool:
+        now = time.time()
+        cur = conn.execute(
+            "UPDATE auth_invites SET used_at=? WHERE id=? AND used_at=0 AND expires_at>?",
+            (now, invite_id, now),
+        )
+        return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Dual-Token Sessions (Access Token + Rotating Refresh Token)
+    # ------------------------------------------------------------------
+
+    def _sign_access_token(self, user: dict[str, Any], session_id: str, auth_method: str, ttl: int = ACCESS_TOKEN_TTL_SECONDS) -> tuple[str, int]:
+        exp = int(time.time()) + max(60, int(ttl))
+        payload = {
+            "uid": int(user["id"]),
+            "role": str(user["role"]),
+            "ver": int(user["token_version"]),
+            "sid": session_id,
+            "amr": auth_method,
+            "exp": exp,
+        }
+        body_b64 = b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        sig = hmac.new(self.session_secret, f"v2.{body_b64}".encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        return f"v2.{body_b64}.{sig}", exp
+
+    def verify_access_token(self, token: str) -> SessionPrincipal | None:
+        raw = str(token or "").strip()
+        if not raw.startswith("v2."):
+            return None
+        parts = raw.split(".")
+        if len(parts) != 3:
+            return None
+        _, body_b64, sig = parts
+        expected = hmac.new(self.session_secret, f"v2.{body_b64}".encode("ascii"), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        try:
+            claims = json.loads(b64url_decode(body_b64).decode("utf-8"))
+        except Exception:
+            return None
+        exp = int(claims.get("exp") or 0)
+        if exp < int(time.time()):
+            return None
+        uid = int(claims.get("uid") or 0)
+        ver = int(claims.get("ver") or 0)
+        sid = str(claims.get("sid") or "")
+        if uid <= 0 or not sid:
+            return None
+
+        with self.db.tx(write=False) as conn:
+            user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not user or str(user["status"]) != "active":
+                return None
+            if int(user["token_version"] or 1) != ver:
+                return None
+            sess = conn.execute(
+                "SELECT id, revoked_at, expires_at FROM user_sessions WHERE id=? AND user_id=?",
+                (sid, uid),
+            ).fetchone()
+            if not sess or float(sess["revoked_at"] or 0) > 0 or float(sess["expires_at"] or 0) < time.time():
+                return None
+            key_rows = conn.execute(
+                "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC",
+                (uid,),
+            ).fetchall()
+            key_ids = tuple(int(r["id"]) for r in key_rows)
+
+        primary_key = key_ids[0] if key_ids else 0
+        return SessionPrincipal(
+            user_id=uid,
+            username=str(user["username"]),
+            display_name=str(user["display_name"] or user["username"]),
+            role=str(user["role"] or "member"),
+            session_id=sid,
+            primary_key_id=primary_key,
+            owned_key_ids=key_ids,
+        )
+
+    def issue_session(
+        self,
+        user: dict[str, Any],
+        *,
+        auth_method: str = "passkey",
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        sid = "sid_" + secrets.token_urlsafe(16)
+        refresh_token = "prt_" + secrets.token_urlsafe(32)
+        refresh_hash = _sha256_hex(refresh_token)
+        now = time.time()
+        refresh_exp = now + REFRESH_TOKEN_TTL_SECONDS
+
+        with self.db.tx(write=True) as conn:
+            self._ensure_user_primary_key(conn, int(user["id"]), str(user["username"]))
+            conn.execute(
+                "INSERT INTO user_sessions(id, user_id, refresh_hash, prev_refresh_hash, auth_method, device_name, device_id, ip, user_agent, expires_at, revoked_at, created_at, last_seen_at) "
+                "VALUES (?,?,?,'',?,?,?,?,?,?,0,?,?)",
+                (
+                    sid,
+                    int(user["id"]),
+                    refresh_hash,
+                    auth_method,
+                    str(device_name or "").strip()[:80],
+                    str(device_id or "").strip()[:80],
+                    str(ip or "").strip()[:64],
+                    str(user_agent or "").strip()[:180],
+                    refresh_exp,
+                    now,
+                    now,
+                ),
+            )
+            keys = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, name, token, channel_scope, created_at, last_used_at FROM push_keys WHERE user_id=? ORDER BY id ASC",
+                    (int(user["id"]),),
+                ).fetchall()
+            ]
+
+        access_token, access_exp = self._sign_access_token(user, sid, auth_method)
+        return {
+            "ok": True,
+            "access_token": access_token,
+            "token": access_token,
+            "expires_at": access_exp,
+            "refresh_token": refresh_token,
+            "refresh_expires_at": int(refresh_exp),
+            "session_id": sid,
+            "user": self.public_user(user),
+            "push_key": keys[0]["token"] if keys else "",
+            "keys": keys,
+        }
+
+    def refresh_session(
+        self,
+        refresh_token: str,
+        *,
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any] | None:
+        raw = str(refresh_token or "").strip()
+        if not raw.startswith("prt_"):
+            return None
+        rhash = _sha256_hex(raw)
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            sess = conn.execute(
+                "SELECT * FROM user_sessions WHERE refresh_hash=?",
+                (rhash,),
+            ).fetchone()
+            if not sess:
+                # Replay detection: if a previously rotated refresh token is reused, revoke the whole session.
+                replayed = conn.execute(
+                    "SELECT id, user_id FROM user_sessions WHERE prev_refresh_hash=?",
+                    (rhash,),
+                ).fetchone()
+                if replayed:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at=? WHERE id=?",
+                        (now, str(replayed["id"])),
+                    )
+                    logger.warning("Refresh token replay detected for session %s; revoked.", replayed["id"])
+                    self._notify_session_revoked(int(replayed["user_id"]), str(replayed["id"]))
+                return None
+
+            if float(sess["revoked_at"] or 0) > 0 or float(sess["expires_at"] or 0) < now:
+                return None
+
+            user_row = conn.execute("SELECT * FROM users WHERE id=?", (int(sess["user_id"]),)).fetchone()
+            if not user_row or str(user_row["status"]) != "active":
+                return None
+
+            new_refresh = "prt_" + secrets.token_urlsafe(32)
+            new_hash = _sha256_hex(new_refresh)
+            new_exp = now + REFRESH_TOKEN_TTL_SECONDS
+            conn.execute(
+                "UPDATE user_sessions SET prev_refresh_hash=?, refresh_hash=?, expires_at=?, last_seen_at=?, ip=?, user_agent=? WHERE id=?",
+                (
+                    rhash,
+                    new_hash,
+                    new_exp,
+                    now,
+                    str(ip or sess["ip"] or "")[:64],
+                    str(user_agent or sess["user_agent"] or "")[:180],
+                    str(sess["id"]),
+                ),
+            )
+            user = self._user_row_to_dict(user_row)
+            sid = str(sess["id"])
+            auth_method = str(sess["auth_method"] or "passkey")
+
+        access_token, access_exp = self._sign_access_token(user, sid, auth_method)
+        return {
+            "ok": True,
+            "access_token": access_token,
+            "token": access_token,
+            "expires_at": access_exp,
+            "refresh_token": new_refresh,
+            "refresh_expires_at": int(new_exp),
+            "session_id": sid,
+            "user": self.public_user(user),
+        }
+
+    def list_sessions(self, user_id: int, *, current_session_id: str = "") -> list[dict[str, Any]]:
+        now = time.time()
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id, auth_method, device_name, device_id, ip, created_at, last_seen_at, expires_at "
+                "FROM user_sessions WHERE user_id=? AND revoked_at=0 AND expires_at>? ORDER BY last_seen_at DESC",
+                (int(user_id), now),
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["is_current"] = (str(r["id"]) == current_session_id)
+                out.append(item)
+            return out
+
+    def revoke_session(self, user_id: int, session_id: str) -> bool:
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE user_sessions SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at=0",
+                (now, str(session_id), int(user_id)),
+            )
+            revoked = cur.rowcount > 0
+        if revoked:
+            self._notify_session_revoked(int(user_id), str(session_id))
+        return revoked
+
+    def revoke_all_user_sessions(self, user_id: int, *, except_session_id: str = "") -> int:
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            rows = conn.execute(
+                "SELECT id FROM user_sessions WHERE user_id=? AND revoked_at=0",
+                (int(user_id),),
+            ).fetchall()
+            target_sids = [str(r["id"]) for r in rows if str(r["id"]) != except_session_id]
+            if except_session_id:
+                conn.execute(
+                    "UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND id!=? AND revoked_at=0",
+                    (now, int(user_id), except_session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND revoked_at=0",
+                    (now, int(user_id)),
+                )
+                conn.execute(
+                    "UPDATE users SET token_version=token_version+1, updated_at=? WHERE id=?",
+                    (now, int(user_id)),
+                )
+        for sid in target_sids:
+            self._notify_session_revoked(int(user_id), sid)
+        return len(target_sids)
+
+    def _notify_session_revoked(self, user_id: int, session_id: str) -> None:
+        if self.hub is None:
+            return
+        try:
+            self.hub.publish(
+                "session_revoked",
+                {"session_id": session_id, "user_id": int(user_id)},
+                user_id=int(user_id),
+                session_id=session_id,
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # PKCE Auth Code Exchange (for iOS ASWebAuthenticationSession)
+    # ------------------------------------------------------------------
+
+    def create_auth_code(
+        self,
+        session_bundle: dict[str, Any],
+        *,
+        pkce_challenge: str = "",
+        redirect_uri: str = "poster://auth-callback",
+    ) -> str:
+        code = "pac_" + secrets.token_urlsafe(24)
+        code_hash = _sha256_hex(code)
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            conn.execute("DELETE FROM auth_codes WHERE expires_at<?", (now - 300,))
+            conn.execute(
+                "INSERT INTO auth_codes(code_hash, user_id, session_id, bundle_json, pkce_challenge, redirect_uri, expires_at, used_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?,0,?)",
+                (
+                    code_hash,
+                    int(session_bundle["user"]["id"]),
+                    str(session_bundle["session_id"]),
+                    json.dumps(session_bundle, ensure_ascii=False, separators=(",", ":")),
+                    str(pkce_challenge or "").strip()[:128],
+                    str(redirect_uri or "poster://auth-callback")[:200],
+                    now + AUTH_CODE_TTL_SECONDS,
+                    now,
+                ),
+            )
+        return code
+
+    def exchange_auth_code(self, code: str, *, pkce_verifier: str = "") -> dict[str, Any] | None:
+        raw = str(code or "").strip()
+        if not raw.startswith("pac_"):
+            return None
+        code_hash = _sha256_hex(raw)
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM auth_codes WHERE code_hash=? AND used_at=0 AND expires_at>?",
+                (code_hash, now),
+            ).fetchone()
+            if not row:
+                return None
+            expected_challenge = str(row["pkce_challenge"] or "")
+            if expected_challenge:
+                verifier = str(pkce_verifier or "").strip()
+                if not verifier:
+                    return None
+                actual = b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+                if not hmac.compare_digest(actual, expected_challenge):
+                    return None
+            cur = conn.execute(
+                "UPDATE auth_codes SET used_at=? WHERE code_hash=? AND used_at=0",
+                (now, code_hash),
+            )
+            if cur.rowcount == 0:
+                return None
+            return json.loads(str(row["bundle_json"]))
+
+    # ------------------------------------------------------------------
+    # Passkey Ceremonies (WebAuthn Level 2/3)
+    # ------------------------------------------------------------------
+
+    def _create_challenge(self, purpose: str, user_id: int | None, meta: dict[str, Any]) -> tuple[str, str]:
+        cid = "chg_" + secrets.token_urlsafe(16)
+        challenge = b64url_encode(secrets.token_bytes(32))
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            conn.execute("DELETE FROM auth_challenges WHERE expires_at<?", (now - 60,))
+            conn.execute(
+                "INSERT INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    cid,
+                    purpose,
+                    int(user_id or 0),
+                    challenge,
+                    json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+                    now + CHALLENGE_TTL_SECONDS,
+                    now,
+                ),
+            )
+        return cid, challenge
+
+    def _consume_challenge(self, challenge_id: str, expected_purpose: str) -> dict[str, Any]:
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM auth_challenges WHERE id=? AND purpose=? AND expires_at>?",
+                (str(challenge_id or "").strip(), expected_purpose, now),
+            ).fetchone()
+            if not row:
+                raise WebAuthnError("认证挑战已过期或无效，请重试")
+            conn.execute("DELETE FROM auth_challenges WHERE id=?", (row["id"],))
+            data = dict(row)
+            data["meta"] = json.loads(str(row["meta_json"] or "{}"))
+            return data
+
+    def begin_passkey_registration(
+        self,
+        *,
+        rp_id: str,
+        rp_name: str = "Poster",
+        invite_code: str = "",
+        current_user: dict[str, Any] | None = None,
+        username: str = "",
+        display_name: str = "",
+    ) -> dict[str, Any]:
+        exclude_ids: list[dict[str, Any]] = []
+        meta: dict[str, Any] = {"rp_id": rp_id}
+        user_id: int | None = None
+
+        if current_user is not None:
+            user_id = int(current_user["id"])
+            webauthn_uid = str(current_user["webauthn_user_handle"])
+            uname = str(current_user["username"])
+            dname = str(current_user["display_name"] or uname)
+            with self.db.tx(write=False) as conn:
+                for r in conn.execute("SELECT credential_id, transports FROM passkeys WHERE user_id=?", (user_id,)).fetchall():
+                    exclude_ids.append({
+                        "type": "public-key",
+                        "id": str(r["credential_id"]),
+                        "transports": json.loads(str(r["transports"] or '["internal"]')),
+                    })
+            meta["flow"] = "add_passkey"
+        else:
+            inv = self.peek_invite(invite_code)
+            if not inv:
+                raise ValueError("邀请码无效或已过期")
+            meta["invite_id"] = inv["id"]
+            meta["invite_purpose"] = inv["purpose"]
+            meta["invite_role"] = inv["role"]
+
+            if inv["purpose"] == "recover_user":
+                target = self.get_user(int(inv["target_user_id"]))
+                if not target:
+                    raise ValueError("待恢复账号不存在")
+                user_id = int(target["id"])
+                webauthn_uid = str(target["webauthn_user_handle"])
+                uname = str(target["username"])
+                dname = str(target["display_name"] or uname)
+                meta["flow"] = "recover"
+            else:
+                uname = _normalize_username(username)
+                if not _USERNAME_RE.fullmatch(uname):
+                    raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
+                if self.get_user_by_username(uname):
+                    raise ValueError(f"用户名已存在: {uname}")
+                dname = str(display_name or uname).strip()[:48] or uname
+                webauthn_uid = b64url_encode(secrets.token_bytes(32))
+                meta["flow"] = "signup"
+                meta["username"] = uname
+                meta["display_name"] = dname
+                meta["webauthn_user_handle"] = webauthn_uid
+
+        challenge_id, challenge = self._create_challenge("passkey_register", user_id, meta)
+        return {
+            "challenge_id": challenge_id,
+            "publicKey": {
+                "rp": {"id": rp_id, "name": rp_name or "Poster"},
+                "user": {
+                    "id": webauthn_uid,
+                    "name": uname,
+                    "displayName": dname,
+                },
+                "challenge": challenge,
+                "pubKeyCredParams": [
+                    {"type": "public-key", "alg": -7},    # ES256 (Apple Passkey default)
+                    {"type": "public-key", "alg": -257},  # RS256 fallback
+                ],
+                "timeout": CHALLENGE_TTL_SECONDS * 1000,
+                "attestation": "none",
+                "excludeCredentials": exclude_ids,
+                "authenticatorSelection": {
+                    "residentKey": "required",
+                    "requireResidentKey": True,
+                    "userVerification": "required",
+                },
+            },
+        }
+
+    def finish_passkey_registration(
+        self,
+        *,
+        challenge_id: str,
+        credential: dict[str, Any],
+        expected_origins: set[str],
+        expected_rp_id: str,
+        name: str = "",
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+        require_uv: bool = True,
+    ) -> dict[str, Any]:
+        chg = self._consume_challenge(challenge_id, "passkey_register")
+        resp = credential.get("response") or {}
+        verified = verify_registration_response(
+            client_data_json_b64=str(resp.get("clientDataJSON") or ""),
+            attestation_object_b64=str(resp.get("attestationObject") or ""),
+            expected_challenge=str(chg["challenge"]),
+            expected_origins=expected_origins,
+            expected_rp_id=expected_rp_id,
+            require_uv=require_uv,
+        )
+
+        meta = chg["meta"]
+        flow = str(meta.get("flow") or "")
+        now = time.time()
+        pk_id = "pk_" + secrets.token_urlsafe(12)
+        pk_name = str(name or device_name or "Apple 通行密钥").strip()[:64] or "Apple 通行密钥"
+        transports = credential.get("transports")
+        if not isinstance(transports, list):
+            transports = ["internal"]
+        transports_json = json.dumps([str(t)[:24] for t in transports[:6]])
+
+        with self.db.tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM passkeys WHERE credential_id=?", (verified["credential_id"],)).fetchone():
+                raise WebAuthnError("该通行密钥已绑定")
+
+            if flow == "signup":
+                invite_id = str(meta.get("invite_id") or "")
+                if not self._consume_invite_tx(conn, invite_id):
+                    raise ValueError("邀请码已被使用或已过期")
+                uname = str(meta["username"])
+                dname = str(meta.get("display_name") or uname)
+                role = "admin" if meta.get("invite_role") == "admin" else "member"
+                handle = str(meta["webauthn_user_handle"])
+                is_first_user = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+                cur = conn.execute(
+                    "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (uname, dname, "admin" if is_first_user else role, "active", handle, 1, now, now),
+                )
+                uid = int(cur.lastrowid)
+                self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=is_first_user)
+            elif flow == "recover":
+                invite_id = str(meta.get("invite_id") or "")
+                if not self._consume_invite_tx(conn, invite_id):
+                    raise ValueError("恢复码已被使用或已过期")
+                uid = int(chg["user_id"])
+            elif flow == "add_passkey":
+                uid = int(chg["user_id"])
+            else:
+                raise WebAuthnError("未知注册流程")
+
+            conn.execute(
+                "INSERT INTO passkeys(id, user_id, name, credential_id, public_key_cose, sign_count, transports, backup_eligible, backup_state, aaguid, created_at, last_used_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    pk_id,
+                    uid,
+                    pk_name,
+                    verified["credential_id"],
+                    verified["public_key_cose"],
+                    int(verified["sign_count"]),
+                    transports_json,
+                    1 if verified["backup_eligible"] else 0,
+                    1 if verified["backup_state"] else 0,
+                    verified["aaguid"],
+                    now,
+                    now,
+                ),
+            )
+            user_row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            user = self._user_row_to_dict(user_row)
+
+        if flow == "recover":
+            self.revoke_all_user_sessions(user["id"])
+            user = self.get_user(user["id"]) or user
+
+        bundle = self.issue_session(
+            user,
+            auth_method="passkey",
+            device_name=device_name or pk_name,
+            device_id=device_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+        bundle["passkey"] = {
+            "id": pk_id,
+            "name": pk_name,
+            "credential_id": verified["credential_id"],
+            "backup_state": bool(verified["backup_state"]),
+            "created_at": now,
+        }
+        return bundle
+
+    def begin_passkey_login(self, *, rp_id: str, username: str = "") -> dict[str, Any]:
+        allow_creds: list[dict[str, Any]] = []
+        uid: int | None = None
+        if username:
+            user = self.get_user_by_username(username)
+            if user and user["status"] == "active":
+                uid = int(user["id"])
+                with self.db.tx(write=False) as conn:
+                    for r in conn.execute("SELECT credential_id, transports FROM passkeys WHERE user_id=?", (uid,)).fetchall():
+                        allow_creds.append({
+                            "type": "public-key",
+                            "id": str(r["credential_id"]),
+                            "transports": json.loads(str(r["transports"] or '["internal"]')),
+                        })
+
+        challenge_id, challenge = self._create_challenge("passkey_login", uid, {"rp_id": rp_id})
+        pub: dict[str, Any] = {
+            "challenge": challenge,
+            "rpId": rp_id,
+            "timeout": CHALLENGE_TTL_SECONDS * 1000,
+            "userVerification": "required",
+        }
+        if allow_creds:
+            pub["allowCredentials"] = allow_creds
+        return {"challenge_id": challenge_id, "publicKey": pub}
+
+    def finish_passkey_login(
+        self,
+        *,
+        challenge_id: str,
+        credential: dict[str, Any],
+        expected_origins: set[str],
+        expected_rp_id: str,
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+        require_uv: bool = True,
+    ) -> dict[str, Any]:
+        chg = self._consume_challenge(challenge_id, "passkey_login")
+        cred_id = str(credential.get("rawId") or credential.get("id") or "").strip()
+        if not cred_id:
+            raise WebAuthnError("缺少 credential id")
+
+        with self.db.tx(write=False) as conn:
+            pk_row = conn.execute(
+                "SELECT * FROM passkeys WHERE credential_id=?",
+                (cred_id,),
+            ).fetchone()
+            if not pk_row:
+                raise WebAuthnError("未找到对应的通行密钥")
+            user_row = conn.execute(
+                "SELECT * FROM users WHERE id=?",
+                (int(pk_row["user_id"]),),
+            ).fetchone()
+            if not user_row or str(user_row["status"]) != "active":
+                raise WebAuthnError("账号已停用或不存在")
+
+        resp = credential.get("response") or {}
+        verified = verify_authentication_response(
+            client_data_json_b64=str(resp.get("clientDataJSON") or ""),
+            authenticator_data_b64=str(resp.get("authenticatorData") or ""),
+            signature_b64=str(resp.get("signature") or ""),
+            public_key_cose=bytes(pk_row["public_key_cose"]),
+            stored_sign_count=int(pk_row["sign_count"] or 0),
+            expected_challenge=str(chg["challenge"]),
+            expected_origins=expected_origins,
+            expected_rp_id=expected_rp_id,
+            require_uv=require_uv,
+        )
+
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            conn.execute(
+                "UPDATE passkeys SET sign_count=?, backup_eligible=?, backup_state=?, last_used_at=? WHERE id=?",
+                (
+                    int(verified["sign_count"]),
+                    1 if verified["backup_eligible"] else 0,
+                    1 if verified["backup_state"] else 0,
+                    now,
+                    str(pk_row["id"]),
+                ),
+            )
+
+        user = self._user_row_to_dict(user_row)
+        return self.issue_session(
+            user,
+            auth_method="passkey",
+            device_name=device_name or str(pk_row["name"] or ""),
+            device_id=device_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+
+    def list_passkeys(self, user_id: int) -> list[dict[str, Any]]:
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id, name, credential_id, transports, backup_eligible, backup_state, aaguid, created_at, last_used_at "
+                "FROM passkeys WHERE user_id=? ORDER BY created_at ASC",
+                (int(user_id),),
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["transports"] = json.loads(str(r["transports"] or "[]"))
+                item["backup_eligible"] = bool(r["backup_eligible"])
+                item["backup_state"] = bool(r["backup_state"])
+                out.append(item)
+            return out
+
+    def rename_passkey(self, user_id: int, passkey_id: str, name: str) -> bool:
+        clean = str(name or "").strip()[:64]
+        if not clean:
+            raise ValueError("通行密钥名称不能为空")
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE passkeys SET name=? WHERE id=? AND user_id=?",
+                (clean, str(passkey_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_passkey(self, user_id: int, passkey_id: str) -> bool:
+        with self.db.tx(write=True) as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (int(user_id),)).fetchone()[0])
+            if cnt <= 1:
+                raise ValueError("至少需要保留一把通行密钥，防止账号无法登录")
+            cur = conn.execute(
+                "DELETE FROM passkeys WHERE id=? AND user_id=?",
+                (str(passkey_id), int(user_id)),
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Multi-Device Preferences Sync (including global Quiet Hours)
+    # ------------------------------------------------------------------
+
+    def get_preferences(self, user_id: int) -> dict[str, Any]:
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT pref_key, value_json, rev, updated_at FROM user_preferences WHERE user_id=?",
+                (int(user_id),),
+            ).fetchall()
+            prefs: dict[str, Any] = {}
+            revs: dict[str, int] = {}
+            for r in rows:
+                try:
+                    prefs[str(r["pref_key"])] = json.loads(str(r["value_json"]))
+                except Exception:
+                    continue
+                revs[str(r["pref_key"])] = int(r["rev"] or 1)
+            return {"preferences": prefs, "revs": revs}
+
+    def patch_preferences(
+        self,
+        user_id: int,
+        updates: dict[str, Any],
+        *,
+        origin_device_id: str = "",
+    ) -> dict[str, Any]:
+        if not isinstance(updates, dict):
+            raise ValueError("preferences 须为 JSON 对象")
+        clean_updates: dict[str, Any] = {}
+        for k, v in updates.items():
+            key = str(k).strip()
+            if key not in SYNCABLE_PREFERENCE_KEYS:
+                continue
+            clean_updates[key] = v
+        if not clean_updates:
+            return self.get_preferences(user_id)
+
+        now = time.time()
+        changed: dict[str, Any] = {}
+        with self.db.tx(write=True) as conn:
+            for key, val in clean_updates.items():
+                val_json = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+                existing = conn.execute(
+                    "SELECT value_json, rev FROM user_preferences WHERE user_id=? AND pref_key=?",
+                    (int(user_id), key),
+                ).fetchone()
+                if existing and str(existing["value_json"]) == val_json:
+                    continue
+                next_rev = (int(existing["rev"]) + 1) if existing else 1
+                conn.execute(
+                    "INSERT INTO user_preferences(user_id, pref_key, value_json, rev, updated_at, updated_by_device) "
+                    "VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(user_id, pref_key) DO UPDATE SET value_json=excluded.value_json, "
+                    "rev=excluded.rev, updated_at=excluded.updated_at, updated_by_device=excluded.updated_by_device",
+                    (int(user_id), key, val_json, next_rev, now, str(origin_device_id or "")[:80]),
+                )
+                changed[key] = val
+
+        if changed:
+            self.append_sync_event(
+                user_id=int(user_id),
+                owner_key_id=0,
+                entity_type="preference",
+                entity_id="preferences",
+                op="upsert",
+                payload={"preferences": changed},
+                origin_device_id=origin_device_id,
+            )
+        return self.get_preferences(user_id)
+
+    def get_global_quiet_hours(self, user_id: int) -> tuple[bool, str, str]:
+        prefs = self.get_preferences(user_id)["preferences"]
+        enabled = bool(prefs.get("quiet_hours_enabled", False))
+        start = str(prefs.get("quiet_hours_start") or "").strip()
+        end = str(prefs.get("quiet_hours_end") or "").strip()
+        return enabled, start, end
+
+    # ------------------------------------------------------------------
+    # Multi-Device Viewing History Sync
+    # ------------------------------------------------------------------
+
+    def list_view_history(self, user_id: int, limit: int = VIEW_HISTORY_MAX_ENTRIES) -> list[dict[str, Any]]:
+        cap = max(1, min(VIEW_HISTORY_MAX_ENTRIES, int(limit)))
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT item_id AS id, message_id, kind, card_key, channel, title, subtitle, summary, image, starred, viewed_at "
+                "FROM user_view_history WHERE user_id=? ORDER BY viewed_at DESC LIMIT ?",
+                (int(user_id), cap),
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["starred"] = bool(r["starred"])
+                out.append(item)
+            return out
+
+    def record_view_history(
+        self,
+        user_id: int,
+        item: dict[str, Any],
+        *,
+        origin_device_id: str = "",
+    ) -> dict[str, Any]:
+        kind = "live_card" if str(item.get("kind") or "") == "live_card" else "message"
+        msg_id = int(item.get("message_id") or 0)
+        card_key = str(item.get("card_key") or "").strip()[:80]
+        item_id = str(item.get("id") or "").strip()
+        if not item_id:
+            item_id = f"card:{card_key}" if (kind == "live_card" and card_key) else f"msg:{msg_id}"
+        if not item_id or item_id in ("msg:0", "card:"):
+            raise ValueError("无效的查看历史条目")
+        viewed_at = float(item.get("viewed_at") or time.time())
+        record = {
+            "id": item_id[:96],
+            "message_id": msg_id,
+            "kind": kind,
+            "card_key": card_key,
+            "channel": str(item.get("channel") or "")[:64],
+            "title": str(item.get("title") or "")[:160],
+            "subtitle": str(item.get("subtitle") or "")[:160],
+            "summary": str(item.get("summary") or "")[:160],
+            "image": str(item.get("image") or "")[:300],
+            "starred": bool(item.get("starred", False)),
+            "viewed_at": viewed_at,
+        }
+        with self.db.tx(write=True) as conn:
+            conn.execute(
+                "INSERT INTO user_view_history(user_id, item_id, message_id, kind, card_key, channel, title, subtitle, summary, image, starred, viewed_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(user_id, item_id) DO UPDATE SET "
+                "message_id=excluded.message_id, kind=excluded.kind, card_key=excluded.card_key, channel=excluded.channel, "
+                "title=excluded.title, subtitle=excluded.subtitle, summary=excluded.summary, image=excluded.image, "
+                "starred=excluded.starred, viewed_at=MAX(user_view_history.viewed_at, excluded.viewed_at)",
+                (
+                    int(user_id),
+                    record["id"],
+                    record["message_id"],
+                    record["kind"],
+                    record["card_key"],
+                    record["channel"],
+                    record["title"],
+                    record["subtitle"],
+                    record["summary"],
+                    record["image"],
+                    1 if record["starred"] else 0,
+                    record["viewed_at"],
+                ),
+            )
+            conn.execute(
+                "DELETE FROM user_view_history WHERE user_id=? AND item_id NOT IN ("
+                "SELECT item_id FROM user_view_history WHERE user_id=? ORDER BY viewed_at DESC LIMIT ?)",
+                (int(user_id), int(user_id), VIEW_HISTORY_MAX_ENTRIES),
+            )
+        self.append_sync_event(
+            user_id=int(user_id),
+            owner_key_id=0,
+            entity_type="view_history",
+            entity_id=record["id"],
+            op="upsert",
+            payload={"item": record},
+            origin_device_id=origin_device_id,
+        )
+        return record
+
+    def remove_view_history(self, user_id: int, item_id: str, *, origin_device_id: str = "") -> bool:
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "DELETE FROM user_view_history WHERE user_id=? AND item_id=?",
+                (int(user_id), str(item_id)),
+            )
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.append_sync_event(
+                user_id=int(user_id),
+                owner_key_id=0,
+                entity_type="view_history",
+                entity_id=str(item_id),
+                op="delete",
+                payload={"id": str(item_id)},
+                origin_device_id=origin_device_id,
+            )
+        return deleted
+
+    def clear_view_history(self, user_id: int, *, origin_device_id: str = "") -> int:
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute("DELETE FROM user_view_history WHERE user_id=?", (int(user_id),))
+            deleted = cur.rowcount
+        self.append_sync_event(
+            user_id=int(user_id),
+            owner_key_id=0,
+            entity_type="view_history",
+            entity_id="all",
+            op="clear",
+            payload={},
+            origin_device_id=origin_device_id,
+        )
+        return deleted
+
+    # ------------------------------------------------------------------
+    # Persistent Delta Sync Log (sync_events)
+    # ------------------------------------------------------------------
+
+    def latest_sync_seq(self, *, user_id: int | None = None, owner_key_id: int | None = None) -> int:
+        with self.db.tx(write=False) as conn:
+            if user_id and int(user_id) > 0:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE user_id=?",
+                    (int(user_id),),
+                ).fetchone()
+            elif owner_key_id is not None and int(owner_key_id) > 0:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE owner_key_id=?",
+                    (int(owner_key_id),),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM sync_events").fetchone()
+            return int(row[0] if row else 0)
+
+    def append_sync_event(
+        self,
+        *,
+        user_id: int = 0,
+        owner_key_id: int = 0,
+        entity_type: str,
+        entity_id: str,
+        op: str,
+        payload: dict[str, Any],
+        origin_device_id: str = "",
+    ) -> int:
+        uid = int(user_id or 0)
+        oid = int(owner_key_id or 0)
+        if uid == 0 and oid > 0:
+            uid = int(self.user_id_for_owner_key(oid) or 0)
+        now = time.time()
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "INSERT INTO sync_events(user_id, owner_key_id, entity_type, entity_id, op, payload_json, origin_device_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    uid,
+                    oid,
+                    str(entity_type),
+                    str(entity_id),
+                    str(op),
+                    payload_json,
+                    str(origin_device_id or "")[:80],
+                    now,
+                ),
+            )
+            seq = int(cur.lastrowid)
+            # Periodic lightweight pruning (every 100 events)
+            if seq % 100 == 0:
+                conn.execute(
+                    "DELETE FROM sync_events WHERE created_at<?",
+                    (now - SYNC_EVENT_RETENTION_SECONDS,),
+                )
+                if uid > 0:
+                    conn.execute(
+                        "DELETE FROM sync_events WHERE user_id=? AND seq NOT IN ("
+                        "SELECT seq FROM sync_events WHERE user_id=? ORDER BY seq DESC LIMIT ?)",
+                        (uid, uid, SYNC_EVENT_MAX_PER_USER),
+                    )
+
+        event_obj = {
+            "seq": seq,
+            "entity_type": str(entity_type),
+            "entity_id": str(entity_id),
+            "op": str(op),
+            "payload": payload,
+            "origin_device_id": str(origin_device_id or ""),
+            "created_at": now,
+        }
+        if self.hub is not None:
+            try:
+                self.hub.publish(
+                    "sync_delta",
+                    event_obj,
+                    owner_key_id=(oid if oid > 0 else None),
+                    user_id=(uid if uid > 0 else None),
+                )
+            except Exception:
+                pass
+        return seq
+
+    def get_sync_delta(
+        self,
+        *,
+        since_seq: int,
+        user_id: int | None = None,
+        owner_key_id: int | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        cap = max(1, min(500, int(limit)))
+        since = max(0, int(since_seq))
+        with self.db.tx(write=False) as conn:
+            if user_id and int(user_id) > 0:
+                where = "user_id=?"
+                params: list[Any] = [int(user_id)]
+            elif owner_key_id is not None and int(owner_key_id) > 0:
+                where = "owner_key_id=?"
+                params = [int(owner_key_id)]
+            else:
+                where = "1=1"
+                params = []
+
+            bounds = conn.execute(
+                f"SELECT COALESCE(MIN(seq), 0) AS min_seq, COALESCE(MAX(seq), 0) AS max_seq FROM sync_events WHERE {where}",
+                params,
+            ).fetchone()
+            min_seq = int(bounds["min_seq"] or 0)
+            latest_seq = int(bounds["max_seq"] or 0)
+
+            if since > 0 and min_seq > 0 and since < min_seq - 1:
+                return {
+                    "events": [],
+                    "latest_seq": latest_seq,
+                    "min_seq": min_seq,
+                    "reset_required": True,
+                    "has_more": False,
+                }
+
+            rows = conn.execute(
+                f"SELECT seq, entity_type, entity_id, op, payload_json, origin_device_id, created_at "
+                f"FROM sync_events WHERE {where} AND seq>? ORDER BY seq ASC LIMIT ?",
+                params + [since, cap + 1],
+            ).fetchall()
+
+        has_more = len(rows) > cap
+        rows = rows[:cap]
+        events = []
+        for r in rows:
+            try:
+                payload = json.loads(str(r["payload_json"] or "{}"))
+            except Exception:
+                payload = {}
+            events.append({
+                "seq": int(r["seq"]),
+                "entity_type": str(r["entity_type"]),
+                "entity_id": str(r["entity_id"]),
+                "op": str(r["op"]),
+                "payload": payload,
+                "origin_device_id": str(r["origin_device_id"] or ""),
+                "created_at": float(r["created_at"] or 0),
+            })
+
+        return {
+            "events": events,
+            "latest_seq": latest_seq,
+            "min_seq": min_seq,
+            "reset_required": False,
+            "has_more": has_more,
+        }

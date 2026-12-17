@@ -1,0 +1,378 @@
+"""End-to-end tests for Passwordless Passkey Auth, PKCE handoff & Multi-Device Real-time Sync."""
+from __future__ import annotations
+
+import hashlib
+import http.client
+import json
+import os
+import secrets
+import struct
+import tempfile
+import threading
+import time
+import unittest
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from poster.apns import APNsConfig
+from poster.db import PosterDB
+from poster.server import PosterHTTPServer
+from poster.service import PosterService
+from poster.webauthn import b64url_encode, cbor_encode
+
+
+def _make_es256_keypair():
+    priv = ec.generate_private_key(ec.SECP256R1())
+    nums = priv.public_key().public_numbers()
+    x = nums.x.to_bytes(32, "big")
+    y = nums.y.to_bytes(32, "big")
+    cose_key = cbor_encode({1: 2, 3: -7, -1: 1, -2: x, -3: y})
+    return priv, cose_key
+
+
+def _build_registration_credential(
+    *,
+    rp_id: str,
+    origin: str,
+    challenge: str,
+    cred_id: bytes,
+    cose_key: bytes,
+    flags: int = 0x45,  # UP | UV | AT
+    sign_count: int = 0,
+) -> dict:
+    client_data = json.dumps(
+        {"type": "webauthn.create", "challenge": challenge, "origin": origin},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    aaguid = bytes(16)
+    auth_data = (
+        rp_hash
+        + bytes([flags])
+        + struct.pack("!I", sign_count)
+        + aaguid
+        + struct.pack("!H", len(cred_id))
+        + cred_id
+        + cose_key
+    )
+    att_obj = cbor_encode({"fmt": "none", "attStmt": {}, "authData": auth_data})
+    cid_b64 = b64url_encode(cred_id)
+    return {
+        "id": cid_b64,
+        "rawId": cid_b64,
+        "type": "public-key",
+        "transports": ["internal"],
+        "response": {
+            "clientDataJSON": b64url_encode(client_data),
+            "attestationObject": b64url_encode(att_obj),
+        },
+    }
+
+
+def _build_assertion_credential(
+    *,
+    rp_id: str,
+    origin: str,
+    challenge: str,
+    cred_id: bytes,
+    priv_key,
+    flags: int = 0x05,  # UP | UV
+    sign_count: int = 0,
+) -> dict:
+    client_data = json.dumps(
+        {"type": "webauthn.get", "challenge": challenge, "origin": origin},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    rp_hash = hashlib.sha256(rp_id.encode("utf-8")).digest()
+    auth_data = rp_hash + bytes([flags]) + struct.pack("!I", sign_count)
+    signed = auth_data + hashlib.sha256(client_data).digest()
+    sig = priv_key.sign(signed, ec.ECDSA(hashes.SHA256()))
+    cid_b64 = b64url_encode(cred_id)
+    return {
+        "id": cid_b64,
+        "rawId": cid_b64,
+        "type": "public-key",
+        "response": {
+            "clientDataJSON": b64url_encode(client_data),
+            "authenticatorData": b64url_encode(auth_data),
+            "signature": b64url_encode(sig),
+        },
+    }
+
+
+class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "poster.db")
+        self.apns_calls: list[dict] = []
+
+        def fake_apns_sender(token, payload, **kwargs):
+            self.apns_calls.append({"token": token, "payload": payload, "kwargs": kwargs})
+            return {"ok": True, "status": 200, "gone": False, "reason": "", "apns_id": "ok", "error": ""}
+
+        apns_cfg = APNsConfig(
+            key_id="KEY1234567",
+            team_id="TEAM123456",
+            bundle_id="me.level6.poster.ios",
+            private_key_pem="dummy",
+            default_env="sandbox",
+        )
+        self.db = PosterDB(self.db_path)
+        self.svc = PosterService(
+            self.db,
+            start_background=False,
+            apns_sender=fake_apns_sender,
+            apns_config=apns_cfg,
+        )
+        self.server = PosterHTTPServer(("127.0.0.1", 0), self.svc, admin_password="")
+        self.server.passkey_rp_id = "poster.example.com"
+        self.server.apple_app_ids = ["TEAM123456.me.level6.poster.ios"]
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.svc.shutdown()
+        self._tmp.cleanup()
+
+    def _req(self, method: str, path: str, body=None, headers=None) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = {"Host": "poster.example.com"}
+        if headers:
+            hdrs.update(headers)
+        raw = None
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        try:
+            parsed = json.loads(data.decode("utf-8")) if data else {}
+        except Exception:
+            parsed = {"_raw": data.decode("utf-8", errors="replace")}
+        return resp.status, parsed
+
+    def _register_admin_with_passkey(self, username: str = "alice"):
+        inv = self.svc.auth.create_invite(purpose="bootstrap_admin", role="admin", ttl_seconds=600)
+        st, opt = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"invite_code": inv["code"], "username": username, "display_name": "Alice"},
+        )
+        self.assertEqual(st, 200, opt)
+        priv, cose_key = _make_es256_keypair()
+        cred_id = secrets.token_bytes(32)
+        cred = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt["publicKey"]["challenge"],
+            cred_id=cred_id,
+            cose_key=cose_key,
+        )
+        verifier = b64url_encode(secrets.token_bytes(32))
+        pkce_chg = b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        st, reg = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {
+                "challenge_id": opt["challenge_id"],
+                "name": "Alice iPhone",
+                "credential": cred,
+                "pkce_challenge": pkce_chg,
+                "redirect_uri": "poster://auth-callback",
+                "device_name": "iPhone 16",
+                "device_id": "dev-iphone",
+            },
+        )
+        self.assertEqual(st, 200, reg)
+        self.assertTrue(reg["auth_code"].startswith("pac_"))
+
+        # Wrong verifier fails
+        st_bad, _ = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": "wrong"})
+        self.assertEqual(st_bad, 401)
+
+        # Correct PKCE verifier succeeds once
+        st, bundle = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": verifier})
+        self.assertEqual(st, 200, bundle)
+        self.assertTrue(bundle["access_token"].startswith("v2."))
+        self.assertTrue(bundle["refresh_token"].startswith("prt_"))
+
+        # Replaying auth_code fails
+        st_replay, _ = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": verifier})
+        self.assertEqual(st_replay, 401)
+        return bundle, priv, cred_id
+
+    def test_aasa_and_auth_page(self) -> None:
+        st, aasa = self._req("GET", "/.well-known/apple-app-site-association")
+        self.assertEqual(st, 200)
+        self.assertEqual(aasa["webcredentials"]["apps"], ["TEAM123456.me.level6.poster.ios"])
+
+        st_html, page = self._req("GET", "/auth/passkey?mode=login&state=xyz")
+        self.assertEqual(st_html, 200)
+        self.assertIn("navigator.credentials", page["_raw"])
+
+    def test_passkey_full_lifecycle_sessions_and_replay_protection(self) -> None:
+        bundle, priv, cred_id = self._register_admin_with_passkey("alice")
+        hdr = {"Authorization": f"Bearer {bundle['access_token']}"}
+
+        # Status shows passkey_only + authenticated user
+        st, status = self._req("GET", "/api/app/auth/status", headers=hdr)
+        self.assertEqual(st, 200)
+        self.assertEqual(status["auth_mode"], "passkey_only")
+        self.assertTrue(status["authenticated"])
+        self.assertEqual(status["user"]["username"], "alice")
+
+        # Cannot delete last passkey
+        st, me = self._req("GET", "/api/app/auth/me", headers=hdr)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(me["passkeys"]), 1)
+        pk_id = me["passkeys"][0]["id"]
+        st_del, _ = self._req("DELETE", f"/api/app/auth/passkeys/{pk_id}", headers=hdr)
+        self.assertEqual(st_del, 400)
+
+        # Rename passkey works
+        st_ren, ren = self._req("PATCH", f"/api/app/auth/passkeys/{pk_id}", {"name": "iCloud 主通行密钥"}, headers=hdr)
+        self.assertEqual(st_ren, 200)
+        self.assertTrue(ren["ok"])
+
+        # Login on second device (iPad) using synced passkey (sign_count=0 allowed for synced passkeys)
+        st, lopt = self._req("POST", "/api/app/auth/passkey/login/options", {})
+        self.assertEqual(st, 200)
+        assertion = _build_assertion_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=lopt["publicKey"]["challenge"],
+            cred_id=cred_id,
+            priv_key=priv,
+            sign_count=0,
+        )
+        st, ipad_bundle = self._req(
+            "POST",
+            "/api/app/auth/passkey/login/verify",
+            {
+                "challenge_id": lopt["challenge_id"],
+                "credential": assertion,
+                "device_name": "iPad Pro",
+                "device_id": "dev-ipad",
+            },
+        )
+        self.assertEqual(st, 200, ipad_bundle)
+        self.assertEqual(ipad_bundle["user"]["username"], "alice")
+
+        # Refresh token rotation + replay detection
+        old_rt = ipad_bundle["refresh_token"]
+        st, ref1 = self._req("POST", "/api/app/auth/refresh", {"refresh_token": old_rt})
+        self.assertEqual(st, 200, ref1)
+        self.assertNotEqual(ref1["refresh_token"], old_rt)
+
+        # Replaying old_rt triggers session revocation!
+        st_rep, _ = self._req("POST", "/api/app/auth/refresh", {"refresh_token": old_rt})
+        self.assertEqual(st_rep, 401)
+        st_after, _ = self._req("GET", "/api/app/auth/me", headers={"Authorization": f"Bearer {ref1['access_token']}"})
+        self.assertEqual(st_after, 401)
+
+    def test_multi_device_preferences_history_delta_and_silent_badge_sync(self) -> None:
+        bundle, _, _ = self._register_admin_with_passkey("bob")
+        hdr_iphone = {
+            "Authorization": f"Bearer {bundle['access_token']}",
+            "X-Poster-Device-Id": "dev-iphone",
+        }
+        push_key = bundle["push_key"]
+
+        # Register two APNs devices (iPhone & iPad) for the mailbox
+        owner_id = self.svc.verify_push_key(push_key)["id"]
+        self.svc.register_device(
+            {"channel_type": "apns", "apns_token": "a" * 64, "device_id": "dev-iphone", "name": "iPhone"},
+            owner_key_id=owner_id,
+        )
+        self.svc.register_device(
+            {"channel_type": "apns", "apns_token": "b" * 64, "device_id": "dev-ipad", "name": "iPad"},
+            owner_key_id=owner_id,
+        )
+
+        # Bootstrap baseline seq
+        st, boot = self._req("GET", "/api/app/bootstrap", headers=hdr_iphone)
+        self.assertEqual(st, 200)
+        base_seq = boot["latest_seq"]
+
+        # 1. Patch global quiet hours + theme preferences (all day quiet window 00:00-23:59)
+        st, pref = self._req(
+            "PATCH",
+            "/api/app/preferences",
+            {
+                "preferences": {
+                    "quiet_hours_enabled": True,
+                    "quiet_hours_start": "00:00",
+                    "quiet_hours_end": "23:59",
+                    "badge_mode": "important",
+                    "accent_theme": "indigo",
+                    "app_lock_enabled": True,  # local-only, must be ignored
+                }
+            },
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(pref["preferences"]["quiet_hours_enabled"])
+        self.assertEqual(pref["preferences"]["accent_theme"], "indigo")
+        self.assertNotIn("app_lock_enabled", pref["preferences"])
+
+        # Push active message during global quiet hours -> suppressed to passive (no alert APNs)
+        self.apns_calls.clear()
+        res_push = self.svc.push(
+            {"title": "Quiet Test", "body": "should be silent", "channel": "alerts"},
+            owner_key_id=owner_id,
+            sync_delivery=True,
+        )
+        self.assertEqual(res_push["delivery"]["dispatched"], 0)
+        msg_id = res_push["message"]["id"]
+
+        # 2. Record viewing history on iPhone
+        st, hist_res = self._req(
+            "POST",
+            "/api/app/history",
+            {
+                "id": f"msg:{msg_id}",
+                "message_id": msg_id,
+                "kind": "message",
+                "channel": "alerts",
+                "title": "Quiet Test",
+                "summary": "should be silent",
+            },
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200, hist_res)
+
+        # 3. Mark message read on iPhone -> triggers silent APNs badge sync ONLY to iPad!
+        self.apns_calls.clear()
+        st, mut = self._req("POST", f"/api/app/messages/{msg_id}/read", {}, headers=hdr_iphone)
+        self.assertEqual(st, 200, mut)
+        # Wait briefly for thread pool silent badge dispatch
+        time.sleep(0.15)
+        self.assertEqual(len(self.apns_calls), 1)
+        self.assertEqual(self.apns_calls[0]["token"], "b" * 64)
+        self.assertEqual(self.apns_calls[0]["kwargs"]["push_type"], "background")
+        self.assertEqual(self.apns_calls[0]["payload"]["aps"]["badge"], 0)
+
+        # 4. iPad calls /api/app/sync/delta?since=base_seq and receives preference + message + history + read deltas!
+        st, delta = self._req("GET", f"/api/app/sync/delta?since={base_seq}", headers=hdr_iphone)
+        self.assertEqual(st, 200, delta)
+        self.assertFalse(delta["reset_required"])
+        entity_types = [e["entity_type"] for e in delta["events"]]
+        self.assertIn("preference", entity_types)
+        self.assertIn("message", entity_types)
+        self.assertIn("view_history", entity_types)
+
+        # History GET reflects synced entry
+        st, hist_list = self._req("GET", "/api/app/history", headers=hdr_iphone)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(hist_list["items"]), 1)
+        self.assertEqual(hist_list["items"][0]["id"], f"msg:{msg_id}")
+
+
+if __name__ == "__main__":
+    unittest.main()

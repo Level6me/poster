@@ -1,0 +1,619 @@
+"""Pure-Python WebAuthn / Passkey verification (ES256 & RS256 via cryptography) + minimal HTTPS auth page."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import struct
+from typing import Any
+from urllib.parse import urlsplit
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+
+
+# ---------------------------------------------------------------------------
+# Base64URL helpers
+# ---------------------------------------------------------------------------
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(text: str) -> bytes:
+    raw = str(text or "").strip()
+    if not raw:
+        return b""
+    pad = (-len(raw)) % 4
+    return base64.urlsafe_b64decode(raw + ("=" * pad))
+
+
+# ---------------------------------------------------------------------------
+# Minimal RFC 8949 CBOR decoder (covers WebAuthn attestationObject & COSE keys)
+# ---------------------------------------------------------------------------
+
+class CBORDecodeError(ValueError):
+    """Raised when CBOR binary payload is malformed."""
+
+
+def _cbor_read_uint(data: bytes, pos: int, ai: int) -> tuple[int, int]:
+    if ai < 24:
+        return ai, pos
+    if ai == 24:
+        if pos + 1 > len(data):
+            raise CBORDecodeError("truncated 1-byte uint")
+        return data[pos], pos + 1
+    if ai == 25:
+        if pos + 2 > len(data):
+            raise CBORDecodeError("truncated 2-byte uint")
+        return struct.unpack("!H", data[pos : pos + 2])[0], pos + 2
+    if ai == 26:
+        if pos + 4 > len(data):
+            raise CBORDecodeError("truncated 4-byte uint")
+        return struct.unpack("!I", data[pos : pos + 4])[0], pos + 4
+    if ai == 27:
+        if pos + 8 > len(data):
+            raise CBORDecodeError("truncated 8-byte uint")
+        return struct.unpack("!Q", data[pos : pos + 8])[0], pos + 8
+    raise CBORDecodeError(f"unsupported CBOR additional info: {ai}")
+
+
+def cbor_decode_one(data: bytes, pos: int = 0) -> tuple[Any, int]:
+    if pos >= len(data):
+        raise CBORDecodeError("unexpected EOF in CBOR")
+    initial = data[pos]
+    pos += 1
+    major = initial >> 5
+    ai = initial & 0x1F
+
+    if major == 0:  # unsigned integer
+        return _cbor_read_uint(data, pos, ai)
+    if major == 1:  # negative integer
+        val, pos = _cbor_read_uint(data, pos, ai)
+        return -1 - val, pos
+    if major == 2:  # byte string
+        length, pos = _cbor_read_uint(data, pos, ai)
+        end = pos + length
+        if end > len(data):
+            raise CBORDecodeError("truncated byte string")
+        return data[pos:end], end
+    if major == 3:  # text string
+        length, pos = _cbor_read_uint(data, pos, ai)
+        end = pos + length
+        if end > len(data):
+            raise CBORDecodeError("truncated text string")
+        return data[pos:end].decode("utf-8"), end
+    if major == 4:  # array
+        length, pos = _cbor_read_uint(data, pos, ai)
+        items = []
+        for _ in range(length):
+            val, pos = cbor_decode_one(data, pos)
+            items.append(val)
+        return items, pos
+    if major == 5:  # map
+        length, pos = _cbor_read_uint(data, pos, ai)
+        mapping: dict[Any, Any] = {}
+        for _ in range(length):
+            k, pos = cbor_decode_one(data, pos)
+            v, pos = cbor_decode_one(data, pos)
+            mapping[k] = v
+        return mapping, pos
+    if major == 6:  # semantic tag -> unwrap value
+        _, pos = _cbor_read_uint(data, pos, ai)
+        return cbor_decode_one(data, pos)
+    if major == 7:  # simple / float
+        if ai == 20:
+            return False, pos
+        if ai == 21:
+            return True, pos
+        if ai in (22, 23):
+            return None, pos
+        if ai == 24:
+            if pos + 1 > len(data):
+                raise CBORDecodeError("truncated simple value")
+            return data[pos], pos + 1
+        if ai == 25:
+            if pos + 2 > len(data):
+                raise CBORDecodeError("truncated float16")
+            return struct.unpack("!e", data[pos : pos + 2])[0], pos + 2
+        if ai == 26:
+            if pos + 4 > len(data):
+                raise CBORDecodeError("truncated float32")
+            return struct.unpack("!f", data[pos : pos + 4])[0], pos + 4
+        if ai == 27:
+            if pos + 8 > len(data):
+                raise CBORDecodeError("truncated float64")
+            return struct.unpack("!d", data[pos : pos + 8])[0], pos + 8
+    raise CBORDecodeError(f"unsupported CBOR major={major} ai={ai}")
+
+
+def cbor_decode(data: bytes) -> Any:
+    val, _ = cbor_decode_one(data, 0)
+    return val
+
+
+def cbor_encode(obj: Any) -> bytes:
+    """Minimal CBOR encoder (for tests and canonical COSE serialization)."""
+    def _head(major: int, n: int) -> bytes:
+        prefix = major << 5
+        if n < 24:
+            return bytes([prefix | n])
+        if n < 0x100:
+            return bytes([prefix | 24, n])
+        if n < 0x10000:
+            return bytes([prefix | 25]) + struct.pack("!H", n)
+        if n < 0x100000000:
+            return bytes([prefix | 26]) + struct.pack("!I", n)
+        return bytes([prefix | 27]) + struct.pack("!Q", n)
+
+    if isinstance(obj, bool):
+        return b"\xf5" if obj else b"\xf4"
+    if obj is None:
+        return b"\xf6"
+    if isinstance(obj, int):
+        if obj >= 0:
+            return _head(0, obj)
+        return _head(1, -1 - obj)
+    if isinstance(obj, (bytes, bytearray)):
+        raw = bytes(obj)
+        return _head(2, len(raw)) + raw
+    if isinstance(obj, str):
+        raw = obj.encode("utf-8")
+        return _head(3, len(raw)) + raw
+    if isinstance(obj, (list, tuple)):
+        return _head(4, len(obj)) + b"".join(cbor_encode(x) for x in obj)
+    if isinstance(obj, dict):
+        return _head(5, len(obj)) + b"".join(
+            cbor_encode(k) + cbor_encode(v) for k, v in obj.items()
+        )
+    raise TypeError(f"unsupported CBOR encode type: {type(obj).__name__}")
+
+
+# ---------------------------------------------------------------------------
+# COSE public key parsing & WebAuthn verification
+# ---------------------------------------------------------------------------
+
+class WebAuthnError(ValueError):
+    """Raised when a WebAuthn registration or assertion fails verification."""
+
+
+def cose_to_public_key(cose_bytes: bytes) -> tuple[int, Any]:
+    """Decode COSE_Key CBOR into (alg, cryptography public key)."""
+    try:
+        cose = cbor_decode(cose_bytes)
+    except Exception as exc:
+        raise WebAuthnError(f"无法解析 COSE 公钥: {exc}") from exc
+    if not isinstance(cose, dict):
+        raise WebAuthnError("COSE 公钥格式非法")
+
+    kty = cose.get(1)
+    alg = cose.get(3)
+
+    # EC2 / ES256 (P-256) - Apple Passkey primary algorithm
+    if kty == 2 and alg == -7:
+        crv = cose.get(-1)
+        x = cose.get(-2)
+        y = cose.get(-3)
+        if crv != 1 or not isinstance(x, bytes) or not isinstance(y, bytes):
+            raise WebAuthnError("仅支持 P-256 (ES256) 椭圆曲线公钥")
+        if len(x) != 32 or len(y) != 32:
+            raise WebAuthnError("P-256 坐标长度非法")
+        pub_numbers = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(x, "big"),
+            int.from_bytes(y, "big"),
+            ec.SECP256R1(),
+        )
+        return -7, pub_numbers.public_key()
+
+    # RSA / RS256
+    if kty == 3 and alg == -257:
+        n = cose.get(-1)
+        e = cose.get(-2)
+        if not isinstance(n, bytes) or not isinstance(e, bytes) or len(n) < 128:
+            raise WebAuthnError("RS256 公钥参数非法")
+        pub_numbers = rsa.RSAPublicNumbers(
+            int.from_bytes(e, "big"),
+            int.from_bytes(n, "big"),
+        )
+        return -257, pub_numbers.public_key()
+
+    raise WebAuthnError(f"不支持的 Passkey 公钥算法 (kty={kty}, alg={alg})")
+
+
+def _origin_matches(actual_origin: str, expected_origins: set[str], rp_id: str) -> bool:
+    actual = actual_origin.strip().rstrip("/").lower()
+    if actual in {o.strip().rstrip("/").lower() for o in expected_origins if o}:
+        return True
+    # Allow https://<rp_id> (with optional port) and http://localhost for local dev
+    parsed = urlsplit(actual)
+    host = (parsed.hostname or "").lower()
+    rp = rp_id.strip().lower()
+    if parsed.scheme == "https" and (host == rp or host.endswith("." + rp)):
+        return True
+    if parsed.scheme == "http" and host in ("localhost", "127.0.0.1") and rp in ("localhost", "127.0.0.1"):
+        return True
+    return False
+
+
+def _parse_client_data(
+    client_data_json_b64: str,
+    *,
+    expected_type: str,
+    expected_challenge: str,
+    expected_origins: set[str],
+    expected_rp_id: str,
+) -> bytes:
+    try:
+        raw = b64url_decode(client_data_json_b64)
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise WebAuthnError(f"clientDataJSON 解析失败: {exc}") from exc
+
+    if data.get("type") != expected_type:
+        raise WebAuthnError(f"clientDataJSON.type 不匹配: {data.get('type')}")
+    if str(data.get("challenge") or "") != expected_challenge:
+        raise WebAuthnError("WebAuthn challenge 校验失败")
+    origin = str(data.get("origin") or "")
+    if not _origin_matches(origin, expected_origins, expected_rp_id):
+        raise WebAuthnError(f"WebAuthn origin 不匹配: {origin}")
+    return raw
+
+
+def _parse_auth_data_header(auth_data: bytes, expected_rp_id: str, require_uv: bool) -> dict[str, Any]:
+    if len(auth_data) < 37:
+        raise WebAuthnError("authenticatorData 长度不足")
+    rp_id_hash = auth_data[:32]
+    flags = auth_data[32]
+    sign_count = struct.unpack("!I", auth_data[33:37])[0]
+
+    expected_hash = hashlib.sha256(expected_rp_id.strip().lower().encode("utf-8")).digest()
+    if rp_id_hash != expected_hash:
+        raise WebAuthnError("rpIdHash 校验失败")
+
+    up = bool(flags & 0x01)
+    uv = bool(flags & 0x04)
+    be = bool(flags & 0x08)
+    bs = bool(flags & 0x10)
+    at = bool(flags & 0x40)
+
+    if not up:
+        raise WebAuthnError("缺少用户到场标志 (UP)")
+    if require_uv and not uv:
+        raise WebAuthnError("缺少用户生物识别/PIN验证标志 (UV)")
+
+    return {
+        "flags": flags,
+        "sign_count": sign_count,
+        "backup_eligible": be,
+        "backup_state": bs,
+        "attested_credential_data": at,
+    }
+
+
+def verify_registration_response(
+    *,
+    client_data_json_b64: str,
+    attestation_object_b64: str,
+    expected_challenge: str,
+    expected_origins: set[str],
+    expected_rp_id: str,
+    require_uv: bool = True,
+) -> dict[str, Any]:
+    """Verify WebAuthn registration response and extract credential material."""
+    _parse_client_data(
+        client_data_json_b64,
+        expected_type="webauthn.create",
+        expected_challenge=expected_challenge,
+        expected_origins=expected_origins,
+        expected_rp_id=expected_rp_id,
+    )
+    try:
+        att_obj = cbor_decode(b64url_decode(attestation_object_b64))
+    except Exception as exc:
+        raise WebAuthnError(f"attestationObject 解析失败: {exc}") from exc
+    if not isinstance(att_obj, dict) or not isinstance(att_obj.get("authData"), bytes):
+        raise WebAuthnError("attestationObject 缺少 authData")
+
+    auth_data: bytes = att_obj["authData"]
+    hdr = _parse_auth_data_header(auth_data, expected_rp_id, require_uv=require_uv)
+    if not hdr["attested_credential_data"]:
+        raise WebAuthnError("注册响应缺少 attestedCredentialData (AT)")
+    if len(auth_data) < 55:
+        raise WebAuthnError("attestedCredentialData 截断")
+
+    aaguid_bytes = auth_data[37:53]
+    cred_len = struct.unpack("!H", auth_data[53:55])[0]
+    cred_end = 55 + cred_len
+    if cred_len == 0 or cred_end > len(auth_data):
+        raise WebAuthnError("credentialId 长度非法")
+    cred_id_bytes = auth_data[55:cred_end]
+
+    # Parse COSE public key and validate it is a supported ES256 / RS256 key
+    cose_start = cred_end
+    _, cose_end = cbor_decode_one(auth_data, cose_start)
+    public_key_cose = auth_data[cose_start:cose_end]
+    cose_to_public_key(public_key_cose)
+
+    aaguid_hex = aaguid_bytes.hex()
+    aaguid = (
+        f"{aaguid_hex[0:8]}-{aaguid_hex[8:12]}-{aaguid_hex[12:16]}-"
+        f"{aaguid_hex[16:20]}-{aaguid_hex[20:32]}"
+    )
+
+    return {
+        "credential_id": b64url_encode(cred_id_bytes),
+        "public_key_cose": public_key_cose,
+        "sign_count": int(hdr["sign_count"]),
+        "backup_eligible": bool(hdr["backup_eligible"]),
+        "backup_state": bool(hdr["backup_state"]),
+        "aaguid": aaguid,
+    }
+
+
+def verify_authentication_response(
+    *,
+    client_data_json_b64: str,
+    authenticator_data_b64: str,
+    signature_b64: str,
+    public_key_cose: bytes,
+    stored_sign_count: int,
+    expected_challenge: str,
+    expected_origins: set[str],
+    expected_rp_id: str,
+    require_uv: bool = True,
+) -> dict[str, Any]:
+    """Verify WebAuthn authentication assertion against stored COSE public key."""
+    client_data_raw = _parse_client_data(
+        client_data_json_b64,
+        expected_type="webauthn.get",
+        expected_challenge=expected_challenge,
+        expected_origins=expected_origins,
+        expected_rp_id=expected_rp_id,
+    )
+    auth_data = b64url_decode(authenticator_data_b64)
+    signature = b64url_decode(signature_b64)
+    hdr = _parse_auth_data_header(auth_data, expected_rp_id, require_uv=require_uv)
+
+    alg, pub_key = cose_to_public_key(public_key_cose)
+    signed_data = auth_data + hashlib.sha256(client_data_raw).digest()
+
+    try:
+        if alg == -7:
+            pub_key.verify(signature, signed_data, ec.ECDSA(hashes.SHA256()))
+        elif alg == -257:
+            pub_key.verify(signature, signed_data, padding.PKCS1v15(), hashes.SHA256())
+        else:
+            raise WebAuthnError(f"不支持的签名算法: {alg}")
+    except InvalidSignature as exc:
+        raise WebAuthnError("Passkey 签名验证失败") from exc
+
+    new_count = int(hdr["sign_count"])
+    # WebAuthn L3: synced passkeys (like iCloud Keychain) often report signCount == 0.
+    # Only fail rollback if either stored or new counter is non-zero and new <= stored.
+    if (stored_sign_count > 0 or new_count > 0) and new_count <= stored_sign_count:
+        raise WebAuthnError("检测到异常 Passkey 计数器回退，已拒绝登录")
+
+    return {
+        "sign_count": new_count,
+        "backup_eligible": bool(hdr["backup_eligible"]),
+        "backup_state": bool(hdr["backup_state"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Minimal built-in HTTPS Passkey Auth Page for ASWebAuthenticationSession
+# ---------------------------------------------------------------------------
+
+def render_passkey_auth_page(
+    *,
+    mode: str = "login",
+    invite_code: str = "",
+    pkce_challenge: str = "",
+    state: str = "",
+    redirect_uri: str = "poster://auth-callback",
+    device_name: str = "",
+    device_id: str = "",
+    rp_name: str = "Poster",
+    has_users: bool = True,
+) -> str:
+    """Minimal self-contained Passkey ceremony page for iOS ASWebAuthenticationSession."""
+    safe_mode = "register" if mode == "register" or (not has_users and invite_code) else "login"
+    cfg = json.dumps(
+        {
+            "mode": safe_mode,
+            "inviteCode": invite_code,
+            "pkceChallenge": pkce_challenge,
+            "state": state,
+            "redirectUri": redirect_uri or "poster://auth-callback",
+            "deviceName": device_name,
+            "deviceId": device_id,
+            "hasUsers": bool(has_users),
+        },
+        ensure_ascii=False,
+    )
+    title = html.escape(rp_name or "Poster")
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{title} · 通行密钥</title>
+<style>
+:root{{color-scheme:light dark;--bg:#f5f5f7;--card:#ffffff;--fg:#111827;--muted:#6b7280;--accent:#007aff;--border:rgba(60,60,67,.14);--danger:#ff3b30}}
+@media(prefers-color-scheme:dark){{:root{{--bg:#000000;--card:#1c1c1e;--fg:#f5f5f7;--muted:#9ca3af;--accent:#0a84ff;--border:rgba(255,255,255,.12)}}}}
+*{{box-sizing:border-box;-webkit-tap-highlight-color:transparent}}
+body{{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif}}
+.card{{width:100%;max-width:400px;background:var(--card);border:1px solid var(--border);border-radius:24px;padding:28px 24px;box-shadow:0 12px 40px rgba(0,0,0,.08)}}
+.logo{{width:52px;height:52px;border-radius:14px;background:rgba(0,122,255,.12);color:var(--accent);display:flex;align-items:center;justify-content:center;font-size:26px;margin:0 auto 16px}}
+h1{{margin:0 0 6px;font-size:22px;font-weight:700;text-align:center}}
+.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:rgba(128,128,128,.12);padding:4px;border-radius:12px;margin:18px 0 20px}}
+.tab{{border:0;background:transparent;color:var(--muted);font-size:14px;font-weight:600;padding:8px;border-radius:9px;cursor:pointer}}
+.tab.active{{background:var(--card);color:var(--fg);box-shadow:0 1px 4px rgba(0,0,0,.1)}}
+.field{{margin-bottom:12px}}
+input{{width:100%;padding:13px 14px;border-radius:12px;border:1px solid var(--border);background:transparent;color:var(--fg);font-size:15px;outline:none}}
+input:focus{{border-color:var(--accent)}}
+button.primary{{width:100%;margin-top:8px;padding:14px;border:0;border-radius:14px;background:var(--accent);color:#fff;font-size:16px;font-weight:600;cursor:pointer}}
+button.primary:disabled{{opacity:.5}}
+.msg{{margin-top:14px;font-size:13px;text-align:center;color:var(--muted);min-height:18px;word-break:break-word}}
+.msg.err{{color:var(--danger)}}
+.hidden{{display:none}}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">🔑</div>
+  <h1>{title}</h1>
+  <div class="tabs">
+    <button id="tab-login" class="tab" type="button">通行密钥登录</button>
+    <button id="tab-reg" class="tab" type="button">邀请码注册</button>
+  </div>
+  <div id="pane-login">
+    <button id="btn-login" class="primary" type="button">使用面容 / 触控 ID 登录</button>
+  </div>
+  <div id="pane-reg" class="hidden">
+    <div class="field"><input id="inp-invite" placeholder="邀请码（pinv_...）" autocomplete="off"></div>
+    <div class="field"><input id="inp-user" placeholder="用户名（如 alice）" autocomplete="username"></div>
+    <div class="field"><input id="inp-name" placeholder="设备/密钥名称（可选）" autocomplete="off"></div>
+    <button id="btn-reg" class="primary" type="button">创建通行密钥并登录</button>
+  </div>
+  <div id="status" class="msg"></div>
+</div>
+<script>
+const CFG = {cfg};
+const $ = id => document.getElementById(id);
+const b64ToBuf = s => {{
+  const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
+  const bin = atob(p); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}};
+const bufToB64 = buf => {{
+  const bytes = new Uint8Array(buf); let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
+}};
+const setStatus = (t, isErr) => {{
+  const el = $('status'); el.textContent = t || ''; el.className = isErr ? 'msg err' : 'msg';
+}};
+function setTab(mode) {{
+  const isReg = mode === 'register';
+  $('tab-login').classList.toggle('active', !isReg);
+  $('tab-reg').classList.toggle('active', isReg);
+  $('pane-login').classList.toggle('hidden', isReg);
+  $('pane-reg').classList.toggle('hidden', !isReg);
+  setStatus('');
+}}
+$('tab-login').onclick = () => setTab('login');
+$('tab-reg').onclick = () => setTab('register');
+if (CFG.inviteCode) $('inp-invite').value = CFG.inviteCode;
+setTab(CFG.mode);
+
+function finishRedirect(data) {{
+  if (data.auth_code && CFG.redirectUri) {{
+    const sep = CFG.redirectUri.includes('?') ? '&' : '?';
+    let target = CFG.redirectUri + sep + 'code=' + encodeURIComponent(data.auth_code);
+    if (CFG.state) target += '&state=' + encodeURIComponent(CFG.state);
+    setStatus('认证成功，正在返回 Poster…');
+    window.location.href = target;
+    return;
+  }}
+  setStatus('通行密钥认证成功');
+}}
+
+async function postJson(url, body) {{
+  const res = await fetch(url, {{
+    method: 'POST',
+    headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify(body),
+  }});
+  const data = await res.json().catch(() => ({{}}));
+  if (!res.ok) throw new Error(data.message || data.error || ('请求失败 ' + res.status));
+  return data;
+}}
+
+$('btn-login').onclick = async () => {{
+  if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
+  $('btn-login').disabled = true;
+  setStatus('正在拉起通行密钥…');
+  try {{
+    const opt = await postJson('/api/app/auth/passkey/login/options', {{}});
+    const pub = opt.publicKey;
+    pub.challenge = b64ToBuf(pub.challenge);
+    if (pub.allowCredentials) pub.allowCredentials = pub.allowCredentials.map(c => ({{...c, id: b64ToBuf(c.id)}}));
+    const cred = await navigator.credentials.get({{publicKey: pub}});
+    const res = await postJson('/api/app/auth/passkey/login/verify', {{
+      challenge_id: opt.challenge_id,
+      credential: {{
+        id: cred.id,
+        rawId: bufToB64(cred.rawId),
+        type: cred.type,
+        response: {{
+          clientDataJSON: bufToB64(cred.response.clientDataJSON),
+          authenticatorData: bufToB64(cred.response.authenticatorData),
+          signature: bufToB64(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64(cred.response.userHandle) : ''
+        }}
+      }},
+      pkce_challenge: CFG.pkceChallenge,
+      redirect_uri: CFG.redirectUri,
+      device_name: CFG.deviceName,
+      device_id: CFG.deviceId
+    }});
+    finishRedirect(res);
+  }} catch (e) {{
+    setStatus(e.message || '认证已取消', true);
+  }} finally {{
+    $('btn-login').disabled = false;
+  }}
+}};
+
+$('btn-reg').onclick = async () => {{
+  if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
+  const invite = $('inp-invite').value.trim();
+  const username = $('inp-user').value.trim();
+  const passkeyName = $('inp-name').value.trim() || CFG.deviceName || 'iCloud 钥匙串';
+  if (!invite) return setStatus('请输入邀请码', true);
+  $('btn-reg').disabled = true;
+  setStatus('正在创建通行密钥…');
+  try {{
+    const opt = await postJson('/api/app/auth/passkey/register/options', {{
+      invite_code: invite,
+      username,
+      display_name: username
+    }});
+    const pub = opt.publicKey;
+    pub.challenge = b64ToBuf(pub.challenge);
+    pub.user.id = b64ToBuf(pub.user.id);
+    if (pub.excludeCredentials) pub.excludeCredentials = pub.excludeCredentials.map(c => ({{...c, id: b64ToBuf(c.id)}}));
+    const cred = await navigator.credentials.create({{publicKey: pub}});
+    const transports = cred.response.getTransports ? cred.response.getTransports() : ['internal'];
+    const res = await postJson('/api/app/auth/passkey/register/verify', {{
+      challenge_id: opt.challenge_id,
+      name: passkeyName,
+      credential: {{
+        id: cred.id,
+        rawId: bufToB64(cred.rawId),
+        type: cred.type,
+        transports,
+        response: {{
+          clientDataJSON: bufToB64(cred.response.clientDataJSON),
+          attestationObject: bufToB64(cred.response.attestationObject)
+        }}
+      }},
+      pkce_challenge: CFG.pkceChallenge,
+      redirect_uri: CFG.redirectUri,
+      device_name: CFG.deviceName,
+      device_id: CFG.deviceId
+    }});
+    finishRedirect(res);
+  }} catch (e) {{
+    setStatus(e.message || '注册已取消', true);
+  }} finally {{
+    $('btn-reg').disabled = false;
+  }}
+}};
+</script>
+</body>
+</html>"""

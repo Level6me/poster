@@ -22,6 +22,7 @@ from .apns import (
     normalize_apns_token,
     send_apns_push,
 )
+from .auth import AuthManager
 from .db import PosterDB
 from .outbound import request_pinned
 from .schema import (
@@ -173,8 +174,8 @@ def _extract_numeric(val: Any) -> float | None:
         return None
 
 
-# 队列满时这些事件必须保留（删除/关闭关系到客户端状态一致性）。
-_CRITICAL_SSE_EVENTS = frozenset({"close", "message_delete"})
+# 队列满时这些事件必须保留（删除/关闭/会话吊销关系到客户端状态一致性）。
+_CRITICAL_SSE_EVENTS = frozenset({"close", "message_delete", "session_revoked"})
 
 
 class SSEHub:
@@ -186,6 +187,8 @@ class SSEHub:
         self._lock = threading.Lock()
         self._subs: list[queue.Queue[tuple[str, dict[str, Any]]]] = []
         self._owners: dict[int, int | None] = {}
+        self._users: dict[int, int | None] = {}
+        self._sessions: dict[int, str] = {}
         self._max = max_subscribers
         self._queue_size = queue_size
         self._seq = 0
@@ -196,15 +199,26 @@ class SSEHub:
             self._seq += 1
             return self._seq
 
-    def subscribe(self, owner_key_id: int | None = None) -> queue.Queue[tuple[str, dict[str, Any]]]:
+    def subscribe(
+        self,
+        owner_key_id: int | None = None,
+        *,
+        user_id: int | None = None,
+        session_id: str = "",
+    ) -> queue.Queue[tuple[str, dict[str, Any]]]:
         q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue(maxsize=self._queue_size)
         with self._lock:
             while len(self._subs) >= self._max:
                 old = self._subs.pop(0)
                 self._owners.pop(id(old), None)
+                self._users.pop(id(old), None)
+                self._sessions.pop(id(old), None)
                 self._put(old, "close", {})
             self._subs.append(q)
             self._owners[id(q)] = owner_key_id
+            self._users[id(q)] = int(user_id) if user_id and int(user_id) > 0 else None
+            if session_id:
+                self._sessions[id(q)] = str(session_id)
         return q
 
     def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]]]) -> None:
@@ -212,6 +226,8 @@ class SSEHub:
             if q in self._subs:
                 self._subs.remove(q)
             self._owners.pop(id(q), None)
+            self._users.pop(id(q), None)
+            self._sessions.pop(id(q), None)
 
     def owner_ids(self) -> list[int]:
         """当前订阅者涉及的所有信箱 owner（管理端订阅者不计入）。"""
@@ -287,13 +303,25 @@ class SSEHub:
         data: dict[str, Any],
         owner_key_id: int | None = None,
         *,
+        user_id: int | None = None,
+        session_id: str = "",
         admin_only: bool = False,
         broadcast: bool = False,
     ) -> None:
-        """默认（owner_key_id=None）仅管理端；整数 owner 定向到该信箱；broadcast 全部。"""
+        """支持按 session_id、user_id、owner_key_id 与全量广播定向推送。"""
         with self._lock:
-            if broadcast:
+            if session_id:
+                targets = [q for q in self._subs if self._sessions.get(id(q)) == session_id]
+            elif broadcast:
                 targets = list(self._subs)
+            elif user_id is not None and int(user_id) > 0:
+                uid = int(user_id)
+                targets = [
+                    q for q in self._subs
+                    if self._users.get(id(q)) == uid
+                    or (owner_key_id is not None and self._owners.get(id(q)) == int(owner_key_id))
+                    or (self._owners.get(id(q)) is None and self._users.get(id(q)) is None)
+                ]
             elif admin_only or owner_key_id is None:
                 targets = [q for q in self._subs if self._owners.get(id(q)) is None]
             else:
@@ -325,6 +353,14 @@ class PosterService:
     ):
         self.db = db
         self.hub = SSEHub()
+        raw_secret = db.get_setting("session_secret", "")
+        self.auth = AuthManager(
+            db,
+            raw_secret.encode("utf-8") if raw_secret else b"poster-fallback-secret",
+            hub=self.hub,
+        )
+        self._badge_sync_lock = threading.Lock()
+        self._badge_sync_last: dict[int, float] = {}
         self.started_at = time.time()
         self._send_web_push = web_push_sender or send_web_push
         self._send_apns_push = apns_sender or send_apns_push
@@ -1134,6 +1170,13 @@ class PosterService:
         if retention > 0:
             self._wake_bg()
         self._publish_owner_scoped("channel_update", {"channel": row})
+        self._emit_sync_event(
+            owner_key_id=0,
+            entity_type="channel",
+            entity_id=cid,
+            op="upsert",
+            payload={"channel": row},
+        )
         return row
 
     def delete_channel(self, channel_id: str) -> bool:
@@ -1166,6 +1209,13 @@ class PosterService:
                 self._publish_owner_scoped(
                     "badge_sync", {"channel": channel_id, "cleared": purged_messages}
                 )
+            self._emit_sync_event(
+                owner_key_id=0,
+                entity_type="channel",
+                entity_id=channel_id,
+                op="delete",
+                payload={"deleted": channel_id, "deleted_channels": subtree_ids, "purged_messages": purged_messages},
+            )
         return deleted
 
     def clear_channel_messages(
@@ -1226,6 +1276,14 @@ class PosterService:
             self._publish_owner_scoped(
                 "badge_sync", {"channel": cid, "scope": resolved_scope, "cleared": deleted}
             )
+            self._emit_sync_event(
+                owner_key_id=owner,
+                entity_type="channel",
+                entity_id=cid,
+                op="clear",
+                payload={"channel": cid, "scope": resolved_scope, "deleted": deleted, "unread": unread},
+            )
+            self._dispatch_silent_badge_sync(owner, unread)
         return {
             "ok": True,
             "channel": cid,
@@ -1789,6 +1847,12 @@ class PosterService:
             effective_level = p["level"]
             q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
             q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
+            if not q_start and not q_end:
+                uid = self.auth.user_id_for_owner_key(owner)
+                if uid:
+                    g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
+                    if g_enabled and g_start and g_end:
+                        q_start, q_end = g_start, g_end
             if effective_level == "active" and _in_quiet_window(q_start, q_end, now):
                 effective_level = "passive"
 
@@ -1942,6 +2006,13 @@ class PosterService:
             event_name,
             {"message": msg, "unread": unread, "channels": self.list_channels(owner_key_id=owner)},
             owner_key_id=owner,
+        )
+        self._emit_sync_event(
+            owner_key_id=owner,
+            entity_type="live_card" if p["kind"] == "live_card" else "message",
+            entity_id=str(msg.get("card_key") or msg_id),
+            op="upsert",
+            payload={"message": msg, "unread": unread},
         )
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
@@ -2338,6 +2409,14 @@ class PosterService:
             {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
             owner_key_id=eff_owner,
         )
+        self._emit_sync_event(
+            owner_key_id=eff_owner,
+            entity_type="live_card" if kind_val == "live_card" else "message",
+            entity_id=str(ck or msg_id),
+            op="delete",
+            payload={"id": msg_id, "card_key": ck, "unread": unread},
+        )
+        self._dispatch_silent_badge_sync(eff_owner, unread)
         # Dispatch silent Web Push retraction so mobile/desktop lockscreen notification closes automatically
         if kind_val == "message" or ck:
             retract_msg = {
@@ -2606,7 +2685,14 @@ class PosterService:
                 ).get(msg["card_key"], {})
             return msg
 
-    def mutate_message(self, msg_id: int, action: str, *, owner_key_id: int | None = None) -> dict[str, Any] | None:
+    def mutate_message(
+        self,
+        msg_id: int,
+        action: str,
+        *,
+        owner_key_id: int | None = None,
+        origin_device_id: str = "",
+    ) -> dict[str, Any] | None:
         now = time.time()
         m_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
         m_params: list[Any] = [msg_id, now] + ([] if owner_key_id is None else [owner_key_id])
@@ -2637,9 +2723,25 @@ class PosterService:
             {"message": updated, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
             owner_key_id=eff_owner,
         )
+        self._emit_sync_event(
+            owner_key_id=eff_owner,
+            entity_type="live_card" if updated.get("kind") == "live_card" else "message",
+            entity_id=str(updated.get("card_key") or msg_id),
+            op="upsert",
+            payload={"message": updated, "unread": unread, "action": action},
+            origin_device_id=origin_device_id,
+        )
+        if action in ("read", "unread"):
+            self._dispatch_silent_badge_sync(eff_owner, unread, origin_device_id=origin_device_id)
         return {"message": updated, "unread": unread}
 
-    def mark_all_read(self, channel_id: str = "", *, owner_key_id: int | None = None) -> dict[str, Any]:
+    def mark_all_read(
+        self,
+        channel_id: str = "",
+        *,
+        owner_key_id: int | None = None,
+        origin_device_id: str = "",
+    ) -> dict[str, Any]:
         # admin 全量视图（owner_key_id=None）不能清空所有信箱：默认只作用于默认信箱。
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         owner_tail: list[Any] = [owner]
@@ -2664,7 +2766,88 @@ class PosterService:
             # 走按 owner 分发的全局广播，确保每个设备订阅者收到按自己信箱计算的
             # unread / channels，而不是只发给单一 owner 或全量混算的数据。
             self._publish_owner_scoped("badge_sync", {"channel": channel_id})
+            self._emit_sync_event(
+                owner_key_id=owner,
+                entity_type="message",
+                entity_id=channel_id or "all",
+                op="read_all",
+                payload={"channel": channel_id, "updated": count, "unread": unread},
+                origin_device_id=origin_device_id,
+            )
+            self._dispatch_silent_badge_sync(owner, unread, origin_device_id=origin_device_id)
         return {"ok": True, "updated": count, "unread": unread}
+
+    def _emit_sync_event(
+        self,
+        *,
+        owner_key_id: int,
+        entity_type: str,
+        entity_id: str,
+        op: str,
+        payload: dict[str, Any],
+        origin_device_id: str = "",
+        user_id: int = 0,
+    ) -> None:
+        try:
+            self.auth.append_sync_event(
+                user_id=user_id,
+                owner_key_id=int(owner_key_id or 0),
+                entity_type=entity_type,
+                entity_id=entity_id,
+                op=op,
+                payload=payload,
+                origin_device_id=origin_device_id,
+            )
+        except Exception as exc:
+            logger.debug("emit sync_event skipped: %s", exc)
+
+    def _dispatch_silent_badge_sync(
+        self,
+        owner_key_id: int,
+        unread: int,
+        *,
+        origin_device_id: str = "",
+    ) -> None:
+        """Send a debounced silent background APNs push to sync badge count across other iOS devices."""
+        if not self._apns_config.is_configured or int(owner_key_id or 0) <= 0:
+            return
+        now = time.monotonic()
+        with self._badge_sync_lock:
+            last = self._badge_sync_last.get(int(owner_key_id), 0.0)
+            if now - last < 1.0:
+                return
+            self._badge_sync_last[int(owner_key_id)] = now
+
+        def _send() -> None:
+            try:
+                with self.db.tx(write=False) as conn:
+                    rows = conn.execute(
+                        "SELECT id, apns_token, apns_env, bundle_id, device_id "
+                        "FROM devices WHERE owner_key_id=? AND channel_type='apns' AND active=1 AND apns_token!=''",
+                        (int(owner_key_id),),
+                    ).fetchall()
+                payload = {"aps": {"content-available": 1, "badge": max(0, int(unread))}}
+                for r in rows:
+                    dev_id = str(r["device_id"] or "")
+                    if origin_device_id and dev_id and dev_id == origin_device_id:
+                        continue
+                    self._send_apns_push(
+                        str(r["apns_token"]),
+                        payload,
+                        config=self._apns_config,
+                        apns_env=str(r["apns_env"] or ""),
+                        bundle_id=str(r["bundle_id"] or ""),
+                        push_type="background",
+                        priority=5,
+                        collapse_id=f"badge-sync-{owner_key_id}",
+                    )
+            except Exception as exc:
+                logger.debug("silent badge sync failed: %s", exc)
+
+        try:
+            self._pool.submit(_send)
+        except RuntimeError:
+            pass
 
     def proxy_webhook_action(self, url: str, method: str = "POST") -> dict[str, Any]:
         safe_url = _validate_outbound_url(url)
