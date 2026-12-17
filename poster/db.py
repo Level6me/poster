@@ -770,6 +770,8 @@ class PosterDB:
                     read_page INTEGER NOT NULL DEFAULT 0,
                     read_ratio REAL NOT NULL DEFAULT 0.0,
                     read_full_text INTEGER NOT NULL DEFAULT 0,
+                    read_anchor TEXT NOT NULL DEFAULT '',
+                    read_updated_at REAL NOT NULL DEFAULT 0.0,
                     PRIMARY KEY(user_id, item_id)
                 )
                 """
@@ -781,6 +783,10 @@ class PosterDB:
                 conn.execute("ALTER TABLE user_view_history ADD COLUMN read_ratio REAL NOT NULL DEFAULT 0.0")
             if "read_full_text" not in vh_cols:
                 conn.execute("ALTER TABLE user_view_history ADD COLUMN read_full_text INTEGER NOT NULL DEFAULT 0")
+            if "read_anchor" not in vh_cols:
+                conn.execute("ALTER TABLE user_view_history ADD COLUMN read_anchor TEXT NOT NULL DEFAULT ''")
+            if "read_updated_at" not in vh_cols:
+                conn.execute("ALTER TABLE user_view_history ADD COLUMN read_updated_at REAL NOT NULL DEFAULT 0.0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_user_view_history_time ON user_view_history(user_id, viewed_at DESC)"
             )

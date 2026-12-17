@@ -1202,7 +1202,7 @@ class AuthManager:
         with self.db.tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT item_id AS id, message_id, kind, card_key, channel, title, subtitle, summary, image, starred, viewed_at, "
-                "read_page, read_ratio, read_full_text "
+                "read_page, read_ratio, read_full_text, read_anchor, read_updated_at "
                 "FROM user_view_history WHERE user_id=? ORDER BY viewed_at DESC LIMIT ?",
                 (int(user_id), cap),
             ).fetchall()
@@ -1213,6 +1213,8 @@ class AuthManager:
                 item["read_page"] = int(r["read_page"] or 0)
                 item["read_ratio"] = float(r["read_ratio"] or 0.0)
                 item["read_full_text"] = bool(r["read_full_text"])
+                item["read_anchor"] = str(r["read_anchor"] or "")
+                item["read_updated_at"] = float(r["read_updated_at"] or 0.0)
                 out.append(item)
             return out
 
@@ -1232,7 +1234,10 @@ class AuthManager:
         if not item_id or item_id in ("msg:0", "card:"):
             raise ValueError("无效的查看历史条目")
         viewed_at = float(item.get("viewed_at") or time.time())
-        has_progress = any(k in item and item[k] is not None for k in ("read_page", "read_ratio", "read_full_text"))
+        has_progress = any(
+            k in item and item[k] is not None
+            for k in ("read_page", "read_ratio", "read_full_text", "read_anchor", "read_updated_at")
+        )
         try:
             read_page = max(0, min(999, int(item.get("read_page") or 0)))
         except (TypeError, ValueError):
@@ -1242,6 +1247,12 @@ class AuthManager:
         except (TypeError, ValueError):
             read_ratio = 0.0
         read_full_text = bool(item.get("read_full_text", False))
+        read_anchor = str(item.get("read_anchor") or "").strip()[:64]
+        try:
+            raw_read_ts = float(item.get("read_updated_at") or 0.0)
+        except (TypeError, ValueError):
+            raw_read_ts = 0.0
+        read_updated_at = raw_read_ts if raw_read_ts > 0 else (viewed_at if has_progress else 0.0)
         record = {
             "id": item_id[:96],
             "message_id": msg_id,
@@ -1257,21 +1268,32 @@ class AuthManager:
             "read_page": read_page,
             "read_ratio": read_ratio,
             "read_full_text": read_full_text,
+            "read_anchor": read_anchor,
+            "read_updated_at": read_updated_at,
         }
         with self.db.tx(write=True) as conn:
             if has_progress:
+                # 仅当新上报的 read_updated_at 不早于库中已有进度时间时才覆写，彻底防多端并发/乱序回退。
                 progress_update = (
-                    "read_page=excluded.read_page, read_ratio=excluded.read_ratio, "
-                    "read_full_text=excluded.read_full_text"
+                    "read_page=CASE WHEN excluded.read_updated_at >= user_view_history.read_updated_at "
+                    "THEN excluded.read_page ELSE user_view_history.read_page END, "
+                    "read_ratio=CASE WHEN excluded.read_updated_at >= user_view_history.read_updated_at "
+                    "THEN excluded.read_ratio ELSE user_view_history.read_ratio END, "
+                    "read_full_text=CASE WHEN excluded.read_updated_at >= user_view_history.read_updated_at "
+                    "THEN excluded.read_full_text ELSE user_view_history.read_full_text END, "
+                    "read_anchor=CASE WHEN excluded.read_updated_at >= user_view_history.read_updated_at "
+                    "THEN excluded.read_anchor ELSE user_view_history.read_anchor END, "
+                    "read_updated_at=MAX(user_view_history.read_updated_at, excluded.read_updated_at)"
                 )
             else:
                 progress_update = (
                     "read_page=user_view_history.read_page, read_ratio=user_view_history.read_ratio, "
-                    "read_full_text=user_view_history.read_full_text"
+                    "read_full_text=user_view_history.read_full_text, "
+                    "read_anchor=user_view_history.read_anchor, read_updated_at=user_view_history.read_updated_at"
                 )
             conn.execute(
-                "INSERT INTO user_view_history(user_id, item_id, message_id, kind, card_key, channel, title, subtitle, summary, image, starred, viewed_at, read_page, read_ratio, read_full_text) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO user_view_history(user_id, item_id, message_id, kind, card_key, channel, title, subtitle, summary, image, starred, viewed_at, read_page, read_ratio, read_full_text, read_anchor, read_updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id, item_id) DO UPDATE SET "
                 "message_id=excluded.message_id, kind=excluded.kind, card_key=excluded.card_key, channel=excluded.channel, "
                 "title=excluded.title, subtitle=excluded.subtitle, summary=excluded.summary, image=excluded.image, "
@@ -1292,16 +1314,21 @@ class AuthManager:
                     record["read_page"],
                     record["read_ratio"],
                     1 if record["read_full_text"] else 0,
+                    record["read_anchor"],
+                    record["read_updated_at"],
                 ),
             )
             saved = conn.execute(
-                "SELECT read_page, read_ratio, read_full_text, viewed_at FROM user_view_history WHERE user_id=? AND item_id=?",
+                "SELECT read_page, read_ratio, read_full_text, read_anchor, read_updated_at, viewed_at "
+                "FROM user_view_history WHERE user_id=? AND item_id=?",
                 (int(user_id), record["id"]),
             ).fetchone()
             if saved is not None:
                 record["read_page"] = int(saved["read_page"] or 0)
                 record["read_ratio"] = float(saved["read_ratio"] or 0.0)
                 record["read_full_text"] = bool(saved["read_full_text"])
+                record["read_anchor"] = str(saved["read_anchor"] or "")
+                record["read_updated_at"] = float(saved["read_updated_at"] or 0.0)
                 record["viewed_at"] = float(saved["viewed_at"])
             conn.execute(
                 "DELETE FROM user_view_history WHERE user_id=? AND item_id NOT IN ("
