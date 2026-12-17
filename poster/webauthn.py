@@ -462,7 +462,10 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
 .pk-logo{{width:52px;height:52px;border-radius:16px;background:var(--accent-bg);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}}
 .pk-title{{margin:0 0 18px;font-size:21px;font-weight:700;text-align:center;letter-spacing:-0.02em}}
 .pk-btn{{width:100%;justify-content:center;padding:12px 16px;font-size:15px;border-radius:12px;margin-top:6px}}
-.pk-msg{{margin-top:14px;font-size:13px;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
+.pk-link-row{{display:flex;justify-content:center;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}}
+.pk-link{{background:none;border:none;color:var(--accent);font-size:13.5px;font-weight:500;cursor:pointer;padding:4px 6px}}
+.pk-link.sec{{color:var(--text-sec)}}
+.pk-msg{{margin-top:12px;font-size:13px;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
 .pk-msg.err{{color:var(--danger)}}
 .hidden{{display:none!important}}
 </style>
@@ -471,20 +474,21 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
 <div class="pk-card">
   <div class="pk-logo"><svg class="aui-icon lg" viewBox="0 0 24 24"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
   <h1 class="pk-title">{title}</h1>
-  <div id="tabs-bar" class="segmented-control" style="width:100%;margin-bottom:18px;">
-    <button id="tab-login" class="segment-btn active" style="flex:1;" type="button">通行密钥登录</button>
-    <button id="tab-reg" class="segment-btn" style="flex:1;" type="button">邀请码注册</button>
-  </div>
   <div id="pane-login">
     <button id="btn-login" class="pill-btn accent pk-btn" type="button">使用面容 / 触控 ID 登录</button>
+    <div id="login-links" class="pk-link-row">
+      <button id="btn-go-open-reg" class="pk-link hidden" type="button">新用户？创建通行密钥</button>
+      <button id="btn-go-invite-reg" class="pk-link sec" type="button">使用邀请码注册</button>
+    </div>
   </div>
   <div id="pane-reg" class="hidden">
     <div id="field-invite" class="form-group"><label class="form-label">邀请码</label><input id="inp-invite" class="form-control mono" placeholder="pinv_..." autocomplete="off"></div>
-    <div id="field-user" class="form-group"><label class="form-label">用户名</label><input id="inp-user" class="form-control" placeholder="例如：alice" autocomplete="username"></div>
+    <div id="field-user" class="form-group"><label class="form-label" id="lbl-user">用户名</label><input id="inp-user" class="form-control" placeholder="例如：alice" autocomplete="username"></div>
     <div class="form-group"><label class="form-label">密钥名称</label><input id="inp-name" class="form-control" placeholder="可选，例如：iCloud 钥匙串" autocomplete="off"></div>
     <button id="btn-reg" class="pill-btn accent pk-btn" type="button">创建通行密钥并登录</button>
-    <div id="invite-toggle-wrap" class="hidden" style="text-align:center;margin-top:10px;">
-      <button id="btn-toggle-invite" type="button" style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;">使用邀请码 / 恢复码</button>
+    <div id="reg-links" class="pk-link-row">
+      <button id="btn-toggle-invite" class="pk-link sec hidden" type="button">使用邀请码 / 恢复码</button>
+      <button id="btn-back-login" class="pk-link hidden" type="button">返回通行密钥登录</button>
     </div>
   </div>
   <div id="status" class="pk-msg"></div>
@@ -524,34 +528,39 @@ const bufToB64 = buf => {{
 const setStatus = (t, isErr) => {{
   const el = $('status'); el.textContent = t || ''; el.className = isErr ? 'pk-msg err' : 'pk-msg';
 }};
+let currentMode = CFG.mode;
+let autoLoginTried = false;
 function setTab(mode) {{
+  currentMode = mode;
   const isAdd = mode === 'add';
   const isReg = mode === 'register' || isAdd;
   const isBootstrap = !CFG.hasUsers;
   const canDirectReg = isBootstrap || !!CFG.allowPublicRegistration;
   const needInviteField = !isAdd && (!canDirectReg || showOptionalInvite);
-  $('tabs-bar').classList.toggle('hidden', isAdd);
-  $('tab-reg').textContent = isBootstrap ? '创建管理员' : (CFG.allowPublicRegistration ? '注册账号' : '邀请码注册');
+
+  $('btn-go-open-reg').classList.toggle('hidden', !CFG.allowPublicRegistration || isBootstrap);
+  $('btn-go-invite-reg').textContent = CFG.allowPublicRegistration ? '邀请码 / 恢复码' : '使用邀请码注册';
+
   $('field-invite').classList.toggle('hidden', !needInviteField);
   $('field-user').classList.toggle('hidden', isAdd);
+  $('lbl-user').textContent = isBootstrap ? '管理员用户名' : '用户名';
   $('inp-user').placeholder = isBootstrap ? '例如：admin' : '例如：alice';
-  $('invite-toggle-wrap').classList.toggle('hidden', isAdd || !canDirectReg || showOptionalInvite || isBootstrap);
+  $('btn-toggle-invite').classList.toggle('hidden', isAdd || !canDirectReg || showOptionalInvite || isBootstrap);
+  $('btn-back-login').classList.toggle('hidden', isAdd || isBootstrap);
   $('btn-reg').textContent = isAdd
     ? '绑定新的通行密钥'
     : (isBootstrap ? '创建管理员通行密钥' : '创建通行密钥并登录');
-  if (!isAdd && window.switchSubView) {{
-    switchSubView('.noop', 'none', $(isReg ? 'tab-reg' : 'tab-login'));
-  }}
+
   $('pane-login').classList.toggle('hidden', isReg);
   $('pane-reg').classList.toggle('hidden', !isReg);
   setStatus('');
 }}
-$('tab-login').onclick = () => setTab('login');
-$('tab-reg').onclick = () => setTab('register');
+$('btn-go-open-reg').onclick = () => {{ showOptionalInvite = false; setTab('register'); $('inp-user').focus(); }};
+$('btn-go-invite-reg').onclick = () => {{ showOptionalInvite = true; setTab('register'); $('inp-invite').focus(); }};
 $('btn-toggle-invite').onclick = () => {{ showOptionalInvite = true; setTab('register'); $('inp-invite').focus(); }};
+$('btn-back-login').onclick = () => {{ setTab('login'); }};
 if (CFG.inviteCode) $('inp-invite').value = CFG.inviteCode;
 setTab(CFG.mode);
-requestAnimationFrame(() => {{ if (window.AUI) AUI.refreshSegmentedControls(); }});
 ['inp-invite', 'inp-user', 'inp-name'].forEach(id => {{
   const el = $(id);
   if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') $('btn-reg').click(); }});
@@ -580,8 +589,12 @@ async function postJson(url, body) {{
   return data;
 }}
 
-$('btn-login').onclick = async () => {{
-  if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
+async function runPasskeyLogin(isAuto) {{
+  if (!window.PublicKeyCredential) {{
+    if (!isAuto) setStatus('当前环境不支持通行密钥', true);
+    return;
+  }}
+  if ($('btn-login').disabled) return;
   $('btn-login').disabled = true;
   setStatus('正在拉起通行密钥…');
   try {{
@@ -610,11 +623,20 @@ $('btn-login').onclick = async () => {{
     }});
     finishRedirect(res);
   }} catch (e) {{
-    setStatus(e.message || '认证已取消', true);
+    if (isAuto) {{
+      setStatus('');
+    }} else {{
+      setStatus(e.message || '认证已取消', true);
+    }}
   }} finally {{
     $('btn-login').disabled = false;
   }}
-}};
+}}
+$('btn-login').onclick = () => runPasskeyLogin(false);
+if (currentMode === 'login' && CFG.hasUsers && !autoLoginTried) {{
+  autoLoginTried = true;
+  setTimeout(() => runPasskeyLogin(true), 120);
+}}
 
 $('btn-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);

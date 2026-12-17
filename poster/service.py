@@ -1311,12 +1311,14 @@ class PosterService:
             "channels": channels,
         }
 
-    # ---------- Devices (Web Push & APNs Subscriptions) ----------
+    # ---------- Devices (Web Push, APNs & App Online Sessions) ----------
     def register_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         ch_type = str(payload.get("channel_type") or "").strip().lower()
         if ch_type == "apns" or (not ch_type and payload.get("apns_token")):
             return self._register_apns_device(payload, owner_key_id=owner)
+        if ch_type == "app_session":
+            return self._register_app_session_device(payload, owner_key_id=owner)
 
         sub = payload.get("subscription") if isinstance(payload.get("subscription"), dict) else payload
         endpoint = _safe_http_url(sub.get("endpoint"))
@@ -1359,6 +1361,56 @@ class PosterService:
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
 
+    def _register_app_session_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
+        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        device_id = str(payload.get("device_id") or "").strip()[:80]
+        if not device_id:
+            raise ValueError("登记应用设备缺少 device_id")
+        name = str(payload.get("name") or "Poster 设备").strip()[:60] or "Poster 设备"
+        platform = str(payload.get("platform") or "iOS").strip()[:48] or "iOS"
+        app_version = str(payload.get("app_version") or "").strip()[:48]
+        bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
+        endpoint = f"app://{owner}/{device_id}"
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            # 若同一设备已登记 APNs，仅刷新在线状态与元信息，绝不降级 APNs 通道。
+            existing_apns = conn.execute(
+                "SELECT id FROM devices WHERE owner_key_id=? AND channel_type='apns' AND device_id=? ORDER BY last_seen_at DESC LIMIT 1",
+                (owner, device_id),
+            ).fetchone()
+            if existing_apns:
+                dev_id = str(existing_apns["id"])
+                conn.execute(
+                    "UPDATE devices SET name=?, platform=?, bundle_id=CASE WHEN ?!='' THEN ? ELSE bundle_id END, "
+                    "app_version=CASE WHEN ?!='' THEN ? ELSE app_version END, active=1, last_seen_at=? WHERE id=?",
+                    (name, platform, bundle_id, bundle_id, app_version, app_version, now, dev_id),
+                )
+            else:
+                existing = conn.execute(
+                    "SELECT id, owner_key_id FROM devices WHERE endpoint=? OR (owner_key_id=? AND channel_type='app_session' AND device_id=?)",
+                    (endpoint, owner, device_id),
+                ).fetchone()
+                if existing and int(existing["owner_key_id"] or 0) != owner:
+                    raise ValueError("该设备已属于其他信箱")
+                if existing:
+                    dev_id = str(existing["id"])
+                    conn.execute(
+                        "UPDATE devices SET name=?, platform=?, bundle_id=CASE WHEN ?!='' THEN ? ELSE bundle_id END, "
+                        "app_version=CASE WHEN ?!='' THEN ? ELSE app_version END, active=1, last_seen_at=?, last_error='' WHERE id=?",
+                        (name, platform, bundle_id, bundle_id, app_version, app_version, now, dev_id),
+                    )
+                else:
+                    dev_id = "app_" + secrets.token_hex(6)
+                    conn.execute(
+                        "INSERT INTO devices(id, owner_key_id, name, platform, endpoint, p256dh, auth, channel_type, "
+                        "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, muted, active, "
+                        "created_at, last_seen_at) "
+                        "VALUES (?,?,?,?,?,'','','app_session','','',?,?,?,'',0,1,?,?)",
+                        (dev_id, owner, name, platform, endpoint, bundle_id, app_version, device_id, now, now),
+                    )
+            row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
+        return self._sanitize_device(row)
+
     def _register_apns_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         apns_token = normalize_apns_token(str(payload.get("apns_token") or ""))
@@ -1380,6 +1432,13 @@ class PosterService:
             ).fetchone()
             if existing and int(existing["owner_key_id"] or 0) != owner:
                 raise ValueError("该 APNs token 已属于其他信箱，不能跨信箱绑定")
+            if not existing and device_id:
+                # 同一台设备之前仅以 app_session 在线登记过时，原地升级为 apns 通道避免产生重复记录。
+                existing = conn.execute(
+                    "SELECT id, owner_key_id, subscribed_channels, device_id FROM devices "
+                    "WHERE owner_key_id=? AND channel_type='app_session' AND device_id=?",
+                    (owner, device_id),
+                ).fetchone()
             if existing:
                 dev_id = existing["id"]
                 eff_subs = channels_str if has_subs else existing["subscribed_channels"]
@@ -1407,7 +1466,12 @@ class PosterService:
         ch_type = str(row.get("channel_type") or "webpush")
         apns_env = str(row.get("apns_env") or "") if ch_type == "apns" else ""
         apns_token = str(row.get("apns_token") or "") if ch_type == "apns" else ""
-        endpoint_host = f"apns.{apns_env or 'production'}" if ch_type == "apns" else urllib.parse.urlsplit(row["endpoint"]).netloc
+        if ch_type == "apns":
+            endpoint_host = f"apns.{apns_env or 'production'}"
+        elif ch_type == "app_session":
+            endpoint_host = "app.sse"
+        else:
+            endpoint_host = urllib.parse.urlsplit(row["endpoint"]).netloc
         return {
             "id": row["id"],
             "name": row["name"],
@@ -1415,6 +1479,7 @@ class PosterService:
             "channel_type": ch_type,
             "apns_env": apns_env,
             "app_version": str(row.get("app_version") or ""),
+            "device_id": str(row.get("device_id") or ""),
             "token_suffix": apns_token[-8:] if apns_token else "",
             "endpoint_host": endpoint_host,
             "subscribed_channels": _to_str_list(row["subscribed_channels"]),
@@ -1435,11 +1500,13 @@ class PosterService:
             return [self._sanitize_device(dict(r)) for r in rows]
 
     def update_device(self, dev_id: str, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
-        owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM devices WHERE id=? AND owner_key_id=?", (dev_id, owner)
-            ).fetchone()
+            if owner_key_id is None:
+                row = conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM devices WHERE id=? AND owner_key_id=?", (dev_id, int(owner_key_id))
+                ).fetchone()
             if not row:
                 raise KeyError("设备不存在")
             name = str(payload.get("name", row["name"]) or row["name"]).strip()[:60]
@@ -1457,10 +1524,24 @@ class PosterService:
         return self._sanitize_device(updated)
 
     def delete_device(self, dev_id: str, owner_key_id: int | None = None) -> bool:
+        with self.db.tx(write=True) as conn:
+            if owner_key_id is None:
+                cur = conn.execute("DELETE FROM devices WHERE id=?", (dev_id,))
+            else:
+                cur = conn.execute(
+                    "DELETE FROM devices WHERE id=? AND owner_key_id=?", (dev_id, int(owner_key_id))
+                )
+            return cur.rowcount > 0
+
+    def unregister_app_session_device(self, device_id: str, owner_key_id: int | None = None) -> bool:
+        cleaned = str(device_id or "").strip()[:80]
+        if not cleaned:
+            return False
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         with self.db.tx(write=True) as conn:
             cur = conn.execute(
-                "DELETE FROM devices WHERE id=? AND owner_key_id=?", (dev_id, owner)
+                "DELETE FROM devices WHERE channel_type='app_session' AND device_id=? AND owner_key_id=?",
+                (cleaned, owner),
             )
             return cur.rowcount > 0
 
@@ -3016,10 +3097,10 @@ class PosterService:
             # P0-1：定向投递只向本信箱注册的设备，绝不把内容推送到其它信箱的设备。
             # owner_key_id=None 表示管理端全局视图（不额外过滤）。
             if owner_key_id is None:
-                rows = conn.execute("SELECT * FROM devices WHERE active=1 AND muted=0").fetchall()
+                rows = conn.execute("SELECT * FROM devices WHERE active=1 AND muted=0 AND channel_type!='app_session'").fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM devices WHERE owner_key_id=? AND active=1 AND muted=0",
+                    "SELECT * FROM devices WHERE owner_key_id=? AND active=1 AND muted=0 AND channel_type!='app_session'",
                     (int(owner_key_id),),
                 ).fetchall()
             devices = [dict(r) for r in rows]
@@ -3150,6 +3231,8 @@ class PosterService:
                 raise KeyError("设备不存在")
             if row["channel_type"]:
                 ch_type = str(row["channel_type"])
+        if ch_type == "app_session":
+            raise ValueError("该设备仅通过应用在线同步，尚未开启 APNs 远程推送")
         summary = (
             "APNs 原生推送通道连接正常，点开可查看实时富文本与数据卡片。"
             if ch_type == "apns"

@@ -751,11 +751,41 @@ class PosterHandler(BaseHTTPRequestHandler):
         self._respond_json(403, {"error": "forbidden", "message": "该操作需要设备密钥或已开启公开写权限"})
         return False
 
+    def _sync_app_session_device_from_bundle(
+        self, bundle: dict[str, Any], *, device_id: str, device_name: str
+    ) -> None:
+        did = str(device_id or "").strip()[:80]
+        if not did:
+            return
+        keys = bundle.get("keys") or []
+        owner_id = int(keys[0]["id"]) if keys and isinstance(keys[0], dict) and keys[0].get("id") else None
+        if owner_id is None and bundle.get("push_key"):
+            rec = self.svc.verify_push_key(str(bundle["push_key"]))
+            if rec:
+                owner_id = int(rec["id"])
+        if owner_id is None:
+            return
+        name = str(device_name or "Poster 设备").strip()[:60] or "Poster 设备"
+        low = name.lower()
+        platform = "iPadOS" if "ipad" in low else ("iOS" if "iphone" in low else "App")
+        try:
+            self.svc.register_device(
+                {
+                    "channel_type": "app_session",
+                    "device_id": did,
+                    "name": name,
+                    "platform": platform,
+                },
+                owner_key_id=owner_id,
+            )
+        except Exception:
+            pass
+
     def _require_device_binding_proof(self, owner: int | None, is_admin: bool, body: dict[str, Any]) -> bool:
         """绑定新推送设备（APNs / WebPush / Live Activity）时校验 device_secret，
         防止仅泄露的发件 push_key 绕过 /api/v1/register 证明机制私自挂载窃听设备。
         """
-        if is_admin or self._public_write_allowed(owner):
+        if is_admin or self._session_principal() is not None or self._public_write_allowed(owner):
             return True
         if owner is None:
             self._respond_json(403, {"error": "forbidden", "message": "缺少信箱身份"})
@@ -1961,7 +1991,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dtest = re.fullmatch(r"/api/admin/devices/([^/]+)/test", path)
             if m_dtest:
-                self._respond_json(200, self.svc.send_device_test(unquote(m_dtest.group(1)), owner_key_id=None))
+                try:
+                    self._respond_json(200, self.svc.send_device_test(unquote(m_dtest.group(1)), owner_key_id=None))
+                except KeyError as exc:
+                    self._respond_json(404, {"error": "not_found", "message": str(exc)})
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             if path == "/api/admin/invites":
                 try:
@@ -2050,6 +2085,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     user_agent=self.headers.get("User-Agent", ""),
                 )
                 limiter.clear(ip)
+                self._sync_app_session_device_from_bundle(
+                    bundle,
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    device_name=str(body.get("device_name") or ""),
+                )
                 pkce_chg = str(body.get("pkce_challenge") or "").strip()
                 redirect_uri = str(body.get("redirect_uri") or "").strip()
                 if pkce_chg:
@@ -2104,6 +2144,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     user_agent=self.headers.get("User-Agent", ""),
                 )
                 limiter.clear(ip)
+                self._sync_app_session_device_from_bundle(
+                    bundle,
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    device_name=str(body.get("device_name") or ""),
+                )
                 pkce_chg = str(body.get("pkce_challenge") or "").strip()
                 redirect_uri = str(body.get("redirect_uri") or "").strip()
                 if pkce_chg:
@@ -2387,9 +2432,14 @@ class PosterHandler(BaseHTTPRequestHandler):
             if path == "/api/app/devices/unsubscribe":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
-                deleted = self.svc.unregister_device_by_endpoint(
-                    str(body.get("endpoint") or ""), owner_key_id=owner
-                )
+                ep = str(body.get("endpoint") or "").strip()
+                did = str(body.get("device_id") or "").strip()
+                if ep:
+                    deleted = self.svc.unregister_device_by_endpoint(ep, owner_key_id=owner)
+                elif did:
+                    deleted = self.svc.unregister_app_session_device(did, owner_key_id=owner)
+                else:
+                    deleted = False
                 self._respond_json(200, {"ok": True, "deleted": deleted})
                 return
             if path == "/api/app/devices/apns/unsubscribe":

@@ -70,6 +70,9 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
 }}
 .auth-title {{ margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }}
 .auth-submit {{ width: 100%; justify-content: center; padding: 12px 16px; font-size: 15px; border-radius: 12px; }}
+.auth-link-row {{ display: flex; justify-content: center; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 14px; }}
+.auth-link {{ background: none; border: none; color: var(--accent); font-size: 13.5px; font-weight: 500; cursor: pointer; padding: 4px 6px; }}
+.auth-link.sec {{ color: var(--text-sec); }}
 .code-callout {{
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   flex-wrap: wrap; margin-bottom: 14px;
@@ -383,20 +386,21 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
       </div>
       <h1 class="auth-title">{safe_title} 管理后台</h1>
     </div>
-    <div class="segmented-control" id="auth-seg" style="width:100%;margin-bottom:18px;">
-      <button class="segment-btn active" style="flex:1;" id="atab-login" onclick="setAuthTab('login', this)">通行密钥登录</button>
-      <button class="segment-btn" style="flex:1;" id="atab-reg" onclick="setAuthTab('reg', this)">邀请码初始化</button>
-    </div>
     <div id="apane-login">
-      <button class="pill-btn accent auth-submit" id="btn-pk-login" type="button">使用通行密钥登录</button>
+      <button class="pill-btn accent auth-submit" id="btn-pk-login" type="button">使用面容 / 触控 ID 登录</button>
+      <div class="auth-link-row">
+        <button class="auth-link" id="btn-go-admin-open-reg" style="display:none;" type="button">新用户？创建通行密钥</button>
+        <button class="auth-link sec" id="btn-go-admin-invite" type="button">使用邀请码注册</button>
+      </div>
     </div>
     <div id="apane-reg" style="display:none;">
       <div class="form-group" id="reg-invite-group"><label class="form-label">邀请码</label><input class="form-control mono" id="reg-invite" placeholder="pinv_..." autocomplete="off"></div>
       <div class="form-group"><label class="form-label" id="reg-user-label">管理员用户名</label><input class="form-control" id="reg-user" placeholder="例如：admin" autocomplete="username"></div>
       <div class="form-group"><label class="form-label">密钥备注</label><input class="form-control" id="reg-name" placeholder="例如：MacBook Safari" autocomplete="off"></div>
       <button class="pill-btn accent auth-submit" id="btn-pk-reg" type="button">创建通行密钥并进入后台</button>
-      <div id="reg-invite-toggle-wrap" style="display:none;text-align:center;margin-top:10px;">
-        <button id="btn-reg-invite-toggle" type="button" style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;">使用邀请码</button>
+      <div class="auth-link-row">
+        <button class="auth-link sec" id="btn-reg-invite-toggle" style="display:none;" type="button">使用邀请码</button>
+        <button class="auth-link" id="btn-back-admin-login" style="display:none;" type="button">返回通行密钥登录</button>
       </div>
     </div>
     <div class="form-error" id="auth-err" style="text-align:center;margin-top:12px;"></div>
@@ -586,28 +590,43 @@ async function api(method, path, body, retry = true) {{
   return data;
 }}
 
+let adminAutoLoginTried = false;
 function syncAuthModalState() {{
   const isBootstrap = !CFG.hasUsers;
   const canDirectReg = isBootstrap || !!CFG.allowPublicRegistration;
   const showInvite = !canDirectReg || showOptionalAdminInvite;
-  $('atab-reg').textContent = isBootstrap ? '创建管理员' : (CFG.allowPublicRegistration ? '注册账号' : '邀请码注册');
+  $('btn-go-admin-open-reg').style.display = (!isBootstrap && CFG.allowPublicRegistration) ? '' : 'none';
+  $('btn-go-admin-invite').textContent = CFG.allowPublicRegistration ? '邀请码 / 恢复码' : '使用邀请码注册';
   $('reg-invite-group').style.display = showInvite ? '' : 'none';
-  $('reg-invite-toggle-wrap').style.display = (canDirectReg && !isBootstrap && !showOptionalAdminInvite) ? '' : 'none';
+  $('btn-reg-invite-toggle').style.display = (canDirectReg && !isBootstrap && !showOptionalAdminInvite) ? '' : 'none';
+  $('btn-back-admin-login').style.display = isBootstrap ? 'none' : '';
   $('reg-user-label').textContent = isBootstrap ? '管理员用户名' : '用户名';
   $('reg-user').placeholder = isBootstrap ? '例如：admin' : '例如：alice';
   $('btn-pk-reg').textContent = isBootstrap ? '创建首个管理员通行密钥' : '创建通行密钥并登录';
 }}
+$('btn-go-admin-open-reg').onclick = () => {{
+  showOptionalAdminInvite = false;
+  setAuthTab('reg');
+  $('reg-user').focus();
+}};
+$('btn-go-admin-invite').onclick = () => {{
+  showOptionalAdminInvite = true;
+  setAuthTab('reg');
+  $('reg-invite').focus();
+}};
 $('btn-reg-invite-toggle').onclick = () => {{
   showOptionalAdminInvite = true;
   syncAuthModalState();
   $('reg-invite').focus();
 }};
-function setAuthTab(mode, btn) {{
+$('btn-back-admin-login').onclick = () => {{
+  setAuthTab('login');
+}};
+function setAuthTab(mode) {{
   const isReg = mode === 'reg';
   syncAuthModalState();
   $('apane-login').style.display = isReg ? 'none' : '';
   $('apane-reg').style.display = isReg ? '' : 'none';
-  if (btn) switchSubView('.noop', 'none', btn);
   setAuthErr('');
 }}
 function setAuthErr(msg) {{
@@ -615,14 +634,16 @@ function setAuthErr(msg) {{
   el.textContent = msg || '';
   el.classList.toggle('active', !!msg);
 }}
-function showLoginGate(tab) {{
+function showLoginGate(tab, autoPrompt = false) {{
   $('app-shell').style.display = 'none';
   $('main-dock').style.display = 'none';
   openModal('modal-login');
   const nextTab = tab || (CFG.hasUsers ? 'login' : 'reg');
-  const btn = $(nextTab === 'reg' ? 'atab-reg' : 'atab-login');
-  setAuthTab(nextTab, btn);
-  setTimeout(() => AUI.refreshSegmentedControls(), 30);
+  setAuthTab(nextTab);
+  if (autoPrompt && nextTab === 'login' && CFG.hasUsers && !adminAutoLoginTried) {{
+    adminAutoLoginTried = true;
+    setTimeout(() => runAdminPasskeyLogin(true), 160);
+  }}
 }}
 function enterConsole() {{
   closeModal('modal-login');
@@ -633,8 +654,12 @@ function enterConsole() {{
   loadPageData(activePage);
 }}
 
-$('btn-pk-login').onclick = async () => {{
-  if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
+async function runAdminPasskeyLogin(isAuto) {{
+  if (!window.PublicKeyCredential) {{
+    if (!isAuto) setAuthErr('当前浏览器不支持通行密钥');
+    return;
+  }}
+  if ($('btn-pk-login').disabled) return;
   $('btn-pk-login').disabled = true; setAuthErr('');
   try {{
     const opt = await api('POST', '/api/app/auth/passkey/login/options', {{}}, false);
@@ -665,11 +690,12 @@ $('btn-pk-login').onclick = async () => {{
     enterConsole();
     showToast('已通过通行密钥登录', {{type: 'success'}});
   }} catch (e) {{
-    setAuthErr(e.message || '认证已取消');
+    if (!isAuto) setAuthErr(e.message || '认证已取消');
   }} finally {{
     $('btn-pk-login').disabled = false;
   }}
-}};
+}}
+$('btn-pk-login').onclick = () => runAdminPasskeyLogin(false);
 
 $('btn-pk-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
@@ -947,18 +973,23 @@ function renderDevicesTable() {{
   $('devices-table-wrap').style.display = list.length ? '' : 'none';
   $('devices-empty').style.display = list.length ? 'none' : 'flex';
   $('devices-tbody').innerHTML = list.map(d => {{
+    const isAppOnly = d.channel_type === 'app_session';
+    const chanTag = d.channel_type === 'apns'
+      ? '<span class="tag accent">APNs</span>'
+      : (isAppOnly ? '<span class="tag neutral">应用在线</span>' : '<span class="tag neutral">WebPush</span>');
     const tag = !d.active ? '<span class="tag danger">离线</span>' : (d.muted ? '<span class="tag warning">已静音</span>' : '<span class="tag success">● 在线</span>');
     const encId = encodeURIComponent(d.id);
     const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
+    const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>
-      <td><div style="font-weight:600;">${{escapeHtml(d.name || '未命名设备')}}</div><div class="geo-subline">${{escapeHtml(d.platform || d.channel_type)}}</div></td>
+      <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;">${{escapeHtml(d.name || '未命名设备')}}${{chanTag}}</div><div class="geo-subline">${{escapeHtml(d.platform || d.channel_type)}}</div></td>
       <td>${{tag}}</td>
       <td class="mono tabular">${{escapeHtml(d.app_version || '—')}}</td>
       <td>${{timeCell(d.last_seen_at)}}</td>
       <td>${{errText}}</td>
       <td class="col-right">
         <div class="cell-actions" style="justify-content:flex-end;">
-          <button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>
+          ${{testBtn}}
           <button class="icon-btn" onclick="openDevMenu(event,this,'${{encId}}',${{!!d.muted}})" aria-label="更多操作">⋯</button>
         </div>
       </td>
@@ -1155,7 +1186,7 @@ AUI.registerCommands([
       }} catch (_) {{}}
     }}
   }} catch (_) {{}}
-  showLoginGate(CFG.hasUsers ? 'login' : 'reg');
+  showLoginGate(CFG.hasUsers ? 'login' : 'reg', true);
 }})();
 </script>
 </body>

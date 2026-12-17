@@ -100,12 +100,16 @@ class TestAdminConsole(unittest.TestCase):
         self.assertNotIn('<td class="cell-truncate"', raw_admin)
         self.assertIn("ev.stopPropagation()", raw_admin)
         self.assertIn("title: '切换开放自主注册'", raw_admin)
+        self.assertIn("runAdminPasskeyLogin(true)", raw_admin)
+        self.assertNotIn('id="auth-seg"', raw_admin)
 
         st_pk, pk_page, _ = self._req("GET", "/auth/passkey")
         self.assertEqual(st_pk, 200)
         raw_pk = pk_page["_raw"]
         self.assertIn("user-scalable=no", raw_pk)
         self.assertIn("gesturestart", raw_pk)
+        self.assertIn("runPasskeyLogin(true)", raw_pk)
+        self.assertNotIn('id="tabs-bar"', raw_pk)
         self.assertNotIn("--accent-soft", raw_pk)
         self.assertNotIn("--shadow-modal", raw_pk)
 
@@ -165,6 +169,88 @@ class TestAdminConsole(unittest.TestCase):
         st, rec, _ = self._req("POST", f"/api/admin/users/{member_id}/recover", {"ttl_seconds": 300}, headers=adm_hdr)
         self.assertEqual(st, 200, rec)
         self.assertTrue(rec["code"].startswith("pinv_"))
+
+        # 1. App session device registration without APNs token, in-place APNs upgrade, and unsubscribe
+        st_app, app_dev, _ = self._req(
+            "POST",
+            "/api/app/devices",
+            {
+                "channel_type": "app_session",
+                "device_id": "ins_iphone_free_1",
+                "name": "Boss iPhone",
+                "platform": "iOS 18.4",
+                "app_version": "2.4.1",
+            },
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_app, 200, app_dev)
+        self.assertEqual(app_dev["channel_type"], "app_session")
+        self.assertEqual(app_dev["app_version"], "2.4.1")
+
+        # Test push on app_session returns clean 400 (not 500)
+        st_test_app, _, _ = self._req("POST", f"/api/admin/devices/{app_dev['id']}/test", {}, headers=adm_hdr)
+        self.assertEqual(st_test_app, 400)
+
+        # Later obtaining APNs token upgrades the same device row in-place (no duplicates)
+        st_up, up_dev, _ = self._req(
+            "POST",
+            "/api/app/devices",
+            {
+                "channel_type": "apns",
+                "apns_token": "e" * 64,
+                "device_id": "ins_iphone_free_1",
+                "name": "Boss iPhone",
+                "platform": "iOS 18.4",
+                "app_version": "2.4.1",
+            },
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_up, 200, up_dev)
+        self.assertEqual(up_dev["id"], app_dev["id"])
+        self.assertEqual(up_dev["channel_type"], "apns")
+
+        # Subsequent app_session heartbeat refreshes metadata without downgrading APNs channel
+        st_hb, hb_dev, _ = self._req(
+            "POST",
+            "/api/app/devices",
+            {
+                "channel_type": "app_session",
+                "device_id": "ins_iphone_free_1",
+                "name": "Boss iPhone Pro",
+                "platform": "iOS 18.5",
+                "app_version": "2.4.2",
+            },
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_hb, 200, hb_dev)
+        self.assertEqual(hb_dev["channel_type"], "apns")
+        self.assertEqual(hb_dev["name"], "Boss iPhone Pro")
+
+        # Another free-account iPad registers app_session and cleanly unsubscribes on logout
+        st_pad, pad_dev, _ = self._req(
+            "POST",
+            "/api/app/devices",
+            {
+                "channel_type": "app_session",
+                "device_id": "ins_ipad_free_2",
+                "name": "Boss iPad",
+                "platform": "iPadOS 18.4",
+                "app_version": "2.4.1",
+            },
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_pad, 200, pad_dev)
+        st_unsub, unsub_res, _ = self._req(
+            "POST",
+            "/api/app/devices/unsubscribe",
+            {"device_id": "ins_ipad_free_2"},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_unsub, 200, unsub_res)
+        self.assertTrue(unsub_res["deleted"])
+
+        st, _, _ = self._req("DELETE", f"/api/admin/devices/{up_dev['id']}", headers=adm_hdr)
+        self.assertEqual(st, 200)
 
         # Device management: register -> list -> mute -> delete
         owner_id = self.svc.verify_push_key(admin["push_key"])["id"]
