@@ -535,6 +535,57 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(len(self.apns_calls), 1)
         self.assertEqual(self.apns_calls[0]["payload"]["aps"]["badge"], 0)
 
+    def test_expired_v2_bearer_does_not_downgrade_to_push_key(self) -> None:
+        """Expired/revoked Bearer v2.* + valid X-Poster-Key must return 401, never silently downgrade to 200 without preferences."""
+        bundle, _, _ = self._register_admin_with_passkey("dave")
+        with self.svc.db.tx(write=False) as conn:
+            user_row = conn.execute("SELECT * FROM users WHERE id=?", (int(bundle["user"]["id"]),)).fetchone()
+        assert user_row is not None
+        # Save a preference so we can confirm valid token gets it while expired token gets 401
+        valid_hdr = {
+            "Authorization": f"Bearer {bundle['access_token']}",
+            "X-Poster-Key": bundle["push_key"],
+            "X-Poster-Device-Id": "dev-iphone",
+        }
+        st_p, _ = self._req("PATCH", "/api/app/preferences", {"preferences": {"accent_theme": "coral"}}, headers=valid_hdr)
+        self.assertEqual(st_p, 200)
+
+        # Craft a properly signed but already-expired v2 access token
+        import hashlib as _hl
+        import hmac as _hm
+        from poster.auth import b64url_encode as _b64e
+
+        exp_payload = {
+            "uid": int(user_row["id"]),
+            "role": str(user_row["role"]),
+            "ver": int(user_row["token_version"]),
+            "sid": bundle["session_id"],
+            "amr": "passkey",
+            "exp": int(time.time()) - 60,
+        }
+        body_b64 = _b64e(json.dumps(exp_payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        sig = _hm.new(self.svc.auth.session_secret, f"v2.{body_b64}".encode("ascii"), _hl.sha256).hexdigest()[:32]
+        expired_token = f"v2.{body_b64}.{sig}"
+
+        expired_hdr = {
+            "Authorization": f"Bearer {expired_token}",
+            "X-Poster-Key": bundle["push_key"],
+            "X-Poster-Device-Id": "dev-ipad",
+        }
+        # Must return 401 token_expired on bootstrap, sync/delta, and SSE stream so client refreshes token
+        for path in ("/api/app/bootstrap?include_feed=1&limit=10", "/api/app/sync/delta?since=0", "/api/app/stream"):
+            st, body = self._req("GET", path, headers=expired_hdr)
+            self.assertEqual(st, 401, (path, body))
+            self.assertEqual(body.get("error"), "token_expired")
+
+        # Pure push_key request (no Bearer v2.*) still works for legacy compatibility
+        st_legacy, boot_legacy = self._req(
+            "GET",
+            "/api/app/bootstrap?include_feed=0",
+            headers={"X-Poster-Key": bundle["push_key"]},
+        )
+        self.assertEqual(st_legacy, 200, boot_legacy)
+
 
 if __name__ == "__main__":
     unittest.main()
