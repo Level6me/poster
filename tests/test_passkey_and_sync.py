@@ -378,10 +378,51 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertIn("view_history", entity_types)
         self.assertIn("channel", entity_types)
 
-        # History GET reflects synced entry, and deleting message cascades view_history cleanup!
+        # Reading position sync: upsert progress, then re-open without progress fields preserves saved position!
+        st, prog_res = self._req(
+            "POST",
+            "/api/app/history",
+            {
+                "id": f"msg:{msg_id}",
+                "message_id": msg_id,
+                "kind": "message",
+                "channel": "default",
+                "title": "同步测试",
+                "read_page": 2,
+                "read_ratio": 0.6425,
+                "read_full_text": True,
+            },
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200, prog_res)
+        self.assertEqual(prog_res["item"]["read_page"], 2)
+        self.assertAlmostEqual(prog_res["item"]["read_ratio"], 0.6425, places=4)
+        self.assertTrue(prog_res["item"]["read_full_text"])
+
+        st, reopen_res = self._req(
+            "POST",
+            "/api/app/history",
+            {
+                "id": f"msg:{msg_id}",
+                "message_id": msg_id,
+                "kind": "message",
+                "channel": "default",
+                "title": "同步测试",
+            },
+            headers=hdr_iphone,
+        )
+        self.assertEqual(st, 200, reopen_res)
+        self.assertEqual(reopen_res["item"]["read_page"], 2)
+        self.assertAlmostEqual(reopen_res["item"]["read_ratio"], 0.6425, places=4)
+        self.assertTrue(reopen_res["item"]["read_full_text"])
+
+        # History GET reflects synced entry & reading position, and deleting message cascades view_history cleanup!
         st, hist_list = self._req("GET", "/api/app/history", headers=hdr_iphone)
         self.assertEqual(st, 200)
         self.assertEqual(len(hist_list["items"]), 1)
+        self.assertEqual(hist_list["items"][0]["read_page"], 2)
+        self.assertAlmostEqual(hist_list["items"][0]["read_ratio"], 0.6425, places=4)
+        self.assertTrue(hist_list["items"][0]["read_full_text"])
         st, del_res = self._req("DELETE", f"/api/app/messages/{msg_id}", headers=hdr_iphone)
         self.assertEqual(st, 200, del_res)
         st, hist_after = self._req("GET", "/api/app/history", headers=hdr_iphone)
