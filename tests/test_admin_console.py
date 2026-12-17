@@ -180,6 +180,155 @@ class TestAdminConsole(unittest.TestCase):
         st, _, _ = self._req("DELETE", f"/api/admin/users/{member_id}", headers=adm_hdr)
         self.assertEqual(st, 200)
 
+    def test_first_user_auto_admin_and_open_registration_toggle(self) -> None:
+        # 1. Fresh server allows first user to register without an invite code
+        st, auth_st, _ = self._req("GET", "/api/app/auth/status")
+        self.assertEqual(st, 200)
+        self.assertFalse(auth_st["has_users"])
+        self.assertFalse(auth_st["allow_public_registration"])
+        self.assertTrue(auth_st["can_register_without_invite"])
+
+        # Pre-existing legacy unowned push key should be adopted by first admin
+        pre_key = self.svc.create_push_key("Legacy Key", "")
+
+        # Simulate two concurrent first-user bootstrap attempts (race condition test)
+        st1, opt1, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "founder", "display_name": "Founder"},
+        )
+        self.assertEqual(st1, 200, opt1)
+        st2, opt2, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "racer", "display_name": "Racer"},
+        )
+        self.assertEqual(st2, 200, opt2)
+
+        _, cose1 = _make_es256_keypair()
+        cred1 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt1["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose1,
+        )
+        st_v1, b1, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt1["challenge_id"], "name": "MacBook", "credential": cred1},
+        )
+        self.assertEqual(st_v1, 200, b1)
+        self.assertEqual(b1["user"]["role"], "admin")
+        self.assertIn(pre_key["token"], [k["token"] for k in b1["keys"]])
+
+        # Second racer must be rejected because admin already bootstrapped & open reg is OFF
+        _, cose2 = _make_es256_keypair()
+        cred2 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt2["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose2,
+        )
+        st_v2, err2, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt2["challenge_id"], "name": "Racer", "credential": cred2},
+        )
+        self.assertEqual(st_v2, 400, err2)
+
+        # New uninvited registration is rejected while open registration is OFF
+        st_closed, _, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "stranger"},
+        )
+        self.assertEqual(st_closed, 400)
+
+        # 2. Admin enables public registration via /api/admin/settings
+        adm_hdr = {"Authorization": f"Bearer {b1['access_token']}"}
+        st_s, s_res, _ = self._req(
+            "PATCH",
+            "/api/admin/settings",
+            {"allow_public_registration": True},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_s, 200, s_res)
+        self.assertTrue(s_res["allow_public_registration"])
+
+        st, auth_st2, _ = self._req("GET", "/api/app/auth/status")
+        self.assertEqual(st, 200)
+        self.assertTrue(auth_st2["has_users"])
+        self.assertTrue(auth_st2["allow_public_registration"])
+        self.assertTrue(auth_st2["can_register_without_invite"])
+
+        # Stranger can now self-register without invite -> member role only, isolated push key
+        st3, opt3, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "alice_open", "display_name": "Alice Open"},
+        )
+        self.assertEqual(st3, 200, opt3)
+        _, cose3 = _make_es256_keypair()
+        cred3 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt3["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose3,
+        )
+        st_v3, b3, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt3["challenge_id"], "name": "iPhone", "credential": cred3},
+        )
+        self.assertEqual(st_v3, 200, b3)
+        self.assertEqual(b3["user"]["role"], "member")
+        self.assertNotIn(pre_key["token"], [k["token"] for k in b3["keys"]])
+
+        # Member cannot toggle admin settings
+        mem_hdr = {"Authorization": f"Bearer {b3['access_token']}"}
+        st_forb, _, _ = self._req(
+            "PATCH",
+            "/api/admin/settings",
+            {"allow_public_registration": False},
+            headers=mem_hdr,
+        )
+        self.assertEqual(st_forb, 403)
+
+        # 3. In-flight open registration challenge fails if admin closes registration before verify
+        st4, opt4, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "latecomer"},
+        )
+        self.assertEqual(st4, 200, opt4)
+
+        st_off, off_res, _ = self._req(
+            "PATCH",
+            "/api/admin/settings",
+            {"allow_public_registration": False},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_off, 200, off_res)
+        self.assertFalse(off_res["allow_public_registration"])
+
+        _, cose4 = _make_es256_keypair()
+        cred4 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt4["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose4,
+        )
+        st_v4, err4, _ = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt4["challenge_id"], "name": "Late", "credential": cred4},
+        )
+        self.assertEqual(st_v4, 400, err4)
+
 
 if __name__ == "__main__":
     unittest.main()

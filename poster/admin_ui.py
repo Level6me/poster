@@ -5,13 +5,20 @@ import html
 import json
 
 
-def render_admin_console(*, rp_name: str = "Poster", version: str = "1.2.0", has_users: bool = True) -> str:
+def render_admin_console(
+    *,
+    rp_name: str = "Poster",
+    version: str = "1.2.0",
+    has_users: bool = True,
+    allow_public_registration: bool = False,
+) -> str:
     safe_title = html.escape(rp_name or "Poster")
     cfg = json.dumps(
         {
             "rpName": rp_name or "Poster",
             "version": version,
             "hasUsers": bool(has_users),
+            "allowPublicRegistration": bool(allow_public_registration),
         },
         ensure_ascii=False,
     )
@@ -41,6 +48,18 @@ def render_admin_console(*, rp_name: str = "Poster", version: str = "1.2.0", has
 }}
 .kv-admin-grid {{
   display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;
+}}
+.switch-row {{
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 14px; border-radius: 12px; background: var(--surface-alt);
+  border: 1px solid var(--border);
+}}
+.switch-row-title {{ font-weight: 600; font-size: 14px; display: flex; align-items: center; gap: 8px; }}
+.inline-reg-pill {{
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 5px 10px 5px 12px; border-radius: 999px;
+  background: var(--surface-alt); border: 1px solid var(--border);
+  font-size: 13px; font-weight: 500; white-space: nowrap;
 }}
 </style>
 </head>
@@ -109,6 +128,13 @@ def render_admin_console(*, rp_name: str = "Poster", version: str = "1.2.0", has
           <button class="segment-btn active" onclick="setUserFilter('all', this)">全部</button>
           <button class="segment-btn" onclick="setUserFilter('admin', this)">管理员</button>
           <button class="segment-btn" onclick="setUserFilter('disabled', this)">已停用</button>
+        </div>
+        <div class="inline-reg-pill">
+          <span>开放注册</span>
+          <label class="switch" aria-label="开放注册">
+            <input type="checkbox" id="sw-open-reg-users" onchange="togglePublicRegistration(this.checked)">
+            <span class="slider"></span>
+          </label>
         </div>
         <button class="pill-btn accent" onclick="openInviteModal()">
           <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
@@ -315,10 +341,13 @@ def render_admin_console(*, rp_name: str = "Poster", version: str = "1.2.0", has
       <button class="pill-btn accent auth-submit" id="btn-pk-login" type="button">使用通行密钥登录</button>
     </div>
     <div id="apane-reg" style="display:none;">
-      <div class="form-group"><label class="form-label">邀请码</label><input class="form-control mono" id="reg-invite" placeholder="pinv_..." autocomplete="off"></div>
-      <div class="form-group"><label class="form-label">管理员用户名</label><input class="form-control" id="reg-user" placeholder="例如：admin" autocomplete="username"></div>
+      <div class="form-group" id="reg-invite-group"><label class="form-label">邀请码</label><input class="form-control mono" id="reg-invite" placeholder="pinv_..." autocomplete="off"></div>
+      <div class="form-group"><label class="form-label" id="reg-user-label">管理员用户名</label><input class="form-control" id="reg-user" placeholder="例如：admin" autocomplete="username"></div>
       <div class="form-group"><label class="form-label">密钥备注</label><input class="form-control" id="reg-name" placeholder="例如：MacBook Safari" autocomplete="off"></div>
       <button class="pill-btn accent auth-submit" id="btn-pk-reg" type="button">创建通行密钥并进入后台</button>
+      <div id="reg-invite-toggle-wrap" style="display:none;text-align:center;margin-top:10px;">
+        <button id="btn-reg-invite-toggle" type="button" style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;">使用邀请码</button>
+      </div>
     </div>
     <div class="form-error" id="auth-err" style="text-align:center;margin-top:12px;"></div>
   </div>
@@ -405,6 +434,8 @@ let devicesCache = [];
 let userFilter = 'all';
 let devFilter = 'all';
 let newInviteRole = 'member';
+let openRegistration = !!CFG.allowPublicRegistration;
+let showOptionalAdminInvite = false;
 
 const b64ToBuf = s => {{
   const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
@@ -447,8 +478,25 @@ async function api(method, path, body, retry = true) {{
   return data;
 }}
 
+function syncAuthModalState() {{
+  const isBootstrap = !CFG.hasUsers;
+  const canDirectReg = isBootstrap || !!CFG.allowPublicRegistration;
+  const showInvite = !canDirectReg || showOptionalAdminInvite;
+  $('atab-reg').textContent = isBootstrap ? '创建管理员' : (CFG.allowPublicRegistration ? '注册账号' : '邀请码注册');
+  $('reg-invite-group').style.display = showInvite ? '' : 'none';
+  $('reg-invite-toggle-wrap').style.display = (canDirectReg && !isBootstrap && !showOptionalAdminInvite) ? '' : 'none';
+  $('reg-user-label').textContent = isBootstrap ? '管理员用户名' : '用户名';
+  $('reg-user').placeholder = isBootstrap ? '例如：admin' : '例如：alice';
+  $('btn-pk-reg').textContent = isBootstrap ? '创建首个管理员通行密钥' : '创建通行密钥并登录';
+}}
+$('btn-reg-invite-toggle').onclick = () => {{
+  showOptionalAdminInvite = true;
+  syncAuthModalState();
+  $('reg-invite').focus();
+}};
 function setAuthTab(mode, btn) {{
   const isReg = mode === 'reg';
+  syncAuthModalState();
   $('apane-login').style.display = isReg ? 'none' : '';
   $('apane-reg').style.display = isReg ? '' : 'none';
   if (btn) switchSubView('.noop', 'none', btn);
@@ -463,8 +511,10 @@ function showLoginGate(tab) {{
   $('app-shell').style.display = 'none';
   $('main-dock').style.display = 'none';
   openModal('modal-login');
-  const btn = $(tab === 'reg' ? 'atab-reg' : 'atab-login');
-  setAuthTab(tab || (CFG.hasUsers ? 'login' : 'reg'), btn);
+  const nextTab = tab || (CFG.hasUsers ? 'login' : 'reg');
+  const btn = $(nextTab === 'reg' ? 'atab-reg' : 'atab-login');
+  setAuthTab(nextTab, btn);
+  setTimeout(() => AUI.refreshSegmentedControls(), 30);
 }}
 function enterConsole() {{
   closeModal('modal-login');
@@ -514,15 +564,16 @@ $('btn-pk-login').onclick = async () => {{
 
 $('btn-pk-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
+  const canDirectReg = !CFG.hasUsers || !!CFG.allowPublicRegistration;
   const invite = $('reg-invite').value.trim();
   const username = $('reg-user').value.trim();
   const name = $('reg-name').value.trim() || 'Web 管理后台';
-  if (!invite) return setAuthErr('请输入邀请码');
+  if (!canDirectReg && !invite) return setAuthErr('请输入邀请码');
+  if (!invite && !username) return setAuthErr('请输入用户名');
   $('btn-pk-reg').disabled = true; setAuthErr('');
   try {{
-    const opt = await api('POST', '/api/app/auth/passkey/register/options', {{
-      invite_code: invite, username, display_name: username
-    }}, false);
+    const optBody = {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}) }};
+    const opt = await api('POST', '/api/app/auth/passkey/register/options', optBody, false);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);
     pub.user.id = b64ToBuf(pub.user.id);
@@ -539,7 +590,11 @@ $('btn-pk-reg').onclick = async () => {{
         }}
       }}
     }}, false);
-    if (bundle.user && bundle.user.role !== 'admin') throw new Error('该邀请码非管理员角色');
+    CFG.hasUsers = true;
+    if (bundle.user && bundle.user.role !== 'admin') {{
+      setAuthErr('通行密钥账号已创建，可在 Poster App 登录（管理后台仅限管理员）');
+      return;
+    }}
     accessToken = bundle.access_token || '';
     refreshToken = bundle.refresh_token || '';
     sessionStorage.setItem('poster_admin_at', accessToken);
@@ -589,9 +644,35 @@ async function loadPageData(pageId) {{
   }}
 }}
 
+function syncOpenRegSwitches(enabled) {{
+  openRegistration = !!enabled;
+  CFG.allowPublicRegistration = openRegistration;
+  const swU = $('sw-open-reg-users');
+  if (swU) swU.checked = openRegistration;
+  const swO = $('sw-open-reg-ov');
+  if (swO) swO.checked = openRegistration;
+  const tagO = $('tag-open-reg-ov');
+  if (tagO) {{
+    tagO.className = 'tag ' + (openRegistration ? 'success' : 'neutral');
+    tagO.textContent = openRegistration ? '已开放' : '仅限邀请';
+  }}
+}}
+
+async function togglePublicRegistration(enabled) {{
+  try {{
+    const res = await api('PATCH', '/api/admin/settings', {{ allow_public_registration: !!enabled }});
+    syncOpenRegSwitches(!!res.allow_public_registration);
+    showToast(openRegistration ? '已开放任何人自主注册' : '已关闭开放注册（仅限邀请码）', {{type: 'success'}});
+  }} catch (e) {{
+    syncOpenRegSwitches(openRegistration);
+    showToast(e.message, {{type: 'danger'}});
+  }}
+}}
+
 async function loadOverview() {{
   const data = await api('GET', '/api/admin/overview');
   const s = data.stats;
+  openRegistration = !!data.allow_public_registration;
   $('ov-stats-top').innerHTML = `
     <div class="card interactive" tabindex="0" onclick="navTo('p-users','用户与权限')">
       <div class="val-sub" style="color:var(--accent);">● 活跃用户</div>
@@ -619,14 +700,26 @@ async function loadOverview() {{
     <div class="card"><div class="val-sub">认证模式</div><div class="val-big" style="font-size:20px;color:var(--accent);">${{escapeHtml(data.auth_mode)}}</div></div>
     <div class="card"><div class="val-sub">APNs 通道</div><div class="val-big" style="font-size:20px;color:${{data.apns.configured?'var(--success)':'var(--warning)'}};">${{data.apns.configured ? data.apns.default_env : '未配置'}}</div></div>`;
   $('ov-runtime').innerHTML = `
+    <div class="switch-row">
+      <div class="switch-row-title">
+        <span>开放自主注册</span>
+        <span id="tag-open-reg-ov" class="tag ${{openRegistration ? 'success' : 'neutral'}}">${{openRegistration ? '已开放' : '仅限邀请'}}</span>
+      </div>
+      <label class="switch" aria-label="开放自主注册">
+        <input type="checkbox" id="sw-open-reg-ov" ${{openRegistration ? 'checked' : ''}} onchange="togglePublicRegistration(this.checked)">
+        <span class="slider"></span>
+      </label>
+    </div>
     <div class="kv-panel"><div class="kv-label">Passkey RP ID</div><div class="kv-value mono">${{escapeHtml(data.rp_id)}}</div></div>
     <div class="kv-panel"><div class="kv-label">AASA App IDs</div><div class="kv-value mono">${{data.apple_app_ids.length ? escapeHtml(data.apple_app_ids.join(', ')) : '未配置'}}</div></div>`;
+  syncOpenRegSwitches(openRegistration);
 }}
 
 // --- Users ---
 async function loadUsers() {{
-  const data = await api('GET', '/api/admin/users');
+  const [data, st] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/settings')]);
   usersCache = data.items || [];
+  syncOpenRegSwitches(!!st.allow_public_registration);
   renderUsersTable();
 }}
 function setUserFilter(f, btn) {{
@@ -876,6 +969,7 @@ async function removeKey(id) {{
 }}
 
 AUI.registerCommands([
+  {{ label: '切换开放自主注册', hint: '权限', action: () => togglePublicRegistration(!openRegistration) }},
   {{ label: '生成邀请码', hint: '邀请', action: () => openInviteModal() }},
   {{ label: '新建推送密钥', hint: '密钥', action: () => openKeyModal() }},
   {{ label: '刷新当前页面', hint: '数据', action: () => refreshActivePage() }},
@@ -885,6 +979,11 @@ AUI.registerCommands([
 (async function boot() {{
   try {{
     const st = await api('GET', '/api/app/auth/status');
+    if (typeof st.has_users === 'boolean') CFG.hasUsers = st.has_users;
+    if (typeof st.allow_public_registration === 'boolean') {{
+      CFG.allowPublicRegistration = st.allow_public_registration;
+      openRegistration = st.allow_public_registration;
+    }}
     if (st.authenticated && st.user && st.user.role === 'admin') {{
       currentUser = st.user;
       enterConsole();

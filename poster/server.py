@@ -1548,6 +1548,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
                 version=__version__,
                 has_users=self.svc.auth.user_count() > 0,
+                allow_public_registration=self.svc.auth.allow_public_registration(),
             )
             self._respond_html(200, html_page)
             return
@@ -1565,10 +1566,22 @@ class PosterHandler(BaseHTTPRequestHandler):
                     {
                         "version": __version__,
                         "auth_mode": "passkey_only" if passkey_only else "legacy",
+                        "allow_public_registration": self.svc.auth.allow_public_registration(),
                         "rp_id": self._effective_rp_id(),
                         "apple_app_ids": list(getattr(self.server, "apple_app_ids", [])),
                         "apns": apns_st,
                         "stats": self.svc.auth.admin_overview(),
+                    },
+                )
+                return
+            if path == "/api/admin/settings":
+                has_users = self.svc.auth.user_count() > 0
+                passkey_only = self._is_passkey_only_mode() or has_users
+                self._respond_json(
+                    200,
+                    {
+                        "allow_public_registration": self.svc.auth.allow_public_registration(),
+                        "auth_mode": "passkey_only" if passkey_only else "legacy",
                     },
                 )
                 return
@@ -1609,6 +1622,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 device_id=str(q.get("device_id") or ""),
                 rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
                 has_users=self.svc.auth.user_count() > 0,
+                allow_public_registration=self.svc.auth.allow_public_registration(),
             )
             self._respond_html(200, html_page)
             return
@@ -1620,6 +1634,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         if path == "/api/app/auth/status":
             principal = self._session_principal()
             has_users = self.svc.auth.user_count() > 0
+            allow_reg = self.svc.auth.allow_public_registration()
             passkey_only = getattr(self.server, "auth_mode", "") == "passkey_only" or has_users
             auth_req = bool(getattr(self.server, "admin_password", "")) or passkey_only
             authed = (principal is not None) or (self._is_app_authed() if not passkey_only else self._admin_identity())
@@ -1630,6 +1645,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "authenticated": authed,
                     "auth_mode": "passkey_only" if passkey_only else "legacy",
                     "has_users": has_users,
+                    "allow_public_registration": allow_reg,
+                    "can_register_without_invite": (not has_users) or allow_reg,
                     "passkey": {
                         "enabled": True,
                         "rp_id": self._effective_rp_id(),
@@ -2567,6 +2584,13 @@ class PosterHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return
+            if path == "/api/admin/settings":
+                if "allow_public_registration" in body:
+                    val = self.svc.auth.set_allow_public_registration(bool(body["allow_public_registration"]))
+                else:
+                    val = self.svc.auth.allow_public_registration()
+                self._respond_json(200, {"ok": True, "allow_public_registration": val})
+                return
             m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
             if m_u:
                 try:
@@ -2654,6 +2678,13 @@ class PosterHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/admin/"):
             ok_adm, actor_uid = self._require_admin_actor()
             if not ok_adm:
+                return
+            if path == "/api/admin/settings":
+                if "allow_public_registration" in body:
+                    val = self.svc.auth.set_allow_public_registration(bool(body["allow_public_registration"]))
+                else:
+                    val = self.svc.auth.allow_public_registration()
+                self._respond_json(200, {"ok": True, "allow_public_registration": val})
                 return
             m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
             if m_u:

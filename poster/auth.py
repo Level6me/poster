@@ -122,6 +122,15 @@ class AuthManager:
         with self.db.tx(write=False) as conn:
             return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
 
+    def allow_public_registration(self) -> bool:
+        val = str(self.db.get_setting("allow_public_registration", "0") or "").strip().lower()
+        return val in ("1", "true", "yes", "on")
+
+    def set_allow_public_registration(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        self.db.set_setting("allow_public_registration", "1" if flag else "0")
+        return flag
+
     def get_user(self, user_id: int) -> dict[str, Any] | None:
         with self.db.tx(write=False) as conn:
             row = conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
@@ -770,23 +779,41 @@ class AuthManager:
                     })
             meta["flow"] = "add_passkey"
         else:
-            inv = self.peek_invite(invite_code)
-            if not inv or inv.get("purpose") == "bind_passkey":
-                raise ValueError("邀请码无效或已过期")
-            meta["invite_id"] = inv["id"]
-            meta["invite_purpose"] = inv["purpose"]
-            meta["invite_role"] = inv["role"]
+            raw_invite = str(invite_code or "").strip()
+            if raw_invite:
+                inv = self.peek_invite(raw_invite)
+                if not inv or inv.get("purpose") == "bind_passkey":
+                    raise ValueError("邀请码无效或已过期")
+                meta["invite_id"] = inv["id"]
+                meta["invite_purpose"] = inv["purpose"]
+                meta["invite_role"] = inv["role"]
 
-            if inv["purpose"] == "recover_user":
-                target = self.get_user(int(inv["target_user_id"]))
-                if not target:
-                    raise ValueError("待恢复账号不存在")
-                user_id = int(target["id"])
-                webauthn_uid = str(target["webauthn_user_handle"])
-                uname = str(target["username"])
-                dname = str(target["display_name"] or uname)
-                meta["flow"] = "recover"
+                if inv["purpose"] == "recover_user":
+                    target = self.get_user(int(inv["target_user_id"]))
+                    if not target:
+                        raise ValueError("待恢复账号不存在")
+                    user_id = int(target["id"])
+                    webauthn_uid = str(target["webauthn_user_handle"])
+                    uname = str(target["username"])
+                    dname = str(target["display_name"] or uname)
+                    meta["flow"] = "recover"
+                else:
+                    uname = _normalize_username(username)
+                    if not _USERNAME_RE.fullmatch(uname):
+                        raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
+                    if self.get_user_by_username(uname):
+                        raise ValueError(f"用户名已存在: {uname}")
+                    dname = str(display_name or uname).strip()[:48] or uname
+                    webauthn_uid = b64url_encode(secrets.token_bytes(32))
+                    meta["flow"] = "signup"
+                    meta["username"] = uname
+                    meta["display_name"] = dname
+                    meta["webauthn_user_handle"] = webauthn_uid
             else:
+                is_first = self.user_count() == 0
+                open_reg = self.allow_public_registration()
+                if not is_first and not open_reg:
+                    raise ValueError("当前未开放自主注册，请联系管理员获取邀请码")
                 uname = _normalize_username(username)
                 if not _USERNAME_RE.fullmatch(uname):
                     raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
@@ -794,7 +821,7 @@ class AuthManager:
                     raise ValueError(f"用户名已存在: {uname}")
                 dname = str(display_name or uname).strip()[:48] or uname
                 webauthn_uid = b64url_encode(secrets.token_bytes(32))
-                meta["flow"] = "signup"
+                meta["flow"] = "signup_bootstrap" if is_first else "signup_open"
                 meta["username"] = uname
                 meta["display_name"] = dname
                 meta["webauthn_user_handle"] = webauthn_uid
@@ -864,19 +891,40 @@ class AuthManager:
             if conn.execute("SELECT 1 FROM passkeys WHERE credential_id=?", (verified["credential_id"],)).fetchone():
                 raise WebAuthnError("该通行密钥已绑定")
 
-            if flow == "signup":
-                invite_id = str(meta.get("invite_id") or "")
-                if not self._consume_invite_tx(conn, invite_id):
-                    raise ValueError("邀请码已被使用或已过期")
+            if flow in ("signup", "signup_bootstrap", "signup_open"):
+                is_first_user = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
                 uname = str(meta["username"])
                 dname = str(meta.get("display_name") or uname)
-                role = "admin" if meta.get("invite_role") == "admin" else "member"
                 handle = str(meta["webauthn_user_handle"])
-                is_first_user = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+                if conn.execute("SELECT 1 FROM users WHERE username=?", (uname,)).fetchone():
+                    raise ValueError(f"用户名已存在: {uname}")
+                if flow == "signup":
+                    invite_id = str(meta.get("invite_id") or "")
+                    if not self._consume_invite_tx(conn, invite_id):
+                        raise ValueError("邀请码已被使用或已过期")
+                    role = "admin" if (is_first_user or meta.get("invite_role") == "admin") else "member"
+                else:
+                    if is_first_user:
+                        role = "admin"
+                    else:
+                        row_set = conn.execute(
+                            "SELECT value FROM settings WHERE key='allow_public_registration'"
+                        ).fetchone()
+                        open_now = bool(
+                            row_set and str(row_set["value"] or "").strip().lower() in ("1", "true", "yes", "on")
+                        )
+                        if not open_now:
+                            msg = (
+                                "管理员已完成初始化，当前未开放自主注册"
+                                if flow == "signup_bootstrap"
+                                else "管理员已关闭自主注册，请联系管理员获取邀请码"
+                            )
+                            raise ValueError(msg)
+                        role = "member"
                 cur = conn.execute(
                     "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
                     "VALUES (?,?,?,?,?,?,?,?)",
-                    (uname, dname, "admin" if is_first_user else role, "active", handle, 1, now, now),
+                    (uname, dname, role, "active", handle, 1, now, now),
                 )
                 uid = int(cur.lastrowid)
                 self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=is_first_user)

@@ -418,11 +418,12 @@ def render_passkey_auth_page(
     device_id: str = "",
     rp_name: str = "Poster",
     has_users: bool = True,
+    allow_public_registration: bool = False,
 ) -> str:
     """Minimal self-contained Passkey ceremony page for iOS ASWebAuthenticationSession."""
     if mode == "add" and bind_ticket:
         safe_mode = "add"
-    elif mode == "register" or (not has_users and invite_code):
+    elif mode == "register" or (not has_users):
         safe_mode = "register"
     else:
         safe_mode = "login"
@@ -437,6 +438,7 @@ def render_passkey_auth_page(
             "deviceName": device_name,
             "deviceId": device_id,
             "hasUsers": bool(has_users),
+            "allowPublicRegistration": bool(allow_public_registration),
         },
         ensure_ascii=False,
     )
@@ -478,6 +480,9 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
     <div id="field-user" class="form-group"><label class="form-label">用户名</label><input id="inp-user" class="form-control" placeholder="例如：alice" autocomplete="username"></div>
     <div class="form-group"><label class="form-label">密钥名称</label><input id="inp-name" class="form-control" placeholder="可选，例如：iCloud 钥匙串" autocomplete="off"></div>
     <button id="btn-reg" class="pill-btn accent pk-btn" type="button">创建通行密钥并登录</button>
+    <div id="invite-toggle-wrap" class="hidden" style="text-align:center;margin-top:10px;">
+      <button id="btn-toggle-invite" type="button" style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;">使用邀请码 / 恢复码</button>
+    </div>
   </div>
   <div id="status" class="pk-msg"></div>
 </div>
@@ -485,6 +490,7 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
 <script>
 const CFG = {cfg};
 const $ = id => document.getElementById(id);
+let showOptionalInvite = !!CFG.inviteCode;
 const b64ToBuf = s => {{
   const p = s.replace(/-/g,'+').replace(/_/g,'/') + '='.repeat((4 - s.length % 4) % 4);
   const bin = atob(p); const out = new Uint8Array(bin.length);
@@ -502,10 +508,18 @@ const setStatus = (t, isErr) => {{
 function setTab(mode) {{
   const isAdd = mode === 'add';
   const isReg = mode === 'register' || isAdd;
+  const isBootstrap = !CFG.hasUsers;
+  const canDirectReg = isBootstrap || !!CFG.allowPublicRegistration;
+  const needInviteField = !isAdd && (!canDirectReg || showOptionalInvite);
   $('tabs-bar').classList.toggle('hidden', isAdd);
-  $('field-invite').classList.toggle('hidden', isAdd);
+  $('tab-reg').textContent = isBootstrap ? '创建管理员' : (CFG.allowPublicRegistration ? '注册账号' : '邀请码注册');
+  $('field-invite').classList.toggle('hidden', !needInviteField);
   $('field-user').classList.toggle('hidden', isAdd);
-  $('btn-reg').textContent = isAdd ? '绑定新的通行密钥' : '创建通行密钥并登录';
+  $('inp-user').placeholder = isBootstrap ? '例如：admin' : '例如：alice';
+  $('invite-toggle-wrap').classList.toggle('hidden', isAdd || !canDirectReg || showOptionalInvite || isBootstrap);
+  $('btn-reg').textContent = isAdd
+    ? '绑定新的通行密钥'
+    : (isBootstrap ? '创建管理员通行密钥' : '创建通行密钥并登录');
   if (!isAdd && window.switchSubView) {{
     switchSubView('.noop', 'none', $(isReg ? 'tab-reg' : 'tab-login'));
   }}
@@ -515,6 +529,7 @@ function setTab(mode) {{
 }}
 $('tab-login').onclick = () => setTab('login');
 $('tab-reg').onclick = () => setTab('register');
+$('btn-toggle-invite').onclick = () => {{ showOptionalInvite = true; setTab('register'); $('inp-invite').focus(); }};
 if (CFG.inviteCode) $('inp-invite').value = CFG.inviteCode;
 setTab(CFG.mode);
 
@@ -580,16 +595,18 @@ $('btn-login').onclick = async () => {{
 $('btn-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
   const isAdd = CFG.mode === 'add' && !!CFG.bindTicket;
+  const canDirectReg = !CFG.hasUsers || !!CFG.allowPublicRegistration;
   const invite = $('inp-invite').value.trim();
   const username = $('inp-user').value.trim();
   const passkeyName = $('inp-name').value.trim() || CFG.deviceName || 'iCloud 钥匙串';
-  if (!isAdd && !invite) return setStatus('请输入邀请码', true);
+  if (!isAdd && !canDirectReg && !invite) return setStatus('请输入邀请码', true);
+  if (!isAdd && !invite && !username) return setStatus('请输入用户名', true);
   $('btn-reg').disabled = true;
   setStatus('正在创建通行密钥…');
   try {{
     const optBody = isAdd
       ? {{ bind_ticket: CFG.bindTicket }}
-      : {{ invite_code: invite, username, display_name: username }};
+      : {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}) }};
     const opt = await postJson('/api/app/auth/passkey/register/options', optBody);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);
