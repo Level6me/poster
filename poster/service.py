@@ -798,6 +798,7 @@ class PosterService:
         color: str = "",
         allow_mutate_existing: bool = True,
         owner_key_id: int | None = None,
+        default_show_in_inbox: bool = True,
     ) -> dict[str, Any]:
         clean_parent = ""
         parent_row: dict[str, Any] | None = None
@@ -813,6 +814,7 @@ class PosterService:
                     color=parent_color,
                     allow_mutate_existing=allow_mutate_existing,
                     owner_key_id=owner_key_id,
+                    default_show_in_inbox=default_show_in_inbox,
                 )
                 parent_map = self._load_channel_parent_map(conn)
                 # 最多三级分类：若父级本身已是三级分类，则回退至其父级（作为三级兄弟）。
@@ -826,6 +828,7 @@ class PosterService:
                             clean_parent,
                             allow_mutate_existing=allow_mutate_existing,
                             owner_key_id=owner_key_id,
+                            default_show_in_inbox=default_show_in_inbox,
                         )
                     else:
                         clean_parent = ""
@@ -892,10 +895,32 @@ class PosterService:
                 ):
                     updates.append("color=?")
                     params.append(norm_color)
+            if (
+                default_show_in_inbox
+                and not int(rec.get("show_in_inbox", 1))
+                and not int(rec.get("inbox_locked") or 0)
+            ):
+                # 实时卡自动创建的隐藏频道（inbox_locked=0）在首次收到普通消息时自动恢复收件箱可见，
+                # 用户手工关闭的隐藏频道（inbox_locked=1）绝不覆写。
+                updates.append("show_in_inbox=1")
             if updates:
                 params.append(channel_id)
                 conn.execute(f"UPDATE channels SET {', '.join(updates)} WHERE id=?", params)
                 rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
+            if default_show_in_inbox and rec.get("parent_id"):
+                seen_inb = {channel_id}
+                anc_pid = str(rec.get("parent_id") or "")
+                while anc_pid and anc_pid not in seen_inb:
+                    seen_inb.add(anc_pid)
+                    a_row = conn.execute(
+                        "SELECT id, parent_id, show_in_inbox, inbox_locked FROM channels WHERE id=?",
+                        (anc_pid,),
+                    ).fetchone()
+                    if not a_row:
+                        break
+                    if not int(a_row["show_in_inbox"]) and not int(a_row["inbox_locked"] or 0):
+                        conn.execute("UPDATE channels SET show_in_inbox=1 WHERE id=?", (anc_pid,))
+                    anc_pid = str(a_row["parent_id"] or "")
             # 子分类未配置免打扰时段时沿父链向上继承最近祖先的免打扰配置（三级 → 二级 → 一级）。
             if not rec.get("quiet_start") and not rec.get("quiet_end") and rec.get("parent_id"):
                 seen_anc = {channel_id}
@@ -927,12 +952,27 @@ class PosterService:
         name = (display_name or channel_id).strip()[:48]
         init_icon = norm_icon or "📌"
         init_color = norm_color or (str(parent_row["color"]) if parent_row and parent_row.get("color") in VALID_TONES else "accent")
+        init_show_in_inbox = 1 if (default_show_in_inbox or channel_id == "default") else 0
         conn.execute(
-            "INSERT OR IGNORE INTO channels(id, name, icon, color, sort_order, parent_id, icon_locked, created_at) "
-            "VALUES (?,?,?,?,?,?,0,?)",
-            (channel_id, name, init_icon, init_color, 50, clean_parent, now),
+            "INSERT OR IGNORE INTO channels(id, name, icon, color, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,0,?)",
+            (channel_id, name, init_icon, init_color, init_show_in_inbox, 50, clean_parent, 0, now),
         )
         rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
+        if default_show_in_inbox and rec.get("parent_id"):
+            seen_inb = {channel_id}
+            anc_pid = str(rec.get("parent_id") or "")
+            while anc_pid and anc_pid not in seen_inb:
+                seen_inb.add(anc_pid)
+                a_row = conn.execute(
+                    "SELECT id, parent_id, show_in_inbox, inbox_locked FROM channels WHERE id=?",
+                    (anc_pid,),
+                ).fetchone()
+                if not a_row:
+                    break
+                if not int(a_row["show_in_inbox"]) and not int(a_row["inbox_locked"] or 0):
+                    conn.execute("UPDATE channels SET show_in_inbox=1 WHERE id=?", (anc_pid,))
+                anc_pid = str(a_row["parent_id"] or "")
         if not rec.get("quiet_start") and not rec.get("quiet_end") and parent_row:
             rec["effective_quiet_start"] = parent_row.get("quiet_start", "")
             rec["effective_quiet_end"] = parent_row.get("quiet_end", "")
@@ -1132,11 +1172,16 @@ class PosterService:
         now = time.time()
         with self.db.tx(write=True) as conn:
             existing_ch = conn.execute(
-                "SELECT show_in_inbox, parent_id, icon, icon_locked FROM channels WHERE id=?",
+                "SELECT show_in_inbox, parent_id, icon, icon_locked, inbox_locked FROM channels WHERE id=?",
                 (cid,),
             ).fetchone()
-            if "show_in_inbox" not in payload and existing_ch is not None:
+            if "show_in_inbox" in payload:
+                inbox_locked = 1
+            elif existing_ch is not None:
                 show_in_inbox = int(existing_ch["show_in_inbox"])
+                inbox_locked = int(existing_ch["inbox_locked"] or 0)
+            else:
+                inbox_locked = 0
             if not has_parent_field and existing_ch is not None:
                 parent_id = str(existing_ch["parent_id"] or "")
 
@@ -1170,13 +1215,13 @@ class PosterService:
                 icon_locked = 0
 
             conn.execute(
-                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, parent_id, icon_locked, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, "
                 "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days, "
                 "show_in_inbox=excluded.show_in_inbox, sort_order=excluded.sort_order, parent_id=excluded.parent_id, "
-                "icon_locked=excluded.icon_locked",
-                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, parent_id, icon_locked, now),
+                "icon_locked=excluded.icon_locked, inbox_locked=excluded.inbox_locked",
+                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, now),
             )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
         if retention > 0:
@@ -1941,6 +1986,7 @@ class PosterService:
                 color=p.get("channel_color", ""),
                 allow_mutate_existing=is_privileged_channel_owner,
                 owner_key_id=owner,
+                default_show_in_inbox=(p["kind"] != "live_card"),
             )
             p["channel"] = str(ch.get("id") or p["channel"])
             effective_level = p["level"]
@@ -2185,7 +2231,7 @@ class PosterService:
                     raise PermissionError("密钥无权更新其他频道的实时卡片")
 
                 msg = self.db.row_to_message(row)
-                ch = self.ensure_channel(conn, msg["channel"])
+                ch = self.ensure_channel(conn, msg["channel"], default_show_in_inbox=False)
                 has_tone, raw_tone = pick_patch("tone", "color")
                 tone = _normalize_tone(raw_tone, default=msg["tone"]) if has_tone else msg["tone"]
                 blocks: list[dict[str, Any]] = list(msg["blocks"] or [])

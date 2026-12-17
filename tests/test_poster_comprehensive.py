@@ -1526,6 +1526,80 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertEqual(self.svc.unread_count(), 2)
         self.assertEqual(self.svc.list_messages()["total"], 3)
 
+    def test_live_card_auto_channel_stays_hidden_from_inbox_after_delete(self) -> None:
+        # 1. Pure live_card creates parent & child channels with show_in_inbox=0, inbox_locked=0
+        res = self.svc.push(
+            {
+                "mode": "upsert",
+                "kind": "live_card",
+                "card_key": "hw-node-1",
+                "channel": "server/kr",
+                "parent_channel_name": "服务器监控",
+                "channel_name": "韩国节点",
+                "title": "硬件监控",
+            },
+            sync_delivery=True,
+        )
+        chs = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs["server"]["show_in_inbox"], 0)
+        self.assertEqual(chs["server.kr"]["show_in_inbox"], 0)
+        self.assertEqual(chs["server.kr"]["live_cards"], 1)
+
+        # 2. Deleting the live card leaves channel count at 0, still hidden from inbox
+        self.assertTrue(self.svc.delete_by_key_or_id(str(res["message"]["id"])))
+        chs_after = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_after["server"]["show_in_inbox"], 0)
+        self.assertEqual(chs_after["server.kr"]["show_in_inbox"], 0)
+        self.assertEqual(chs_after["server.kr"]["live_cards"], 0)
+
+        # 3. Bootstrap live_card followed by a regular message auto-promotes channel & ancestor to show_in_inbox=1
+        self.svc.push(
+            {
+                "mode": "upsert",
+                "kind": "live_card",
+                "card_key": "xbn-init-rss-tech",
+                "channel": "rss",
+                "subchannel": "tech",
+                "parent_channel_name": "RSS 订阅",
+                "channel_name": "科技新闻",
+                "title": "频道初始化",
+            },
+            sync_delivery=True,
+        )
+        chs_init = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_init["rss"]["show_in_inbox"], 0)
+        self.assertEqual(chs_init["rss.tech"]["show_in_inbox"], 0)
+
+        self.svc.push(
+            {
+                "channel": "rss.tech",
+                "subchannel": "huxiu",
+                "channel_name": "虎嗅",
+                "title": "科技快讯",
+                "body": "普通收件箱消息",
+            },
+            sync_delivery=True,
+        )
+        chs_promoted = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_promoted["rss"]["show_in_inbox"], 1)
+        self.assertEqual(chs_promoted["rss.tech"]["show_in_inbox"], 1)
+        self.assertEqual(chs_promoted["rss.tech.huxiu"]["show_in_inbox"], 1)
+
+        # 4. Manual show_in_inbox=False sets inbox_locked=1 and is NOT overwritten by future regular messages
+        self.svc.upsert_channel({"id": "rss.tech.huxiu", "name": "虎嗅", "show_in_inbox": False})
+        self.svc.push(
+            {
+                "channel": "rss.tech",
+                "subchannel": "huxiu",
+                "title": "第二条科技快讯",
+                "body": "仍应保持手动隐藏",
+            },
+            sync_delivery=True,
+        )
+        chs_locked = {c["id"]: c for c in self.svc.list_channels()}
+        self.assertEqual(chs_locked["rss.tech.huxiu"]["show_in_inbox"], 0)
+        self.assertEqual(chs_locked["rss.tech.huxiu"]["inbox_locked"], 1)
+
 
 class TestAPNsAndMobileAuth(unittest.TestCase):
     def setUp(self) -> None:
