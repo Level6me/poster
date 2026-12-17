@@ -410,6 +410,7 @@ def render_passkey_auth_page(
     *,
     mode: str = "login",
     invite_code: str = "",
+    bind_ticket: str = "",
     pkce_challenge: str = "",
     state: str = "",
     redirect_uri: str = "poster://auth-callback",
@@ -419,11 +420,17 @@ def render_passkey_auth_page(
     has_users: bool = True,
 ) -> str:
     """Minimal self-contained Passkey ceremony page for iOS ASWebAuthenticationSession."""
-    safe_mode = "register" if mode == "register" or (not has_users and invite_code) else "login"
+    if mode == "add" and bind_ticket:
+        safe_mode = "add"
+    elif mode == "register" or (not has_users and invite_code):
+        safe_mode = "register"
+    else:
+        safe_mode = "login"
     cfg = json.dumps(
         {
             "mode": safe_mode,
             "inviteCode": invite_code,
+            "bindTicket": bind_ticket,
             "pkceChallenge": pkce_challenge,
             "state": state,
             "redirectUri": redirect_uri or "poster://auth-callback",
@@ -465,7 +472,7 @@ button.primary:disabled{{opacity:.5}}
 <div class="card">
   <div class="logo">🔑</div>
   <h1>{title}</h1>
-  <div class="tabs">
+  <div id="tabs-bar" class="tabs">
     <button id="tab-login" class="tab" type="button">通行密钥登录</button>
     <button id="tab-reg" class="tab" type="button">邀请码注册</button>
   </div>
@@ -473,8 +480,8 @@ button.primary:disabled{{opacity:.5}}
     <button id="btn-login" class="primary" type="button">使用面容 / 触控 ID 登录</button>
   </div>
   <div id="pane-reg" class="hidden">
-    <div class="field"><input id="inp-invite" placeholder="邀请码（pinv_...）" autocomplete="off"></div>
-    <div class="field"><input id="inp-user" placeholder="用户名（如 alice）" autocomplete="username"></div>
+    <div id="field-invite" class="field"><input id="inp-invite" placeholder="邀请码（pinv_...）" autocomplete="off"></div>
+    <div id="field-user" class="field"><input id="inp-user" placeholder="用户名（如 alice）" autocomplete="username"></div>
     <div class="field"><input id="inp-name" placeholder="设备/密钥名称（可选）" autocomplete="off"></div>
     <button id="btn-reg" class="primary" type="button">创建通行密钥并登录</button>
   </div>
@@ -498,7 +505,12 @@ const setStatus = (t, isErr) => {{
   const el = $('status'); el.textContent = t || ''; el.className = isErr ? 'msg err' : 'msg';
 }};
 function setTab(mode) {{
-  const isReg = mode === 'register';
+  const isAdd = mode === 'add';
+  const isReg = mode === 'register' || isAdd;
+  $('tabs-bar').classList.toggle('hidden', isAdd);
+  $('field-invite').classList.toggle('hidden', isAdd);
+  $('field-user').classList.toggle('hidden', isAdd);
+  $('btn-reg').textContent = isAdd ? '绑定新的通行密钥' : '创建通行密钥并登录';
   $('tab-login').classList.toggle('active', !isReg);
   $('tab-reg').classList.toggle('active', isReg);
   $('pane-login').classList.toggle('hidden', isReg);
@@ -571,18 +583,18 @@ $('btn-login').onclick = async () => {{
 
 $('btn-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
+  const isAdd = CFG.mode === 'add' && !!CFG.bindTicket;
   const invite = $('inp-invite').value.trim();
   const username = $('inp-user').value.trim();
   const passkeyName = $('inp-name').value.trim() || CFG.deviceName || 'iCloud 钥匙串';
-  if (!invite) return setStatus('请输入邀请码', true);
+  if (!isAdd && !invite) return setStatus('请输入邀请码', true);
   $('btn-reg').disabled = true;
   setStatus('正在创建通行密钥…');
   try {{
-    const opt = await postJson('/api/app/auth/passkey/register/options', {{
-      invite_code: invite,
-      username,
-      display_name: username
-    }});
+    const optBody = isAdd
+      ? {{ bind_ticket: CFG.bindTicket }}
+      : {{ invite_code: invite, username, display_name: username }};
+    const opt = await postJson('/api/app/auth/passkey/register/options', optBody);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);
     pub.user.id = b64ToBuf(pub.user.id);

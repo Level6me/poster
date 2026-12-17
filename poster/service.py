@@ -326,7 +326,13 @@ class SSEHub:
                 targets = [q for q in self._subs if self._owners.get(id(q)) is None]
             else:
                 # 定向事件同时发给管理端订阅者（管理端本就可见全部信箱）。
-                targets = [q for q in self._subs if self._owners.get(id(q)) in (None, int(owner_key_id))]
+                # 对 v2 Passkey 会话连接，跳过已被 sync_delta 覆盖的重复 message_* 旧帧（带宽与解码减半）。
+                skip_v2_dup = event in ("message_new", "message_update", "message_delete")
+                targets = [
+                    q for q in self._subs
+                    if self._owners.get(id(q)) in (None, int(owner_key_id))
+                    and not (skip_v2_dup and self._sessions.get(id(q)))
+                ]
         for q in targets:
             self._put(q, event, data)
 
@@ -360,7 +366,8 @@ class PosterService:
             hub=self.hub,
         )
         self._badge_sync_lock = threading.Lock()
-        self._badge_sync_last: dict[int, float] = {}
+        self._badge_sync_pending: dict[int, tuple[int, str]] = {}
+        self._badge_sync_timers: dict[int, threading.Timer] = {}
         self.started_at = time.time()
         self._send_web_push = web_push_sender or send_web_push
         self._send_apns_push = apns_sender or send_apns_push
@@ -585,6 +592,11 @@ class PosterService:
 
     def shutdown(self) -> None:
         self._stop.set()
+        with self._badge_sync_lock:
+            for t in self._badge_sync_timers.values():
+                t.cancel()
+            self._badge_sync_timers.clear()
+            self._badge_sync_pending.clear()
         self._wake_bg()
         self.hub.close_all()
         if self._bg_thread and self._bg_thread.is_alive():
@@ -1209,6 +1221,7 @@ class PosterService:
                 self._publish_owner_scoped(
                     "badge_sync", {"channel": channel_id, "cleared": purged_messages}
                 )
+            self.auth.purge_view_history_for_channels(subtree_ids, clear_messages=True, clear_live_cards=True)
             self._emit_sync_event(
                 owner_key_id=0,
                 entity_type="channel",
@@ -1275,6 +1288,11 @@ class PosterService:
         if deleted > 0:
             self._publish_owner_scoped(
                 "badge_sync", {"channel": cid, "scope": resolved_scope, "cleared": deleted}
+            )
+            self.auth.purge_view_history_for_channels(
+                subtree_ids,
+                clear_messages=(resolved_scope in ("inbox", "all")),
+                clear_live_cards=(resolved_scope in ("live_cards", "all")),
             )
             self._emit_sync_event(
                 owner_key_id=owner,
@@ -2409,6 +2427,7 @@ class PosterService:
             {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
             owner_key_id=eff_owner,
         )
+        self.auth.purge_view_history_for_message(message_id=msg_id, card_key=ck)
         self._emit_sync_event(
             owner_key_id=eff_owner,
             entity_type="live_card" if kind_val == "live_card" else "message",
@@ -2807,47 +2826,64 @@ class PosterService:
         unread: int,
         *,
         origin_device_id: str = "",
+        delay_seconds: float = 0.35,
     ) -> None:
-        """Send a debounced silent background APNs push to sync badge count across other iOS devices."""
+        """后缘合批静默 APNs 角标同步：短时间内连续已读只发 1 次，且必达最终精确未读数。"""
         if not self._apns_config.is_configured or int(owner_key_id or 0) <= 0:
             return
-        now = time.monotonic()
-        with self._badge_sync_lock:
-            last = self._badge_sync_last.get(int(owner_key_id), 0.0)
-            if now - last < 1.0:
+        oid = int(owner_key_id)
+
+        def _fire() -> None:
+            with self._badge_sync_lock:
+                self._badge_sync_timers.pop(oid, None)
+                pending = self._badge_sync_pending.pop(oid, None)
+            if pending is None or self._stop.is_set():
                 return
-            self._badge_sync_last[int(owner_key_id)] = now
+            final_unread, origin_dev = pending
 
-        def _send() -> None:
+            def _send() -> None:
+                try:
+                    with self.db.tx(write=False) as conn:
+                        rows = conn.execute(
+                            "SELECT id, apns_token, apns_env, bundle_id, device_id "
+                            "FROM devices WHERE owner_key_id=? AND channel_type='apns' AND active=1 AND apns_token!=''",
+                            (oid,),
+                        ).fetchall()
+                    payload = {
+                        "aps": {"content-available": 1, "badge": max(0, int(final_unread))},
+                        "poster": {"sync_badge": True, "unread": max(0, int(final_unread))},
+                    }
+                    for r in rows:
+                        dev_id = str(r["device_id"] or "")
+                        if origin_dev and dev_id and dev_id == origin_dev:
+                            continue
+                        self._send_apns_push(
+                            str(r["apns_token"]),
+                            payload,
+                            config=self._apns_config,
+                            apns_env=str(r["apns_env"] or ""),
+                            bundle_id=str(r["bundle_id"] or ""),
+                            push_type="background",
+                            priority=5,
+                            collapse_id=f"badge-sync-{oid}",
+                        )
+                except Exception as exc:
+                    logger.debug("silent badge sync failed: %s", exc)
+
             try:
-                with self.db.tx(write=False) as conn:
-                    rows = conn.execute(
-                        "SELECT id, apns_token, apns_env, bundle_id, device_id "
-                        "FROM devices WHERE owner_key_id=? AND channel_type='apns' AND active=1 AND apns_token!=''",
-                        (int(owner_key_id),),
-                    ).fetchall()
-                payload = {"aps": {"content-available": 1, "badge": max(0, int(unread))}}
-                for r in rows:
-                    dev_id = str(r["device_id"] or "")
-                    if origin_device_id and dev_id and dev_id == origin_device_id:
-                        continue
-                    self._send_apns_push(
-                        str(r["apns_token"]),
-                        payload,
-                        config=self._apns_config,
-                        apns_env=str(r["apns_env"] or ""),
-                        bundle_id=str(r["bundle_id"] or ""),
-                        push_type="background",
-                        priority=5,
-                        collapse_id=f"badge-sync-{owner_key_id}",
-                    )
-            except Exception as exc:
-                logger.debug("silent badge sync failed: %s", exc)
+                self._pool.submit(_send)
+            except RuntimeError:
+                pass
 
-        try:
-            self._pool.submit(_send)
-        except RuntimeError:
-            pass
+        with self._badge_sync_lock:
+            self._badge_sync_pending[oid] = (max(0, int(unread)), str(origin_device_id or ""))
+            old_timer = self._badge_sync_timers.get(oid)
+            if old_timer is not None:
+                old_timer.cancel()
+            timer = threading.Timer(max(0.05, float(delay_seconds)), _fire)
+            timer.daemon = True
+            self._badge_sync_timers[oid] = timer
+            timer.start()
 
     def proxy_webhook_action(self, url: str, method: str = "POST") -> dict[str, Any]:
         safe_url = _validate_outbound_url(url)

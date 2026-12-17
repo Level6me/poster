@@ -650,11 +650,18 @@ class PosterHandler(BaseHTTPRequestHandler):
             conn.execute("UPDATE push_keys SET device_secret_hash=? WHERE id=?", (digest, int(key_id)))
         return secret
 
+    def _is_passkey_only_mode(self) -> bool:
+        return getattr(self.server, "auth_mode", "") == "passkey_only"
+
     def _visible_push_keys(self, owner: int | None, is_admin: bool) -> list[dict[str, Any]]:
-        """非管理端只能看到自己信箱的密钥，防止用明文密钥横向读取他人信箱。"""
+        """非管理端只能看到自己信箱/账号名下的密钥，防止横向读取他人信箱。"""
         keys = [self._public_push_key(k) for k in self.svc.list_push_keys()]
         if is_admin:
             return keys
+        principal = self._session_principal()
+        if principal is not None and principal.owned_key_ids:
+            allowed = set(principal.owned_key_ids)
+            return [k for k in keys if int(k.get("id") or 0) in allowed]
         return [k for k in keys if int(k.get("id") or 0) == owner]
 
     def _require_admin(self, is_admin: bool) -> bool:
@@ -1109,6 +1116,14 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         expected = getattr(self.server, "admin_password", "")
+        principal = self._session_principal()
+        # 纯 Passkey 模式下严禁匿名免登录注册新信箱，仅放行已登录 Passkey 用户绑定本机 APNs 令牌。
+        if self._is_passkey_only_mode() and principal is None and not self._admin_identity():
+            self._respond_json(
+                403,
+                {"error": "passkey_required", "message": "当前服务已开启纯通行密钥认证，请使用通行密钥登录"},
+            )
+            return
         # 只有已证明管理身份（或提交正确管理密码）的调用方才拿到会话 token。
         grant_session = self._admin_identity()
         if expected:
@@ -1161,7 +1176,9 @@ class PosterHandler(BaseHTTPRequestHandler):
             secret_ok = bool(stored_hash) and bool(supplied_secret) and hmac.compare_digest(
                 hashlib.sha256(supplied_secret.encode("utf-8")).hexdigest(), stored_hash
             )
-            if stored_hash:
+            if principal is not None and (principal.is_admin or owner in principal.owned_key_ids):
+                bind_owner = owner
+            elif stored_hash:
                 if secret_ok:
                     bind_owner = owner
                 else:
@@ -1469,6 +1486,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             html_page = render_passkey_auth_page(
                 mode=str(q.get("mode") or "login"),
                 invite_code=str(q.get("invite") or ""),
+                bind_ticket=str(q.get("ticket") or ""),
                 pkce_challenge=str(q.get("code_challenge") or ""),
                 state=str(q.get("state") or ""),
                 redirect_uri=str(q.get("redirect_uri") or "poster://auth-callback"),
@@ -1781,6 +1799,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path == "/api/app/auth/passkey/bind-ticket":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            self._respond_json(200, self.svc.auth.create_bind_ticket(principal.user_id, ttl_seconds=90))
+            return
+
         if path == "/api/app/auth/passkey/register/options":
             limiter: _RateLimiter = self.server.login_limiter  # type: ignore[attr-defined]
             ip = self._client_ip()
@@ -1799,6 +1824,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     rp_id=self._effective_rp_id(),
                     rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
                     invite_code=str(body.get("invite_code") or ""),
+                    bind_ticket=str(body.get("bind_ticket") or ""),
                     current_user=current_user,
                     username=str(body.get("username") or ""),
                     display_name=str(body.get("display_name") or ""),
@@ -1939,6 +1965,9 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/login":
+            if self._is_passkey_only_mode():
+                self._respond_json(403, {"error": "passkey_only_mode", "message": "当前服务已开启纯通行密钥登录，已禁用密码入口"})
+                return
             expected = getattr(self.server, "admin_password", "")
             if not expected:
                 self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
@@ -2223,6 +2252,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                 rec = self.svc.create_push_key(
                     str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
                 )
+                principal = self._session_principal()
+                if principal is not None:
+                    self.svc.auth.assign_push_key_to_user(int(rec["id"]), principal.user_id)
                 out = self._public_push_key(rec)
                 # 新建密钥同时下发一次设备注册证明；hash 绝不外发。
                 out["device_secret"] = self._generate_device_secret(int(rec["id"]))
@@ -2495,8 +2527,13 @@ def run_server() -> None:
     host = os.getenv("POSTER_HOST", "0.0.0.0")
     port = int(os.getenv("POSTER_PORT", "8095"))
     admin_pwd = os.getenv("POSTER_ADMIN_PASSWORD", "")
+    auth_mode = os.getenv("POSTER_AUTH_MODE", "").strip().lower()
 
-    if not admin_pwd:
+    db = PosterDB()
+    service = PosterService(db, start_background=True)
+    has_passkey_auth = (auth_mode == "passkey_only") or (service.auth.user_count() > 0)
+
+    if not admin_pwd and not has_passkey_auth:
         # 显式公开模式：由部署者确认以无管理密码方式对外提供服务（例如纯推送网关 / 已有反代鉴权）。
         # 未开启时仍强制校验，仅允许 loopback 无密码监听，避免误将管理接口暴露到公网。
         allow_public = os.getenv("POSTER_ALLOW_PUBLIC", "").strip().lower() in ("1", "true", "yes", "on")
@@ -2504,11 +2541,11 @@ def run_server() -> None:
             try:
                 bind_ips = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
             except (OSError, ValueError) as exc:
-                raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_ADMIN_PASSWORD") from exc
+                service.shutdown()
+                raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_AUTH_MODE=passkey_only 或 POSTER_ADMIN_PASSWORD") from exc
             if not bind_ips or any(not ip.is_loopback for ip in bind_ips):
-                raise RuntimeError("对非本机地址监听时必须设置 POSTER_ADMIN_PASSWORD 或 POSTER_ALLOW_PUBLIC=1")
-    db = PosterDB()
-    service = PosterService(db, start_background=True)
+                service.shutdown()
+                raise RuntimeError("对非本机地址监听时必须设置 POSTER_AUTH_MODE=passkey_only、POSTER_ADMIN_PASSWORD 或 POSTER_ALLOW_PUBLIC=1")
     server = PosterHTTPServer(
         (host, port), service, admin_password=admin_pwd,
         trusted_proxies=os.getenv("POSTER_TRUSTED_PROXIES", ""),

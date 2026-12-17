@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -42,6 +43,7 @@ SYNCABLE_PREFERENCE_KEYS = frozenset({
     "badge_mode",
     "auto_pin_live_activity",
     "auto_mark_read_on_open",
+    "open_links_in_app",
     "appearance",
     "accent_theme",
     "accent_custom_hex",
@@ -90,6 +92,27 @@ class AuthManager:
         self.db = db
         self.session_secret = session_secret
         self.hub = hub
+        # 热路径内存缓存：消除每次 HTTP 请求对 users / user_sessions / push_keys 的 3 次 SQLite 读。
+        self._cache_lock = threading.Lock()
+        self._user_cache: dict[int, tuple[float, dict[str, Any], tuple[int, ...]]] = {}
+        self._session_cache: dict[str, tuple[float, int, float]] = {}
+        self._cache_ttl = 60.0
+
+    def invalidate_user_cache(self, user_id: int) -> None:
+        with self._cache_lock:
+            self._user_cache.pop(int(user_id), None)
+            dead_sids = [sid for sid, (_, uid, _) in self._session_cache.items() if uid == int(user_id)]
+            for sid in dead_sids:
+                self._session_cache.pop(sid, None)
+
+    def invalidate_session_cache(self, session_id: str) -> None:
+        with self._cache_lock:
+            self._session_cache.pop(str(session_id), None)
+
+    def assign_push_key_to_user(self, key_id: int, user_id: int) -> None:
+        with self.db.tx(write=True) as conn:
+            conn.execute("UPDATE push_keys SET user_id=? WHERE id=?", (int(user_id), int(key_id)))
+        self.invalidate_user_cache(int(user_id))
 
     # ------------------------------------------------------------------
     # Users & Push-Key Ownership
@@ -226,17 +249,18 @@ class AuthManager:
         note: str = "",
         created_by_user_id: int | None = None,
     ) -> dict[str, Any]:
-        if purpose not in {"bootstrap_admin", "invite_member", "recover_user"}:
+        if purpose not in {"bootstrap_admin", "invite_member", "recover_user", "bind_passkey"}:
             raise ValueError("不支持的邀请类型")
         if purpose == "bootstrap_admin":
             role = "admin"
-        if purpose == "recover_user" and not target_user_id:
-            raise ValueError("恢复令牌必须指定目标用户")
-        ttl = max(60, min(86400 * 7, int(ttl_seconds)))
+        if purpose in {"recover_user", "bind_passkey"} and not target_user_id:
+            raise ValueError("该令牌必须指定目标用户")
+        ttl = max(30, min(86400 * 7, int(ttl_seconds)))
         now = time.time()
         exp = now + ttl
         inv_id = secrets.token_hex(12)
-        code = "pinv_" + secrets.token_urlsafe(24)
+        prefix = "pbt_" if purpose == "bind_passkey" else "pinv_"
+        code = prefix + secrets.token_urlsafe(24)
         code_hash = _sha256_hex(code)
         with self.db.tx(write=True) as conn:
             conn.execute(
@@ -265,12 +289,24 @@ class AuthManager:
             "created_at": now,
         }
 
+    def create_bind_ticket(self, user_id: int, ttl_seconds: int = 90) -> dict[str, Any]:
+        """为已登录用户签发短效一次性 Passkey 绑定票据（供 ASWebAuthenticationSession 增绑新密钥）。"""
+        inv = self.create_invite(
+            purpose="bind_passkey",
+            role="member",
+            target_user_id=int(user_id),
+            ttl_seconds=ttl_seconds,
+            note="bind_passkey",
+            created_by_user_id=int(user_id),
+        )
+        return {"ticket": inv["code"], "expires_at": inv["expires_at"]}
+
     def list_active_invites(self) -> list[dict[str, Any]]:
         now = time.time()
         with self.db.tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT id, purpose, target_user_id, role, note, created_by_user_id, expires_at, created_at "
-                "FROM auth_invites WHERE used_at=0 AND expires_at>? ORDER BY created_at DESC LIMIT 50",
+                "FROM auth_invites WHERE used_at=0 AND expires_at>? AND purpose!='bind_passkey' ORDER BY created_at DESC LIMIT 50",
                 (now,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -338,30 +374,62 @@ class AuthManager:
         if uid <= 0 or not sid:
             return None
 
-        with self.db.tx(write=False) as conn:
-            user = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-            if not user or str(user["status"]) != "active":
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        cached_user: dict[str, Any] | None = None
+        cached_keys: tuple[int, ...] = ()
+        session_valid = False
+        with self._cache_lock:
+            u_entry = self._user_cache.get(uid)
+            if u_entry and (now_mono - u_entry[0]) < self._cache_ttl:
+                cached_user, cached_keys = u_entry[1], u_entry[2]
+            s_entry = self._session_cache.get(sid)
+            if s_entry and (now_mono - s_entry[0]) < self._cache_ttl and s_entry[1] == uid and s_entry[2] >= now_wall:
+                session_valid = True
+
+        if cached_user is not None and session_valid:
+            if str(cached_user["status"]) != "active" or int(cached_user["token_version"]) != ver:
                 return None
-            if int(user["token_version"] or 1) != ver:
+            return SessionPrincipal(
+                user_id=uid,
+                username=str(cached_user["username"]),
+                display_name=str(cached_user["display_name"] or cached_user["username"]),
+                role=str(cached_user["role"] or "member"),
+                session_id=sid,
+                primary_key_id=cached_keys[0] if cached_keys else 0,
+                owned_key_ids=cached_keys,
+            )
+
+        with self.db.tx(write=False) as conn:
+            user_row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+            if not user_row or str(user_row["status"]) != "active":
+                return None
+            if int(user_row["token_version"] or 1) != ver:
                 return None
             sess = conn.execute(
                 "SELECT id, revoked_at, expires_at FROM user_sessions WHERE id=? AND user_id=?",
                 (sid, uid),
             ).fetchone()
-            if not sess or float(sess["revoked_at"] or 0) > 0 or float(sess["expires_at"] or 0) < time.time():
+            if not sess or float(sess["revoked_at"] or 0) > 0 or float(sess["expires_at"] or 0) < now_wall:
                 return None
             key_rows = conn.execute(
                 "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC",
                 (uid,),
             ).fetchall()
             key_ids = tuple(int(r["id"]) for r in key_rows)
+            user_dict = self._user_row_to_dict(user_row)
+            sess_exp = float(sess["expires_at"] or 0)
+
+        with self._cache_lock:
+            self._user_cache[uid] = (now_mono, user_dict, key_ids)
+            self._session_cache[sid] = (now_mono, uid, sess_exp)
 
         primary_key = key_ids[0] if key_ids else 0
         return SessionPrincipal(
             user_id=uid,
-            username=str(user["username"]),
-            display_name=str(user["display_name"] or user["username"]),
-            role=str(user["role"] or "member"),
+            username=str(user_dict["username"]),
+            display_name=str(user_dict["display_name"] or user_dict["username"]),
+            role=str(user_dict["role"] or "member"),
             session_id=sid,
             primary_key_id=primary_key,
             owned_key_ids=key_ids,
@@ -452,6 +520,7 @@ class AuthManager:
                         "UPDATE user_sessions SET revoked_at=? WHERE id=?",
                         (now, str(replayed["id"])),
                     )
+                    self.invalidate_session_cache(str(replayed["id"]))
                     logger.warning("Refresh token replay detected for session %s; revoked.", replayed["id"])
                     self._notify_session_revoked(int(replayed["user_id"]), str(replayed["id"]))
                 return None
@@ -518,6 +587,7 @@ class AuthManager:
             )
             revoked = cur.rowcount > 0
         if revoked:
+            self.invalidate_session_cache(str(session_id))
             self._notify_session_revoked(int(user_id), str(session_id))
         return revoked
 
@@ -543,6 +613,7 @@ class AuthManager:
                     "UPDATE users SET token_version=token_version+1, updated_at=? WHERE id=?",
                     (now, int(user_id)),
                 )
+        self.invalidate_user_cache(int(user_id))
         for sid in target_sids:
             self._notify_session_revoked(int(user_id), sid)
         return len(target_sids)
@@ -666,6 +737,7 @@ class AuthManager:
         rp_id: str,
         rp_name: str = "Poster",
         invite_code: str = "",
+        bind_ticket: str = "",
         current_user: dict[str, Any] | None = None,
         username: str = "",
         display_name: str = "",
@@ -674,11 +746,21 @@ class AuthManager:
         meta: dict[str, Any] = {"rp_id": rp_id}
         user_id: int | None = None
 
-        if current_user is not None:
-            user_id = int(current_user["id"])
-            webauthn_uid = str(current_user["webauthn_user_handle"])
-            uname = str(current_user["username"])
-            dname = str(current_user["display_name"] or uname)
+        resolved_user = current_user
+        if resolved_user is None and bind_ticket:
+            tk = self.peek_invite(bind_ticket)
+            if not tk or tk.get("purpose") != "bind_passkey":
+                raise ValueError("通行密钥绑定票据无效或已过期")
+            resolved_user = self.get_user(int(tk["target_user_id"]))
+            if not resolved_user or resolved_user.get("status") != "active":
+                raise ValueError("目标账号不可用")
+            meta["bind_ticket_id"] = tk["id"]
+
+        if resolved_user is not None:
+            user_id = int(resolved_user["id"])
+            webauthn_uid = str(resolved_user["webauthn_user_handle"])
+            uname = str(resolved_user["username"])
+            dname = str(resolved_user["display_name"] or uname)
             with self.db.tx(write=False) as conn:
                 for r in conn.execute("SELECT credential_id, transports FROM passkeys WHERE user_id=?", (user_id,)).fetchall():
                     exclude_ids.append({
@@ -689,7 +771,7 @@ class AuthManager:
             meta["flow"] = "add_passkey"
         else:
             inv = self.peek_invite(invite_code)
-            if not inv:
+            if not inv or inv.get("purpose") == "bind_passkey":
                 raise ValueError("邀请码无效或已过期")
             meta["invite_id"] = inv["id"]
             meta["invite_purpose"] = inv["purpose"]
@@ -804,6 +886,9 @@ class AuthManager:
                     raise ValueError("恢复码已被使用或已过期")
                 uid = int(chg["user_id"])
             elif flow == "add_passkey":
+                bind_ticket_id = str(meta.get("bind_ticket_id") or "")
+                if bind_ticket_id and not self._consume_invite_tx(conn, bind_ticket_id):
+                    raise ValueError("通行密钥绑定票据已被使用或已过期")
                 uid = int(chg["user_id"])
             else:
                 raise WebAuthnError("未知注册流程")
@@ -1181,6 +1266,48 @@ class AuthManager:
         )
         return deleted
 
+    def purge_view_history_for_message(self, message_id: int = 0, card_key: str = "") -> int:
+        """删除消息或实时卡时级联清理服务端查看历史，防止其他设备拉回僵尸记录。"""
+        mid = int(message_id or 0)
+        ck = str(card_key or "").strip()
+        if mid <= 0 and not ck:
+            return 0
+        with self.db.tx(write=True) as conn:
+            if mid > 0 and ck:
+                cur = conn.execute(
+                    "DELETE FROM user_view_history WHERE message_id=? OR card_key=?",
+                    (mid, ck),
+                )
+            elif mid > 0:
+                cur = conn.execute("DELETE FROM user_view_history WHERE message_id=?", (mid,))
+            else:
+                cur = conn.execute("DELETE FROM user_view_history WHERE card_key=?", (ck,))
+            return cur.rowcount
+
+    def purge_view_history_for_channels(
+        self,
+        channel_ids: list[str],
+        *,
+        clear_messages: bool = True,
+        clear_live_cards: bool = True,
+    ) -> int:
+        if not channel_ids or (not clear_messages and not clear_live_cards):
+            return 0
+        ph = ",".join("?" for _ in channel_ids)
+        params: list[Any] = list(channel_ids)
+        if clear_messages and clear_live_cards:
+            kind_clause = ""
+        elif clear_messages:
+            kind_clause = " AND kind='message'"
+        else:
+            kind_clause = " AND kind='live_card'"
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                f"DELETE FROM user_view_history WHERE channel IN ({ph}){kind_clause}",
+                params,
+            )
+            return cur.rowcount
+
     # ------------------------------------------------------------------
     # Persistent Delta Sync Log (sync_events)
     # ------------------------------------------------------------------
@@ -1189,12 +1316,12 @@ class AuthManager:
         with self.db.tx(write=False) as conn:
             if user_id and int(user_id) > 0:
                 row = conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE user_id=?",
+                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE user_id=? OR (user_id=0 AND entity_type='channel')",
                     (int(user_id),),
                 ).fetchone()
             elif owner_key_id is not None and int(owner_key_id) > 0:
                 row = conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE owner_key_id=?",
+                    "SELECT COALESCE(MAX(seq), 0) FROM sync_events WHERE owner_key_id=? OR (owner_key_id=0 AND entity_type='channel')",
                     (int(owner_key_id),),
                 ).fetchone()
             else:
@@ -1258,11 +1385,13 @@ class AuthManager:
         }
         if self.hub is not None:
             try:
+                is_global_channel = (str(entity_type) == "channel" and uid == 0 and oid == 0)
                 self.hub.publish(
                     "sync_delta",
                     event_obj,
                     owner_key_id=(oid if oid > 0 else None),
                     user_id=(uid if uid > 0 else None),
+                    broadcast=is_global_channel,
                 )
             except Exception:
                 pass
@@ -1280,10 +1409,10 @@ class AuthManager:
         since = max(0, int(since_seq))
         with self.db.tx(write=False) as conn:
             if user_id and int(user_id) > 0:
-                where = "user_id=?"
+                where = "(user_id=? OR (user_id=0 AND entity_type='channel'))"
                 params: list[Any] = [int(user_id)]
             elif owner_key_id is not None and int(owner_key_id) > 0:
-                where = "owner_key_id=?"
+                where = "(owner_key_id=? OR (owner_key_id=0 AND entity_type='channel'))"
                 params = [int(owner_key_id)]
             else:
                 where = "1=1"
