@@ -582,13 +582,23 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
             self.assertEqual(st, 401, (path, body))
             self.assertEqual(body.get("error"), "token_expired")
 
-        # Pure push_key request (no Bearer v2.*) still works for legacy compatibility
+        # Pure push_key request (no Bearer v2.*) is strictly write-only once Passkey users exist:
+        # cannot read /api/app/* inbox endpoints, but can still push via /api/v1/push.
         st_legacy, boot_legacy = self._req(
             "GET",
             "/api/app/bootstrap?include_feed=0",
             headers={"X-Poster-Key": bundle["push_key"]},
         )
-        self.assertEqual(st_legacy, 200, boot_legacy)
+        self.assertEqual(st_legacy, 401, boot_legacy)
+        self.assertEqual(boot_legacy.get("error"), "passkey_required")
+
+        st_push, push_res = self._req(
+            "POST",
+            "/api/v1/push",
+            {"title": "Write-Only Push OK", "body": "allowed"},
+            headers={"X-Poster-Key": bundle["push_key"]},
+        )
+        self.assertEqual(st_push, 200, push_res)
 
 
 if __name__ == "__main__":

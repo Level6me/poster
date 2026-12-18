@@ -234,6 +234,103 @@ class CommSecurityHardeningTests(unittest.TestCase):
         )
         self.assertEqual(st_lim, 429)
 
+    def test_passkey_login_options_does_not_enumerate_usernames(self) -> None:
+        user = self.svc.auth.create_user("enumtarget", role="admin")
+        with self.db.tx(write=True) as conn:
+            conn.execute(
+                "INSERT INTO passkeys(id, user_id, name, credential_id, public_key_cose, sign_count, transports, backup_eligible, backup_state, aaguid, created_at, last_used_at) "
+                "VALUES (?,?,?,?,?,0,'[\"internal\"]',1,1,'',0,0)",
+                ("pk_enum_1", int(user["id"]), "iCloud", "cred-secret-id", b"\xa0"),
+            )
+        st_exist, _, raw_exist = self._raw_req(
+            "POST",
+            "/api/app/auth/passkey/login/options",
+            body=json.dumps({"username": "enumtarget"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        st_missing, _, raw_missing = self._raw_req(
+            "POST",
+            "/api/app/auth/passkey/login/options",
+            body=json.dumps({"username": "nonexistent_user_xyz"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_exist, 200)
+        self.assertEqual(st_missing, 200)
+        pub_exist = json.loads(raw_exist.decode("utf-8"))["publicKey"]
+        pub_missing = json.loads(raw_missing.decode("utf-8"))["publicKey"]
+        self.assertNotIn("allowCredentials", pub_exist)
+        self.assertNotIn("allowCredentials", pub_missing)
+        self.assertEqual(set(pub_exist.keys()), set(pub_missing.keys()))
+
+    def test_push_key_is_write_only_when_passkey_users_exist(self) -> None:
+        user = self.svc.auth.create_user("alice_wo", role="admin")
+        bundle = self.svc.auth.issue_session(user, device_name="iPhone")
+        push_key = bundle["push_key"]
+        bearer = bundle["access_token"]
+
+        # Push key CAN send messages via /api/v1/push
+        st_push, _, _ = self._raw_req(
+            "POST",
+            "/api/v1/push",
+            body=json.dumps({"title": "Secret Alert", "body": "sensitive"}).encode("utf-8"),
+            headers={"X-Poster-Key": push_key, "Content-Type": "application/json"},
+        )
+        self.assertEqual(st_push, 200)
+
+        # Push key CANNOT read inbox / stream / delta once Passkey users exist
+        for path in ("/api/app/bootstrap", "/api/app/messages", "/api/app/stream", "/api/app/sync/delta"):
+            st_r, _, raw_r = self._raw_req("GET", path, headers={"X-Poster-Key": push_key})
+            self.assertEqual(st_r, 401, (path, raw_r))
+            self.assertEqual(json.loads(raw_r.decode("utf-8")).get("error"), "passkey_required")
+
+        # Valid Passkey Bearer CAN read inbox
+        st_ok, _, raw_ok = self._raw_req(
+            "GET", "/api/app/messages", headers={"Authorization": f"Bearer {bearer}"}
+        )
+        self.assertEqual(st_ok, 200)
+        items = json.loads(raw_ok.decode("utf-8"))["items"]
+        self.assertTrue(any(m["title"] == "Secret Alert" for m in items))
+
+    def test_read_key_limiter_blocks_brute_force_with_429(self) -> None:
+        # Test against /media/ when users exist (uses _device_key)
+        self.svc.auth.create_user("limiteruser", role="admin")
+        fname = "b" * 32 + ".png"
+        media_dir = self.db_path.parent / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        (media_dir / fname).write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+
+        for _ in range(30):
+            st, _, _ = self._raw_req("GET", f"/media/{fname}", headers={"X-Poster-Key": "pst_invalid_guess"})
+            self.assertEqual(st, 401)
+        st_429, _, raw_429 = self._raw_req("GET", f"/media/{fname}", headers={"X-Poster-Key": "pst_invalid_guess"})
+        self.assertEqual(st_429, 429)
+        self.assertEqual(json.loads(raw_429.decode("utf-8")).get("error"), "rate_limited")
+
+    def test_exchange_and_refresh_are_rate_limited(self) -> None:
+        for _ in range(15):
+            st, _, _ = self._raw_req(
+                "POST",
+                "/api/app/auth/exchange",
+                body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 401)
+        st_ex_429, _, _ = self._raw_req(
+            "POST",
+            "/api/app/auth/exchange",
+            body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_ex_429, 429)
+
+        st_rf_429, _, _ = self._raw_req(
+            "POST",
+            "/api/app/auth/refresh",
+            body=json.dumps({"refresh_token": "prt_wrong"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(st_rf_429, 429)
+
 
 if __name__ == "__main__":
     unittest.main()
