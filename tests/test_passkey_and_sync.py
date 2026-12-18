@@ -311,6 +311,8 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
                     "quiet_hours_end": "23:59",
                     "badge_mode": "important",
                     "accent_theme": "indigo",
+                    "inbox_channel_order": "tech,apple,tech.newsroom",
+                    "live_card_channel_order": "market,server",
                     "app_lock_enabled": True,  # local-only, must be ignored
                 }
             },
@@ -319,6 +321,8 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(pref["preferences"]["quiet_hours_enabled"])
         self.assertEqual(pref["preferences"]["accent_theme"], "indigo")
+        self.assertEqual(pref["preferences"]["inbox_channel_order"], "tech,apple,tech.newsroom")
+        self.assertEqual(pref["preferences"]["live_card_channel_order"], "market,server")
         self.assertNotIn("app_lock_enabled", pref["preferences"])
 
         # Push active message during global quiet hours -> suppressed to passive (no alert APNs)
