@@ -995,7 +995,7 @@ class PosterService:
         with self.db.tx(write=False) as conn:
             unread_rows = conn.execute(
                 "SELECT m.owner_key_id AS owner, COUNT(*) AS n FROM messages m "
-                "WHERE m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) "
+                "WHERE m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) "
                 "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1 "
                 "GROUP BY m.owner_key_id",
                 (now,),
@@ -1795,7 +1795,7 @@ class PosterService:
         now = time.time()
         sql = (
             "SELECT COUNT(*) FROM messages m "
-            "WHERE m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) "
+            "WHERE m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) "
             "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1"
         )
         params: list[Any] = [now]
