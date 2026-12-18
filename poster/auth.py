@@ -1000,29 +1000,16 @@ class AuthManager:
         return bundle
 
     def begin_passkey_login(self, *, rp_id: str, username: str = "") -> dict[str, Any]:
-        allow_creds: list[dict[str, Any]] = []
-        uid: int | None = None
-        if username:
-            user = self.get_user_by_username(username)
-            if user and user["status"] == "active":
-                uid = int(user["id"])
-                with self.db.tx(write=False) as conn:
-                    for r in conn.execute("SELECT credential_id, transports FROM passkeys WHERE user_id=?", (uid,)).fetchall():
-                        allow_creds.append({
-                            "type": "public-key",
-                            "id": str(r["credential_id"]),
-                            "transports": json.loads(str(r["transports"] or '["internal"]')),
-                        })
-
-        challenge_id, challenge = self._create_challenge("passkey_login", uid, {"rp_id": rp_id})
+        # 始终签发无用户名可发现通行密钥（Discoverable Passkey）挑战，
+        # 不再按匿名传入的 username 查库返回 allowCredentials，彻底杜绝用户名与 credential_id 枚举。
+        _ = username
+        challenge_id, challenge = self._create_challenge("passkey_login", None, {"rp_id": rp_id})
         pub: dict[str, Any] = {
             "challenge": challenge,
             "rpId": rp_id,
             "timeout": CHALLENGE_TTL_SECONDS * 1000,
             "userVerification": "required",
         }
-        if allow_creds:
-            pub["allowCredentials"] = allow_creds
         return {"challenge_id": challenge_id, "publicKey": pub}
 
     def finish_passkey_login(

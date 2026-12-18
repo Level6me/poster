@@ -120,12 +120,15 @@ class TestRateLimits(unittest.TestCase):
         self.assertEqual(statuses[20], 429)
 
     def test_read_key_failures_do_not_exhaust_push_limiter(self) -> None:
-        # 大量无效读密钥只消耗 read_key_limiter，不影响 push 端点的限流桶。
+        # 大量无效读密钥触发 read_key_limiter（第 31 次起拦截 429），但不影响 push 端点的限流桶。
+        statuses = []
         for _ in range(35):
             st, _, _ = self.h.req(
                 "GET", "/api/app/messages", headers={"X-Poster-Key": "pst_invalid_xxx"}
             )
-            self.assertEqual(st, 200)  # 免密模式回落到默认信箱
+            statuses.append(st)
+        self.assertEqual(statuses[:30], [200] * 30)  # 前 30 次免密模式回落到默认信箱
+        self.assertEqual(statuses[30:], [429] * 5)  # 超过 30 次触发读密钥防爆破限流
         push_key = self.h.svc.list_push_keys()[0]["token"]
         st, _, _ = self.h.req(
             "POST", "/api/v1/push", {"title": "t", "body": "b"},

@@ -209,6 +209,7 @@ class PosterHTTPServer(ThreadingHTTPServer):
             self.public_writes_enabled = bool(public_writes_enabled)
         self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
         self.passkey_options_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
+        self.token_exchange_limiter = _RateLimiter(max_attempts=15, window_seconds=60.0)
         # push_key_limiter 只服务于 push / shorthand / cards 的写推送；
         # 读路径的无效密钥尝试单独记到 read_key_limiter，避免读请求耗尽写限流额度。
         self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
@@ -528,7 +529,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         return False
 
     def _device_key(self) -> dict[str, Any] | None:
-        """解析设备信箱身份：优先 X-Poster-Key，其次 Bearer pst_ 推送密钥。"""
+        """解析设备信箱身份：优先 X-Poster-Key，其次 Bearer pst_ 推送密钥，并强制执行读路径防爆破限流。"""
+        self._read_key_rate_limited = False
         candidates: list[str] = []
         header_key = self.headers.get("X-Poster-Key", "").strip()
         if header_key:
@@ -542,6 +544,9 @@ class PosterHandler(BaseHTTPRequestHandler):
             return None
         limiter: _RateLimiter = self.server.read_key_limiter  # type: ignore[attr-defined]
         ip = self._client_ip()
+        if limiter.is_limited(ip):
+            self._read_key_rate_limited = True
+            return None
         for token in candidates:
             rec = self.svc.verify_push_key(token)
             if rec:
@@ -702,7 +707,22 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_json(401, {"error": "token_expired", "message": "登录令牌已过期，请刷新会话"})
             return None
 
+        # 已启用 Passkey 账号体系时，发件推送密钥 pst_ 严格降级为「只写不读（Write-Only）」：
+        # 防止监控脚本或第三方服务泄露 pst_ 后绕过 Passkey 读取用户整箱历史消息与实时流。
+        passkey_enforced = self._is_passkey_only_mode() or (self.svc.auth.user_count() > 0)
+        if passkey_enforced:
+            if not self._is_passkey_only_mode() and self._admin_identity():
+                return (None, True)
+            self._respond_json(
+                401,
+                {"error": "passkey_required", "message": "已启用通行密钥认证，请使用通行密钥会话访问收件箱"},
+            )
+            return None
+
         key_rec = self._device_key()
+        if getattr(self, "_read_key_rate_limited", False):
+            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            return None
         # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
         self._device_key_present = key_rec is not None
         if key_rec is not None:
@@ -710,8 +730,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         if self._admin_identity():
             return (None, True)
         if self._is_app_authed():  # 免密公开部署：匿名请求落到默认信箱
-            if self.svc.auth.user_count() == 0 and getattr(self.server, "auth_mode", "") != "passkey_only":
-                return (self.svc.default_owner_key_id(), False)
+            return (self.svc.default_owner_key_id(), False)
         self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
         return None
 
@@ -1064,7 +1083,10 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not m:
             return False
         if not self._is_media_authorized():
-            self._respond_json(401, {"error": "unauthorized", "message": "访问媒体资源需要登录或推送密钥"})
+            if getattr(self, "_read_key_rate_limited", False):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            else:
+                self._respond_json(401, {"error": "unauthorized", "message": "访问媒体资源需要登录或推送密钥"})
             return True
         fname = m.group(1)
         ext = os.path.splitext(fname)[1].lower()
@@ -2262,6 +2284,11 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/exchange":
+            ex_limiter: _RateLimiter = self.server.token_exchange_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if ex_limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请 1 分钟后再试"})
+                return
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -2273,8 +2300,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                 redirect_uri=str(body.get("redirect_uri") or ""),
             )
             if not bundle:
+                ex_limiter.record(ip)
                 self._respond_json(401, {"error": "invalid_code", "message": "授权码无效或已过期"})
                 return
+            ex_limiter.clear(ip)
             self._respond_json(200, bundle)
             return
 
@@ -2341,6 +2370,11 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/refresh":
+            rf_limiter: _RateLimiter = self.server.token_exchange_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if rf_limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请 1 分钟后再试"})
+                return
             try:
                 body = self._read_json_body()
             except ValueError:
@@ -2348,16 +2382,20 @@ class PosterHandler(BaseHTTPRequestHandler):
             rt = str(body.get("refresh_token") or "").strip()
             if rt:
                 refreshed = self.svc.auth.refresh_session(
-                    rt, ip=self._client_ip(), user_agent=self.headers.get("User-Agent", "")
+                    rt, ip=ip, user_agent=self.headers.get("User-Agent", "")
                 )
                 if not refreshed:
+                    rf_limiter.record(ip)
                     self._respond_json(401, {"error": "invalid_refresh_token", "message": "会话已失效，请重新使用通行密钥登录"})
                     return
+                rf_limiter.clear(ip)
                 self._respond_json(200, refreshed)
                 return
             if not self._is_app_authed():
+                rf_limiter.record(ip)
                 self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
                 return
+            rf_limiter.clear(ip)
             expected = getattr(self.server, "admin_password", "")
             if not expected:
                 self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
@@ -2825,13 +2863,6 @@ class PosterHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/admin/"):
             ok_adm, actor_uid = self._require_admin_actor()
             if not ok_adm:
-                return
-            if path == "/api/admin/settings":
-                if "allow_public_registration" in body:
-                    val = self.svc.auth.set_allow_public_registration(bool(body["allow_public_registration"]))
-                else:
-                    val = self.svc.auth.allow_public_registration()
-                self._respond_json(200, {"ok": True, "allow_public_registration": val})
                 return
             m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
             if m_u:
