@@ -290,13 +290,13 @@ class TestH5MarkAllRead(_Round2TestCase):
             self.assertEqual(data_a["unread"], 0)
             self.assertEqual(data_b["unread"], 2)
 
-            # 各自的 channels 只累加本信箱的消息，互不串数据。
+            # 各自的 channels 严格隔离：仅包含本信箱可见频道，不泄露其他信箱专属频道名与计数。
             ch_a = {c["id"]: c for c in data_a["channels"]}
             ch_b = {c["id"]: c for c in data_b["channels"]}
             self.assertEqual(ch_a["ch-a"]["unread"], 0)
-            self.assertEqual(ch_a["ch-b"]["unread"], 0)  # 默认信箱没有 ch-b 消息
+            self.assertNotIn("ch-b", ch_a)  # 默认信箱不可见 B 信箱专属频道 ch-b
             self.assertEqual(ch_b["ch-b"]["unread"], 1)  # B 信箱未被清空
-            self.assertEqual(ch_b["ch-a"]["unread"], 0)  # B 信箱没有 ch-a 消息
+            self.assertNotIn("ch-a", ch_b)  # B 信箱不可见默认信箱专属频道 ch-a
         finally:
             self.h.svc.hub.unsubscribe(qa)
             self.h.svc.hub.unsubscribe(qb)

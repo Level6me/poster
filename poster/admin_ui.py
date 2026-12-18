@@ -13,14 +13,21 @@ def render_admin_console(
     allow_public_registration: bool = False,
 ) -> str:
     safe_title = html.escape(rp_name or "Poster")
-    cfg = json.dumps(
-        {
-            "rpName": rp_name or "Poster",
-            "version": version,
-            "hasUsers": bool(has_users),
-            "allowPublicRegistration": bool(allow_public_registration),
-        },
-        ensure_ascii=False,
+    cfg = (
+        json.dumps(
+            {
+                "rpName": rp_name or "Poster",
+                "version": version,
+                "hasUsers": bool(has_users),
+                "allowPublicRegistration": bool(allow_public_registration),
+            },
+            ensure_ascii=False,
+        )
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
     )
     return f"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="auto" data-aui-hash>

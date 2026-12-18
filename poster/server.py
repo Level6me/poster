@@ -29,7 +29,7 @@ from .admin_ui import render_admin_console
 from .auth import SessionPrincipal
 from .db import PosterDB
 from .service import PosterService
-from .webauthn import WebAuthnError, render_passkey_auth_page
+from .webauthn import WebAuthnError, render_passkey_auth_page, sanitize_redirect_uri
 
 logger = logging.getLogger("poster.server")
 
@@ -208,6 +208,7 @@ class PosterHTTPServer(ThreadingHTTPServer):
         else:
             self.public_writes_enabled = bool(public_writes_enabled)
         self.login_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        self.passkey_options_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
         # push_key_limiter 只服务于 push / shorthand / cards 的写推送；
         # 读路径的无效密钥尝试单独记到 read_key_limiter，避免读请求耗尽写限流额度。
         self.push_key_limiter = _RateLimiter(max_attempts=30, window_seconds=60.0)
@@ -300,16 +301,28 @@ class PosterHandler(BaseHTTPRequestHandler):
             hops.pop()
         return str(hops[-1])
 
-    def _is_https_request(self) -> bool:
+    def _is_trusted_proxy_peer(self) -> bool:
         try:
             peer = ipaddress.ip_address(str(self.client_address[0]))
         except ValueError:
             return False
         trusted = getattr(self.server, "trusted_proxies", [])
-        if not any(peer in network for network in trusted):
+        return any(peer in network for network in trusted)
+
+    def _trusted_forwarded_host(self) -> str:
+        if not self._is_trusted_proxy_peer():
+            return ""
+        return self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+
+    def _is_https_request(self) -> bool:
+        if not self._is_trusted_proxy_peer():
             return False
         proto = self.headers.get("X-Forwarded-Proto", "").strip().lower()
         return proto == "https"
+
+    def _send_hsts_header_if_https(self) -> None:
+        if self._is_https_request():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
     def _accepts_gzip(self) -> bool:
         return "gzip" in self.headers.get("Accept-Encoding", "").lower()
@@ -343,12 +356,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         host = self._csrf_host_only(self.headers.get("Host", ""))
         if host:
             hosts.add(host)
-        # Behind a reverse proxy the browser's Origin is the public hostname,
-        # while Host may be the internal service name. X-Forwarded-Host carries
-        # the public name; a cross-site attacker cannot inject this header via a
-        # simple form/fetch (a custom header would require a CORS preflight we
-        # never grant), so treating it as an allowed Origin is safe.
-        fwd = self.headers.get("X-Forwarded-Host", "").split(",")[0]
+        # 仅在来自可信反代时采信 X-Forwarded-Host，防止直连端口下的主机头投毒。
+        fwd = self._trusted_forwarded_host()
         fwd_host = self._csrf_host_only(fwd)
         if fwd_host:
             hosts.add(fwd_host)
@@ -360,7 +369,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         Only requests that carry a Cookie (i.e. ambient browser authority) are
         protected. Non-browser clients (shorthand push, Bearer-token API, curl,
         unittest) send neither Origin nor Sec-Fetch-Site and stay compatible.
-        A mismatch in Origin, or an explicit cross-site fetch, is rejected.
+        A mismatch in Origin, null Origin (sandboxed iframe), or explicit cross-site fetch is rejected.
         """
         if self.command not in self._CSRF_METHODS:
             return False
@@ -370,8 +379,10 @@ class PosterHandler(BaseHTTPRequestHandler):
         if fetch_site == "cross-site":
             return True
         origin = self.headers.get("Origin", "").strip()
-        if not origin or origin.lower() == "null":
+        if not origin:
             return False
+        if origin.lower() == "null":
+            return True
         origin_host = self._csrf_host_only(origin)
         if not origin_host:
             return True
@@ -406,6 +417,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self._send_hsts_header_if_https()
         if use_gz:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
@@ -545,7 +557,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         configured = str(getattr(self.server, "passkey_rp_id", "") or "").strip()
         if configured:
             return configured.lower()
-        host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or self.headers.get("Host", "").strip()
+        host = self._trusted_forwarded_host() or self.headers.get("Host", "").strip()
         if ":" in host and not host.startswith("["):
             host = host.rsplit(":", 1)[0]
         return (host or "localhost").lower()
@@ -554,14 +566,21 @@ class PosterHandler(BaseHTTPRequestHandler):
         origins: set[str] = set()
         rp = self._effective_rp_id()
         origins.add(f"https://{rp}")
-        host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or self.headers.get("Host", "").strip()
+        host = self._trusted_forwarded_host() or self.headers.get("Host", "").strip()
         if host:
-            scheme = "https" if self._is_https_request() else "http"
-            origins.add(f"{scheme}://{host}")
+            host_only = self._csrf_host_only(host)
+            if self._is_https_request():
+                origins.add(f"https://{host}")
+            elif host_only in ("localhost", "127.0.0.1", "::1"):
+                origins.add(f"http://{host}")
         req_origin = self.headers.get("Origin", "").strip()
         if req_origin:
             parsed = urlsplit(req_origin)
-            if parsed.scheme in ("https", "http") and (parsed.hostname or "").lower() in (rp, "localhost", "127.0.0.1"):
+            ohost = (parsed.hostname or "").lower()
+            # 生产域名仅放行 https；明文 http 仅允许本机回环开发调试，防协议降级。
+            if parsed.scheme == "https" and ohost == rp:
+                origins.add(req_origin.rstrip("/"))
+            elif parsed.scheme == "http" and ohost in ("localhost", "127.0.0.1") and rp in ("localhost", "127.0.0.1"):
                 origins.add(req_origin.rstrip("/"))
         return origins
 
@@ -638,13 +657,17 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         return True
 
-    def _respond_html(self, status: int, html_text: str) -> None:
+    def _respond_html(self, status: int, html_text: str, *, csp: str = "") -> None:
         raw = html_text.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
+        self._send_hsts_header_if_https()
         self.send_header("Content-Length", str(len(raw)))
         self._send_connection_headers()
         self.end_headers()
@@ -1019,10 +1042,30 @@ class PosterHandler(BaseHTTPRequestHandler):
             return ".webp", "image/webp"
         return None
 
+    def _is_media_authorized(self) -> bool:
+        """启用账号认证或管理密码的部署下，`/media/<hash>.<ext>` 必须携带有效会话或推送密钥，禁止匿名读取。"""
+        auth_enabled = (
+            self._is_passkey_only_mode()
+            or self.svc.auth.user_count() > 0
+            or bool(getattr(self.server, "admin_password", ""))
+        )
+        if not auth_enabled:
+            return True
+        if self._session_principal() is not None:
+            return True
+        if self._device_key() is not None:
+            return True
+        if self._admin_identity():
+            return True
+        return False
+
     def _serve_media(self, path: str, *, head_only: bool = False) -> bool:
         m = self._MEDIA_FILE_RE.fullmatch(path)
         if not m:
             return False
+        if not self._is_media_authorized():
+            self._respond_json(401, {"error": "unauthorized", "message": "访问媒体资源需要登录或推送密钥"})
+            return True
         fname = m.group(1)
         ext = os.path.splitext(fname)[1].lower()
         ctype = self._MEDIA_MIME_BY_EXT.get(ext, "application/octet-stream")
@@ -1041,6 +1084,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.send_response(304)
             self.send_header("ETag", etag)
             self.send_header("Cache-Control", "private, no-store")
+            self._send_hsts_header_if_https()
             self._send_connection_headers()
             self.end_headers()
             return True
@@ -1049,6 +1093,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("ETag", etag)
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._send_hsts_header_if_https()
         self.send_header("Content-Length", str(len(raw)))
         self._send_connection_headers()
         self.end_headers()
@@ -1592,7 +1637,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 has_users=self.svc.auth.user_count() > 0,
                 allow_public_registration=self.svc.auth.allow_public_registration(),
             )
-            self._respond_html(200, html_page)
+            admin_csp = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: https:; "
+                "connect-src 'self'; "
+                "base-uri 'none'; "
+                "form-action 'self'; "
+                "frame-ancestors 'none'; "
+                "object-src 'none'"
+            )
+            self._respond_html(200, html_page, csp=admin_csp)
             return
 
         if path.startswith("/api/admin/"):
@@ -1653,20 +1709,38 @@ class PosterHandler(BaseHTTPRequestHandler):
 
         if path == "/auth/passkey":
             q = self._query_dict(parsed.query)
+            try:
+                safe_redirect = sanitize_redirect_uri(str(q.get("redirect_uri") or ""))
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_redirect_uri", "message": str(exc)})
+                return
+            csp_nonce = secrets.token_urlsafe(16)
             html_page = render_passkey_auth_page(
                 mode=str(q.get("mode") or "login"),
                 invite_code=str(q.get("invite") or ""),
                 bind_ticket=str(q.get("ticket") or ""),
                 pkce_challenge=str(q.get("code_challenge") or ""),
                 state=str(q.get("state") or ""),
-                redirect_uri=str(q.get("redirect_uri") or "poster://auth-callback"),
+                redirect_uri=safe_redirect,
                 device_name=str(q.get("device_name") or ""),
                 device_id=str(q.get("device_id") or ""),
                 rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
                 has_users=self.svc.auth.user_count() > 0,
                 allow_public_registration=self.svc.auth.allow_public_registration(),
+                csp_nonce=csp_nonce,
             )
-            self._respond_html(200, html_page)
+            passkey_csp = (
+                "default-src 'self'; "
+                f"script-src 'self' 'nonce-{csp_nonce}'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; "
+                "connect-src 'self'; "
+                "base-uri 'none'; "
+                "form-action 'self'; "
+                "frame-ancestors 'none'; "
+                "object-src 'none'"
+            )
+            self._respond_html(200, html_page, csp=passkey_csp)
             return
 
         if path == "/api/app/stream":
@@ -2105,10 +2179,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_name=str(body.get("device_name") or ""),
                 )
                 pkce_chg = str(body.get("pkce_challenge") or "").strip()
-                redirect_uri = str(body.get("redirect_uri") or "").strip()
+                redirect_uri = sanitize_redirect_uri(str(body.get("redirect_uri") or ""))
                 if pkce_chg:
                     auth_code = self.svc.auth.create_auth_code(
-                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri or "poster://auth-callback"
+                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri
                     )
                     self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
                 else:
@@ -2123,6 +2197,12 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/app/auth/passkey/login/options":
+            opt_limiter: _RateLimiter = self.server.passkey_options_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if opt_limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请 1 分钟后再试"})
+                return
+            opt_limiter.record(ip)
             try:
                 body = self._read_json_body()
             except ValueError as exc:
@@ -2164,10 +2244,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_name=str(body.get("device_name") or ""),
                 )
                 pkce_chg = str(body.get("pkce_challenge") or "").strip()
-                redirect_uri = str(body.get("redirect_uri") or "").strip()
+                redirect_uri = sanitize_redirect_uri(str(body.get("redirect_uri") or ""))
                 if pkce_chg:
                     auth_code = self.svc.auth.create_auth_code(
-                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri or "poster://auth-callback"
+                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri
                     )
                     self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
                 else:
@@ -2190,6 +2270,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             bundle = self.svc.auth.exchange_auth_code(
                 str(body.get("code") or ""),
                 pkce_verifier=str(body.get("code_verifier") or ""),
+                redirect_uri=str(body.get("redirect_uri") or ""),
             )
             if not bundle:
                 self._respond_json(401, {"error": "invalid_code", "message": "授权码无效或已过期"})
