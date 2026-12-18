@@ -59,6 +59,8 @@ SYNCABLE_PREFERENCE_KEYS = frozenset({
     "detail_long_content_paging",
     "haptics_enabled",
     "default_start_tab",
+    "inbox_channel_order",
+    "live_card_channel_order",
 })
 
 
