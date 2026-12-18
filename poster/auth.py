@@ -14,9 +14,11 @@ from typing import Any
 
 from .db import PosterDB
 from .webauthn import (
+    DEFAULT_REDIRECT_URI,
     WebAuthnError,
     b64url_decode,
     b64url_encode,
+    sanitize_redirect_uri,
     verify_authentication_response,
     verify_registration_response,
 )
@@ -651,13 +653,14 @@ class AuthManager:
         session_bundle: dict[str, Any],
         *,
         pkce_challenge: str = "",
-        redirect_uri: str = "poster://auth-callback",
+        redirect_uri: str = DEFAULT_REDIRECT_URI,
     ) -> str:
+        safe_redirect = sanitize_redirect_uri(redirect_uri)
         code = "pac_" + secrets.token_urlsafe(24)
         code_hash = _sha256_hex(code)
         now = time.time()
         with self.db.tx(write=True) as conn:
-            conn.execute("DELETE FROM auth_codes WHERE expires_at<?", (now - 300,))
+            conn.execute("DELETE FROM auth_codes WHERE expires_at<? OR used_at>0", (now - 300,))
             conn.execute(
                 "INSERT INTO auth_codes(code_hash, user_id, session_id, bundle_json, pkce_challenge, redirect_uri, expires_at, used_at, created_at) "
                 "VALUES (?,?,?,?,?,?,?,0,?)",
@@ -667,14 +670,20 @@ class AuthManager:
                     str(session_bundle["session_id"]),
                     json.dumps(session_bundle, ensure_ascii=False, separators=(",", ":")),
                     str(pkce_challenge or "").strip()[:128],
-                    str(redirect_uri or "poster://auth-callback")[:200],
+                    safe_redirect,
                     now + AUTH_CODE_TTL_SECONDS,
                     now,
                 ),
             )
         return code
 
-    def exchange_auth_code(self, code: str, *, pkce_verifier: str = "") -> dict[str, Any] | None:
+    def exchange_auth_code(
+        self,
+        code: str,
+        *,
+        pkce_verifier: str = "",
+        redirect_uri: str = "",
+    ) -> dict[str, Any] | None:
         raw = str(code or "").strip()
         if not raw.startswith("pac_"):
             return None
@@ -687,6 +696,9 @@ class AuthManager:
             ).fetchone()
             if not row:
                 return None
+            if redirect_uri:
+                if str(redirect_uri).strip() != str(row["redirect_uri"] or ""):
+                    return None
             expected_challenge = str(row["pkce_challenge"] or "")
             if expected_challenge:
                 verifier = str(pkce_verifier or "").strip()
@@ -695,13 +707,15 @@ class AuthManager:
                 actual = b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
                 if not hmac.compare_digest(actual, expected_challenge):
                     return None
+            bundle_raw = str(row["bundle_json"] or "")
+            # 消费授权码时立即擦除明文令牌载荷，避免已用授权码残留敏感会话凭据。
             cur = conn.execute(
-                "UPDATE auth_codes SET used_at=? WHERE code_hash=? AND used_at=0",
+                "UPDATE auth_codes SET used_at=?, bundle_json='' WHERE code_hash=? AND used_at=0",
                 (now, code_hash),
             )
-            if cur.rowcount == 0:
+            if cur.rowcount == 0 or not bundle_raw:
                 return None
-            return json.loads(str(row["bundle_json"]))
+            return json.loads(bundle_raw)
 
     # ------------------------------------------------------------------
     # Passkey Ceremonies (WebAuthn Level 2/3)

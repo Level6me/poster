@@ -38,6 +38,11 @@ class CBORDecodeError(ValueError):
     """Raised when CBOR binary payload is malformed."""
 
 
+_CBOR_MAX_DEPTH = 16
+_CBOR_MAX_ITEMS = 256
+_CBOR_MAX_BYTES = 65536
+
+
 def _cbor_read_uint(data: bytes, pos: int, ai: int) -> tuple[int, int]:
     if ai < 24:
         return ai, pos
@@ -60,7 +65,9 @@ def _cbor_read_uint(data: bytes, pos: int, ai: int) -> tuple[int, int]:
     raise CBORDecodeError(f"unsupported CBOR additional info: {ai}")
 
 
-def cbor_decode_one(data: bytes, pos: int = 0) -> tuple[Any, int]:
+def cbor_decode_one(data: bytes, pos: int = 0, _depth: int = 0) -> tuple[Any, int]:
+    if _depth > _CBOR_MAX_DEPTH:
+        raise CBORDecodeError("CBOR nesting depth limit exceeded")
     if pos >= len(data):
         raise CBORDecodeError("unexpected EOF in CBOR")
     initial = data[pos]
@@ -75,34 +82,38 @@ def cbor_decode_one(data: bytes, pos: int = 0) -> tuple[Any, int]:
         return -1 - val, pos
     if major == 2:  # byte string
         length, pos = _cbor_read_uint(data, pos, ai)
+        if length > _CBOR_MAX_BYTES or length > len(data) - pos:
+            raise CBORDecodeError("truncated or oversized byte string")
         end = pos + length
-        if end > len(data):
-            raise CBORDecodeError("truncated byte string")
         return data[pos:end], end
     if major == 3:  # text string
         length, pos = _cbor_read_uint(data, pos, ai)
+        if length > _CBOR_MAX_BYTES or length > len(data) - pos:
+            raise CBORDecodeError("truncated or oversized text string")
         end = pos + length
-        if end > len(data):
-            raise CBORDecodeError("truncated text string")
         return data[pos:end].decode("utf-8"), end
     if major == 4:  # array
         length, pos = _cbor_read_uint(data, pos, ai)
+        if length > _CBOR_MAX_ITEMS or length > len(data) - pos:
+            raise CBORDecodeError("CBOR array length exceeds limit")
         items = []
         for _ in range(length):
-            val, pos = cbor_decode_one(data, pos)
+            val, pos = cbor_decode_one(data, pos, _depth + 1)
             items.append(val)
         return items, pos
     if major == 5:  # map
         length, pos = _cbor_read_uint(data, pos, ai)
+        if length > _CBOR_MAX_ITEMS or length * 2 > len(data) - pos:
+            raise CBORDecodeError("CBOR map length exceeds limit")
         mapping: dict[Any, Any] = {}
         for _ in range(length):
-            k, pos = cbor_decode_one(data, pos)
-            v, pos = cbor_decode_one(data, pos)
+            k, pos = cbor_decode_one(data, pos, _depth + 1)
+            v, pos = cbor_decode_one(data, pos, _depth + 1)
             mapping[k] = v
         return mapping, pos
     if major == 6:  # semantic tag -> unwrap value
         _, pos = _cbor_read_uint(data, pos, ai)
-        return cbor_decode_one(data, pos)
+        return cbor_decode_one(data, pos, _depth + 1)
     if major == 7:  # simple / float
         if ai == 20:
             return False, pos
@@ -130,7 +141,9 @@ def cbor_decode_one(data: bytes, pos: int = 0) -> tuple[Any, int]:
 
 
 def cbor_decode(data: bytes) -> Any:
-    val, _ = cbor_decode_one(data, 0)
+    if len(data) > _CBOR_MAX_BYTES:
+        raise CBORDecodeError("CBOR payload exceeds maximum size")
+    val, _ = cbor_decode_one(data, 0, 0)
     return val
 
 
@@ -406,6 +419,32 @@ def verify_authentication_response(
 # Minimal built-in HTTPS Passkey Auth Page for ASWebAuthenticationSession
 # ---------------------------------------------------------------------------
 
+DEFAULT_REDIRECT_URI = "poster://auth-callback"
+ALLOWED_REDIRECT_URIS = frozenset({DEFAULT_REDIRECT_URI})
+
+
+def sanitize_redirect_uri(raw: str) -> str:
+    """严格白名单校验 Passkey 授权回调地址，杜绝开放重定向与授权码劫持。"""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return DEFAULT_REDIRECT_URI
+    if cleaned not in ALLOWED_REDIRECT_URIS:
+        raise ValueError("不被允许的 redirect_uri")
+    return cleaned
+
+
+def _safe_inline_json(obj: Any) -> str:
+    """将 JSON 安全转义后嵌入 HTML `<script>`，防止 `</script>` 与行分隔符逃逸注入。"""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def render_passkey_auth_page(
     *,
     mode: str = "login",
@@ -413,36 +452,38 @@ def render_passkey_auth_page(
     bind_ticket: str = "",
     pkce_challenge: str = "",
     state: str = "",
-    redirect_uri: str = "poster://auth-callback",
+    redirect_uri: str = DEFAULT_REDIRECT_URI,
     device_name: str = "",
     device_id: str = "",
     rp_name: str = "Poster",
     has_users: bool = True,
     allow_public_registration: bool = False,
+    csp_nonce: str = "",
 ) -> str:
     """Minimal self-contained Passkey ceremony page for iOS ASWebAuthenticationSession."""
+    safe_redirect = sanitize_redirect_uri(redirect_uri)
     if mode == "add" and bind_ticket:
         safe_mode = "add"
     elif mode == "register" or (not has_users):
         safe_mode = "register"
     else:
         safe_mode = "login"
-    cfg = json.dumps(
+    cfg = _safe_inline_json(
         {
             "mode": safe_mode,
             "inviteCode": invite_code,
             "bindTicket": bind_ticket,
             "pkceChallenge": pkce_challenge,
             "state": state,
-            "redirectUri": redirect_uri or "poster://auth-callback",
+            "redirectUri": safe_redirect,
             "deviceName": device_name,
             "deviceId": device_id,
             "hasUsers": bool(has_users),
             "allowPublicRegistration": bool(allow_public_registration),
-        },
-        ensure_ascii=False,
+        }
     )
     title = html.escape(rp_name or "Poster")
+    nonce_attr = f' nonce="{html.escape(csp_nonce, quote=True)}"' if csp_nonce else ""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="auto">
 <head>
@@ -451,7 +492,7 @@ def render_passkey_auth_page(
 <title>{title} · 通行密钥</title>
 <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-<script>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
+<script{nonce_attr}>try{{var t=localStorage.getItem('aui_theme_mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t);}}catch(e){{}}</script>
 <link rel="stylesheet" href="/admin/assets/aui.bundle.css">
 <style>
 html,body{{touch-action:manipulation;-webkit-text-size-adjust:100%;text-size-adjust:100%;overscroll-behavior-x:none}}
@@ -493,10 +534,11 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
   </div>
   <div id="status" class="pk-msg"></div>
 </div>
+<script id="pk-cfg" type="application/json">{cfg}</script>
 <script src="/admin/assets/aui.bundle.js"></script>
-<script>
-const CFG = {cfg};
+<script{nonce_attr}>
 const $ = id => document.getElementById(id);
+const CFG = JSON.parse(($('pk-cfg') && $('pk-cfg').textContent) || '{{}}');
 let showOptionalInvite = !!CFG.inviteCode;
 (function lockMobileZoom() {{
   const block = e => {{ e.preventDefault(); }};
@@ -567,9 +609,8 @@ setTab(CFG.mode);
 }});
 
 function finishRedirect(data) {{
-  if (data.auth_code && CFG.redirectUri) {{
-    const sep = CFG.redirectUri.includes('?') ? '&' : '?';
-    let target = CFG.redirectUri + sep + 'code=' + encodeURIComponent(data.auth_code);
+  if (data.auth_code && CFG.redirectUri === 'poster://auth-callback') {{
+    let target = CFG.redirectUri + '?code=' + encodeURIComponent(data.auth_code);
     if (CFG.state) target += '&state=' + encodeURIComponent(CFG.state);
     setStatus('认证成功，正在返回 Poster…');
     window.location.href = target;

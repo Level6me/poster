@@ -1044,13 +1044,39 @@ class PosterService:
             ),
         )
 
-        def build(stat_map: dict[str, dict[str, int]]) -> list[dict[str, Any]]:
-            return self._rollup_channel_stats([dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered])
+        def build(stat_map: dict[str, dict[str, int]], *, isolate_other_owners: bool = False) -> list[dict[str, Any]]:
+            rolled = self._rollup_channel_stats([dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered])
+            if not isolate_other_owners:
+                return rolled
+            by_id = {str(it["id"]): it for it in rolled}
+            other_rolled: dict[str, int] = {}
+            for cid, _ in ordered:
+                admin_tot = int(admin_stats.get(cid, zeros).get("total", 0))
+                own_tot = int(stat_map.get(cid, zeros).get("total", 0))
+                other_rolled[cid] = max(0, admin_tot - own_tot)
+            for it in rolled:
+                cid = str(it["id"])
+                direct_other = other_rolled.get(cid, 0)
+                if direct_other <= 0:
+                    continue
+                seen = {cid}
+                pid = str(it.get("parent_id") or "")
+                while pid and pid in by_id and pid not in seen:
+                    seen.add(pid)
+                    other_rolled[pid] = other_rolled.get(pid, 0) + direct_other
+                    pid = str(by_id[pid].get("parent_id") or "")
+            return [
+                it
+                for it in rolled
+                if str(it["id"]) == "default"
+                or int(it.get("total") or 0) > 0
+                or other_rolled.get(str(it["id"]), 0) == 0
+            ]
 
         return {
             "unread": {o: unread_by_owner.get(o, 0) for o in wanted},
             "admin_unread": sum(unread_by_owner.values()),
-            "channels": {o: build(st) for o, st in owner_stats.items()},
+            "channels": {o: build(st, isolate_other_owners=True) for o, st in owner_stats.items()},
             "admin_channels": build(admin_stats),
         }
 

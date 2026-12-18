@@ -1226,16 +1226,18 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(raw3.decode("utf-8"))["url"], up1["url"])
 
-        # 6. GET / HEAD /media/<file> works with ETag 304 and rejects path traversal
-        st, hdrs, fetched = self._raw_req("GET", up1["url"])
+        # 6. GET / HEAD /media/<file> enforces auth when password/users are enabled, supports ETag 304, and rejects path traversal
+        st_anon, _, _ = self._raw_req("GET", up1["url"])
+        self.assertEqual(st_anon, 401)
+        st, hdrs, fetched = self._raw_req("GET", up1["url"], headers={"X-Poster-Key": self.push_key})
         self.assertEqual(st, 200)
         self.assertEqual(hdrs.get("content-type"), "image/png")
         self.assertEqual(fetched, self.png_bytes)
         etag = hdrs.get("etag", "")
         self.assertTrue(etag)
-        st304, _, _ = self._raw_req("GET", up1["url"], headers={"If-None-Match": etag})
+        st304, _, _ = self._raw_req("GET", up1["url"], headers={"X-Poster-Key": self.push_key, "If-None-Match": etag})
         self.assertEqual(st304, 304)
-        st_bad, _, _ = self._raw_req("GET", "/media/../../etc/passwd")
+        st_bad, _, _ = self._raw_req("GET", "/media/../../etc/passwd", headers={"X-Poster-Key": self.push_key})
         self.assertEqual(st_bad, 404)
 
         # 7. Push mixed markdown + inline gallery with layout/caption + HTML referencing /media/<hash>.png
