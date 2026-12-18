@@ -700,7 +700,7 @@ class PosterService:
     # ---------- Channels ----------
     @staticmethod
     def _rollup_channel_stats(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach direct_unread/direct_total/direct_live_cards and roll up sub-channel counts up to all ancestors (up to 3 levels)."""
+        """Attach direct_unread/direct_active_unread/direct_total/direct_live_cards and roll up sub-channel counts up to all ancestors (up to 3 levels)."""
         by_id: dict[str, dict[str, Any]] = {}
         out: list[dict[str, Any]] = []
         for raw in items:
@@ -708,12 +708,15 @@ class PosterService:
             item.setdefault("parent_id", "")
             item.setdefault("icon_locked", 0)
             u = int(item.get("unread") or 0)
+            au = int(item.get("active_unread") or 0)
             t = int(item.get("total") or 0)
             lc = int(item.get("live_cards") or 0)
             item["direct_unread"] = u
+            item["direct_active_unread"] = au
             item["direct_total"] = t
             item["direct_live_cards"] = lc
             item["unread"] = u
+            item["active_unread"] = au
             item["total"] = t
             item["live_cards"] = lc
             out.append(item)
@@ -725,6 +728,7 @@ class PosterService:
                 seen.add(pid)
                 ancestor = by_id[pid]
                 ancestor["unread"] += item["direct_unread"]
+                ancestor["active_unread"] += item["direct_active_unread"]
                 ancestor["total"] += item["direct_total"]
                 ancestor["live_cards"] += item["direct_live_cards"]
                 pid = str(ancestor.get("parent_id") or "")
@@ -1004,6 +1008,7 @@ class PosterService:
                 """
                 SELECT c.*, m.owner_key_id AS _owner,
                     COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                    COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS active_unread,
                     COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
                     COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
                 FROM channels c
@@ -1011,14 +1016,14 @@ class PosterService:
                 GROUP BY c.id, m.owner_key_id
                 ORDER BY c.sort_order ASC, c.created_at ASC
                 """,
-                (now, now, now),
+                (now, now, now, now),
             ).fetchall()
 
         unread_by_owner = {
             int(r["owner"]): int(r["n"]) for r in unread_rows if r["owner"] is not None
         }
         wanted = {int(o) for o in owner_ids}
-        zeros: dict[str, int] = {"unread": 0, "total": 0, "live_cards": 0}
+        zeros: dict[str, int] = {"unread": 0, "active_unread": 0, "total": 0, "live_cards": 0}
         channel_base: dict[str, dict[str, Any]] = {}
         owner_stats: dict[int, dict[str, dict[str, int]]] = {o: {} for o in wanted}
         admin_stats: dict[str, dict[str, int]] = {}
@@ -1026,7 +1031,7 @@ class PosterService:
             base = dict(r)
             cid = str(base["id"])
             owner_raw = base.pop("_owner", None)
-            stats = {k: int(base.pop(k, 0) or 0) for k in ("unread", "total", "live_cards")}
+            stats = {k: int(base.pop(k, 0) or 0) for k in ("unread", "active_unread", "total", "live_cards")}
             channel_base.setdefault(cid, base)
             agg_admin = admin_stats.setdefault(cid, dict(zeros))
             for k, v in stats.items():
@@ -1107,6 +1112,7 @@ class PosterService:
                     SELECT
                         c.*,
                         COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                        COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS active_unread,
                         COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
                         COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
                     FROM channels c
@@ -1114,7 +1120,7 @@ class PosterService:
                     GROUP BY c.id
                     ORDER BY c.sort_order ASC, c.created_at ASC
                     """,
-                    [now, now, now],
+                    [now, now, now, now],
                 ).fetchall()
                 return self._rollup_channel_stats([dict(r) for r in rows])
 
@@ -1123,6 +1129,7 @@ class PosterService:
                 SELECT
                     c.*,
                     COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
+                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS active_unread,
                     COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
                     COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards,
                     COALESCE(SUM(CASE WHEN m.owner_key_id != ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS _other_total
@@ -1131,7 +1138,7 @@ class PosterService:
                 GROUP BY c.id
                 ORDER BY c.sort_order ASC, c.created_at ASC
                 """,
-                [owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now],
+                [owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now],
             ).fetchall()
             raw_items = [dict(r) for r in rows]
             rolled = self._rollup_channel_stats(raw_items)

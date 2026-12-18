@@ -532,6 +532,39 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertEqual(chs_shared["shared"]["name"], "shared")
         self.assertEqual(chs_shared["shared"]["icon"], "📌")
 
+    def test_active_unread_excludes_passive_and_rolls_up(self):
+        self.svc.push({"channel": "alerts/prod", "title": "线上告警", "level": "active"})
+        self.svc.push({"channel": "alerts/prod", "title": "严重故障", "level": "critical"})
+        self.svc.push({"channel": "alerts/prod", "title": "静默日志", "level": "passive"})
+        self.svc.push({"channel": "alerts/rss", "title": "订阅更新", "level": "passive"})
+        self.svc.push({"channel": "alerts", "title": "紧急通知", "level": "timeSensitive"})
+
+        channels = {c["id"]: c for c in self.svc.list_channels()}
+        # 子频道直属计数：passive 计入 unread，但不计入 active_unread / direct_active_unread
+        self.assertEqual(channels["alerts.prod"]["unread"], 3)
+        self.assertEqual(channels["alerts.prod"]["direct_unread"], 3)
+        self.assertEqual(channels["alerts.prod"]["active_unread"], 2)
+        self.assertEqual(channels["alerts.prod"]["direct_active_unread"], 2)
+
+        self.assertEqual(channels["alerts.rss"]["unread"], 1)
+        self.assertEqual(channels["alerts.rss"]["active_unread"], 0)
+        self.assertEqual(channels["alerts.rss"]["direct_active_unread"], 0)
+
+        # 父频道向上汇总 active_unread，同时保留自身 direct_active_unread
+        self.assertEqual(channels["alerts"]["unread"], 5)
+        self.assertEqual(channels["alerts"]["direct_unread"], 1)
+        self.assertEqual(channels["alerts"]["active_unread"], 3)
+        self.assertEqual(channels["alerts"]["direct_active_unread"], 1)
+
+        # 与 _owner_scoped_snapshot 口径保持一致
+        default_owner = self.svc.default_owner_key_id()
+        snap = self.svc._owner_scoped_snapshot({default_owner})
+        snap_channels = {c["id"]: c for c in snap["channels"][default_owner]}
+        self.assertEqual(snap_channels["alerts.prod"]["direct_active_unread"], 2)
+        self.assertEqual(snap_channels["alerts.rss"]["direct_active_unread"], 0)
+        self.assertEqual(snap_channels["alerts"]["active_unread"], 3)
+        self.assertEqual(snap_channels["alerts"]["direct_active_unread"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
