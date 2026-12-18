@@ -568,6 +568,12 @@ class PosterDB:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_ch_inbox_sort ON messages(channel_id, pinned DESC, updated_at DESC, id DESC)"
             )
+            msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "read_later_at" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN read_later_at REAL NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_read_later ON messages(owner_key_id, read_later_at DESC)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_unread_count ON messages(is_read, kind, expires_at)"
             )
@@ -949,6 +955,8 @@ class PosterDB:
             "privacy": bool(row["privacy"]),
             "pinned": bool(row["pinned"]),
             "starred": bool(row["starred"]),
+            "read_later": bool(float(row["read_later_at"] or 0) > 0) if "read_later_at" in row.keys() else False,
+            "read_later_at": float(row["read_later_at"] or 0) if "read_later_at" in row.keys() else 0.0,
             "is_read": bool(row["is_read"]),
             "revision": row["revision"],
             "expires_at": row["expires_at"],

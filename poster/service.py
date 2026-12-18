@@ -2586,6 +2586,7 @@ class PosterService:
         kind: str = "",
         unread_only: bool = False,
         starred_only: bool = False,
+        read_later_only: bool = False,
         include_hidden: bool = False,
         query: str = "",
         limit: int = 30,
@@ -2602,7 +2603,7 @@ class PosterService:
             where.append("owner_key_id = ?")
             params.append(owner_key_id)
 
-        if not include_hidden and kind != "live_card":
+        if not include_hidden and kind != "live_card" and not read_later_only:
             where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
         if thread:
             clean_thread = _normalize_thread(thread)
@@ -2616,6 +2617,8 @@ class PosterService:
             where.append("is_read = 0")
         if starred_only:
             where.append("starred = 1")
+        if read_later_only:
+            where.append("read_later_at > 0")
         if tag:
             clean_tag = _sanitize_single_line(tag, LIMITS["tag_len"] + 4).lstrip("#").strip()[: LIMITS["tag_len"]]
             if clean_tag:
@@ -2645,7 +2648,7 @@ class PosterService:
             "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
             "CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
             "blocks_json, actions_json, tags_json, icon, image, images_json, url, copy_text, "
-            "auto_copy, tone, level, privacy, pinned, starred, is_read, revision, expires_at, "
+            "auto_copy, tone, level, privacy, pinned, starred, read_later_at, is_read, revision, expires_at, "
             "footer, raw_meta_json, created_at, updated_at"
             if lite
             else "*"
@@ -2657,8 +2660,9 @@ class PosterService:
                 where.append(f"channel_id IN ({ph})")
                 params.extend(subtree_ids)
             where_sql = " AND ".join(where)
+            order_sql = "read_later_at DESC, id DESC" if read_later_only else "pinned DESC, updated_at DESC, id DESC"
             rows = conn.execute(
-                f"SELECT {select_cols} FROM messages WHERE {where_sql} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                f"SELECT {select_cols} FROM messages WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
             if offset == 0 and len(rows) < limit:
@@ -2685,6 +2689,7 @@ class PosterService:
         tag: str = "",
         unread_only: bool = False,
         starred_only: bool = False,
+        read_later_only: bool = False,
         include_hidden: bool = False,
         query: str = "",
         limit: int = 30,
@@ -2707,6 +2712,8 @@ class PosterService:
             where.append("is_read = 0")
         if starred_only:
             where.append("starred = 1")
+        if read_later_only:
+            where.append("read_later_at > 0")
         if tag:
             clean_tag = _sanitize_single_line(tag, LIMITS["tag_len"] + 4).lstrip("#").strip()[: LIMITS["tag_len"]]
             if clean_tag:
@@ -2838,6 +2845,7 @@ class PosterService:
         *,
         owner_key_id: int | None = None,
         origin_device_id: str = "",
+        desired_value: bool | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
         m_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
@@ -2859,6 +2867,10 @@ class PosterService:
                 conn.execute("UPDATE messages SET starred=? WHERE id=?", (0 if row["starred"] else 1, msg_id))
             elif action == "pin":
                 conn.execute("UPDATE messages SET pinned=? WHERE id=?", (0 if row["pinned"] else 1, msg_id))
+            elif action in ("read_later", "read-later"):
+                cur_rl = float(row["read_later_at"] or 0) > 0
+                target_rl = (not cur_rl) if desired_value is None else bool(desired_value)
+                conn.execute("UPDATE messages SET read_later_at=? WHERE id=?", (now if target_rl else 0.0, msg_id))
             else:
                 raise ValueError("未知操作")
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
@@ -3347,9 +3359,9 @@ class PosterService:
         read_burn_ready: set[str] = set()
         read_blocked: set[str] = set()
         with self.db.tx(write=False) as conn:
-            for r in conn.execute("SELECT id, is_read, pinned, starred, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
+            for r in conn.execute("SELECT id, is_read, pinned, starred, read_later_at, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
                 mid = int(r["id"])
-                is_prot = bool(r["pinned"]) or bool(r["starred"])
+                is_prot = bool(r["pinned"]) or bool(r["starred"]) or (float(r["read_later_at"] or 0) > 0)
                 is_unread = not bool(r["is_read"])
                 with self._read_grace_lock:
                     grace_start = self._read_grace.get(mid)

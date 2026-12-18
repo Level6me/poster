@@ -1849,6 +1849,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     kind=str(q.get("kind") or ""),
                     unread_only=str(q.get("unread") or "") in {"1", "true"},
                     starred_only=str(q.get("starred") or "") in {"1", "true"},
+                    read_later_only=str(q.get("read_later") or "") in {"1", "true"},
                     include_hidden=str(q.get("include_hidden") or "") in {"1", "true"},
                     query=str(q.get("q") or ""),
                     limit=limit_val,
@@ -1870,6 +1871,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     tag=str(q.get("tag") or ""),
                     unread_only=str(q.get("unread") or "") in {"1", "true"},
                     starred_only=str(q.get("starred") or "") in {"1", "true"},
+                    read_later_only=str(q.get("read_later") or "") in {"1", "true"},
                     include_hidden=str(q.get("include_hidden") or "") in {"1", "true"},
                     query=str(q.get("q") or ""),
                     limit=limit_val,
@@ -2385,15 +2387,17 @@ class PosterHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 return
-            m_act = re.fullmatch(r"/api/app/messages/([0-9]+)/(read|unread|star|pin)", path)
+            m_act = re.fullmatch(r"/api/app/messages/([0-9]+)/(read|unread|star|pin|read-later|read_later)", path)
             if m_act:
                 if not self._require_mailbox_write(owner, is_admin):
                     return
+                desired_val = body.get("read_later") if isinstance(body, dict) and isinstance(body.get("read_later"), bool) else None
                 res = self.svc.mutate_message(
                     int(m_act.group(1)),
                     m_act.group(2),
                     owner_key_id=owner,
                     origin_device_id=self._origin_device_id(),
+                    desired_value=desired_val,
                 )
                 if not res:
                     self._respond_json(404, {"error": "not_found"})
