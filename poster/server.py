@@ -1516,7 +1516,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-            init_id = latest_seq if latest_seq > 0 else self.svc.hub.next_event_id()
+            init_id = int(latest_seq) if latest_seq > 0 else 0
             init_data = json.dumps(
                 {"unread": self.svc.unread_count(owner_key_id=owner), "resync": resync, "latest_seq": latest_seq},
                 ensure_ascii=False,
@@ -1529,14 +1529,20 @@ class PosterHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
             while True:
                 try:
-                    ev, payload = sub.get(timeout=20.0)
+                    ev, payload = sub.get(timeout=15.0)
                 except queue.Empty:
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
-                event_id = int(payload.get("seq")) if (ev == "sync_delta" and isinstance(payload, dict) and payload.get("seq")) else self.svc.hub.next_event_id()
                 wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                self.wfile.write(f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n".encode("utf-8"))
+                # 仅持久化 sync_delta 事件推进 Last-Event-ID（使用真实 sync_events.seq），
+                # 普通实时广播帧不再写入内存自增的 hub.next_event_id()，彻底杜绝双序号体系串号污染游标。
+                if ev == "sync_delta" and isinstance(payload, dict) and payload.get("seq"):
+                    event_id = int(payload["seq"])
+                    frame = f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n"
+                else:
+                    frame = f"event: {ev}\ndata: {wire}\n\n"
+                self.wfile.write(frame.encode("utf-8"))
                 self.wfile.flush()
                 if ev in ("close", "session_revoked"):
                     break
