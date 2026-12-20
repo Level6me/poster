@@ -2139,7 +2139,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             principal = self._require_user_principal()
             if principal is None:
                 return
-            self._respond_json(200, self.svc.auth.create_bind_ticket(principal.user_id, ttl_seconds=90))
+            self._respond_json(200, self.svc.auth.create_bind_ticket(principal.user_id, ttl_seconds=300))
             return
 
         if path == "/api/app/auth/passkey/register/options":
@@ -2164,6 +2164,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     current_user=current_user,
                     username=str(body.get("username") or ""),
                     display_name=str(body.get("display_name") or ""),
+                    authenticator_attachment=str(body.get("authenticator_attachment") or ""),
                 )
                 self._respond_json(200, opts)
             except (ValueError, WebAuthnError) as exc:
