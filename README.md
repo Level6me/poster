@@ -60,6 +60,24 @@ docker compose up -d --build
 
 默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`（否则容器启动时的 `/data` 可写性检查会直接报错并给出修复命令，避免 SQLite 静默失败）；APNs `.p8` 私钥建议 `chmod 400` 后放入该目录。经反向代理对外服务时，**必须**设置 `POSTER_TRUSTED_PROXIES`（见下表）。
 
+### 使用 `uv` / `uvx` 一行安装与运行（推荐）
+
+支持通过 `uv`（以及 `pipx` / `pip`）直接安装或免安装运行，安装后同时提供 `poster` 与 `poster-server` 两个命令：
+
+```bash
+# 从 PyPI 永久安装为全局命令
+uv tool install poster-server
+poster                    # 启动服务端（默认监听 0.0.0.0:8095，数据存 ./data/poster.db）
+poster --version          # 查看版本号
+poster invite             # 生成一次性 Passkey 邀请码
+
+# 免安装直接运行（类似 npx）
+uvx poster-server
+
+# 或直接从 GitHub 安装最新主分支
+uv tool install git+https://github.com/Level6me/poster
+```
+
 ### 本地 Python 运行
 
 ```bash
