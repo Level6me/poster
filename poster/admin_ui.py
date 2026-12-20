@@ -661,6 +661,18 @@ function enterConsole() {{
   loadPageData(activePage);
 }}
 
+function formatAdminPasskeyError(e, isLogin) {{
+  const name = (e && e.name) ? String(e.name) : '';
+  const msg = (e && e.message) ? String(e.message) : '';
+  if (name === 'InvalidStateError' || /invalid state/i.test(msg)) {{
+    return '当前设备 / 钥匙串已存在此账号的通行密钥，无需重复绑定；如需添加备用密钥请使用硬件安全密钥或另一台设备。';
+  }}
+  if (name === 'NotAllowedError') {{
+    return isLogin ? '已取消登录或认证超时' : '已取消通行密钥创建或操作超时';
+  }}
+  return msg || (isLogin ? '认证已取消' : '注册已取消');
+}}
+
 async function runAdminPasskeyLogin(isAuto) {{
   if (!window.PublicKeyCredential) {{
     if (!isAuto) setAuthErr('当前浏览器不支持通行密钥');
@@ -697,7 +709,7 @@ async function runAdminPasskeyLogin(isAuto) {{
     enterConsole();
     showToast('已通过通行密钥登录', {{type: 'success'}});
   }} catch (e) {{
-    if (!isAuto) setAuthErr(e.message || '认证已取消');
+    if (!isAuto) setAuthErr(formatAdminPasskeyError(e, true));
   }} finally {{
     $('btn-pk-login').disabled = false;
   }}
@@ -746,7 +758,7 @@ $('btn-pk-reg').onclick = async () => {{
     enterConsole();
     showToast('管理员通行密钥已创建', {{type: 'success'}});
   }} catch (e) {{
-    setAuthErr(e.message || '注册已取消');
+    setAuthErr(formatAdminPasskeyError(e, false));
   }} finally {{
     $('btn-pk-reg').disabled = false;
   }}

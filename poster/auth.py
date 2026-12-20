@@ -766,6 +766,7 @@ class AuthManager:
         current_user: dict[str, Any] | None = None,
         username: str = "",
         display_name: str = "",
+        authenticator_attachment: str = "",
     ) -> dict[str, Any]:
         exclude_ids: list[dict[str, Any]] = []
         meta: dict[str, Any] = {"rp_id": rp_id}
@@ -842,6 +843,15 @@ class AuthManager:
                 meta["display_name"] = dname
                 meta["webauthn_user_handle"] = webauthn_uid
 
+        auth_selection: dict[str, Any] = {
+            "residentKey": "required",
+            "requireResidentKey": True,
+            "userVerification": "required",
+        }
+        att = str(authenticator_attachment or "").strip().lower()
+        if att in ("platform", "cross-platform"):
+            auth_selection["authenticatorAttachment"] = att
+
         challenge_id, challenge = self._create_challenge("passkey_register", user_id, meta)
         return {
             "challenge_id": challenge_id,
@@ -860,11 +870,7 @@ class AuthManager:
                 "timeout": CHALLENGE_TTL_SECONDS * 1000,
                 "attestation": "none",
                 "excludeCredentials": exclude_ids,
-                "authenticatorSelection": {
-                    "residentKey": "required",
-                    "requireResidentKey": True,
-                    "userVerification": "required",
-                },
+                "authenticatorSelection": auth_selection,
             },
         }
 

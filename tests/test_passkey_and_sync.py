@@ -496,17 +496,29 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(st_tk, 200, tk_res)
         self.assertTrue(tk_res["ticket"].startswith("pbt_"))
 
-        # /auth/passkey?mode=add&ticket=... renders add-passkey ceremony page
+        # /auth/passkey?mode=add&ticket=... renders add-passkey ceremony page with cross-platform fallback & InvalidStateError guidance
         st_pg, pg = self._req("GET", f"/auth/passkey?mode=add&ticket={tk_res['ticket']}")
         self.assertEqual(st_pg, 200)
         self.assertIn("bindTicket", pg["_raw"])
+        self.assertIn("btn-reg-cross", pg["_raw"])
+        self.assertIn("InvalidStateError", pg["_raw"])
+
+        # cross-platform attachment option propagates into authenticatorSelection (and invalid value is ignored)
+        st_opt_bad, opt_bad = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"bind_ticket": tk_res["ticket"], "authenticator_attachment": "invalid"},
+        )
+        self.assertEqual(st_opt_bad, 200, opt_bad)
+        self.assertNotIn("authenticatorAttachment", opt_bad["publicKey"]["authenticatorSelection"])
 
         st_opt, opt2 = self._req(
             "POST",
             "/api/app/auth/passkey/register/options",
-            {"bind_ticket": tk_res["ticket"]},
+            {"bind_ticket": tk_res["ticket"], "authenticator_attachment": "cross-platform"},
         )
         self.assertEqual(st_opt, 200, opt2)
+        self.assertEqual(opt2["publicKey"]["authenticatorSelection"].get("authenticatorAttachment"), "cross-platform")
         _, cose2 = _make_es256_keypair()
         cred2 = _build_registration_credential(
             rp_id="poster.example.com",

@@ -503,10 +503,12 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
 .pk-logo{{width:52px;height:52px;border-radius:16px;background:var(--accent-bg);color:var(--accent);display:flex;align-items:center;justify-content:center;margin:0 auto 14px}}
 .pk-title{{margin:0 0 18px;font-size:21px;font-weight:700;text-align:center;letter-spacing:-0.02em}}
 .pk-btn{{width:100%;justify-content:center;padding:12px 16px;font-size:15px;border-radius:12px;margin-top:6px}}
+.pk-btn.sec{{margin-top:10px;background:var(--surface-2,rgba(120,120,128,.12));color:var(--text-primary,inherit);border:1px solid var(--border)}}
+.pk-hint{{margin:0 0 14px;padding:10px 12px;border-radius:12px;background:var(--surface-2,rgba(120,120,128,.08));color:var(--text-sec);font-size:12.5px;line-height:1.5}}
 .pk-link-row{{display:flex;justify-content:center;align-items:center;gap:14px;flex-wrap:wrap;margin-top:14px}}
 .pk-link{{background:none;border:none;color:var(--accent);font-size:13.5px;font-weight:500;cursor:pointer;padding:4px 6px}}
 .pk-link.sec{{color:var(--text-sec)}}
-.pk-msg{{margin-top:12px;font-size:13px;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
+.pk-msg{{margin-top:12px;font-size:13px;line-height:1.5;text-align:center;color:var(--text-sec);min-height:18px;word-break:break-word}}
 .pk-msg.err{{color:var(--danger)}}
 .hidden{{display:none!important}}
 </style>
@@ -523,10 +525,12 @@ body{{min-height:100dvh;display:flex;align-items:center;justify-content:center;p
     </div>
   </div>
   <div id="pane-reg" class="hidden">
+    <div id="add-hint" class="pk-hint hidden">Apple 通行密钥已随 iCloud 钥匙串自动跨设备同步；如需添加备用密钥，可使用硬件安全密钥、其他密码管理器或另一台设备绑定。</div>
     <div id="field-invite" class="form-group"><label class="form-label">邀请码</label><input id="inp-invite" class="form-control mono" placeholder="pinv_..." autocomplete="off"></div>
     <div id="field-user" class="form-group"><label class="form-label" id="lbl-user">用户名</label><input id="inp-user" class="form-control" placeholder="例如：alice" autocomplete="username"></div>
-    <div class="form-group"><label class="form-label">密钥名称</label><input id="inp-name" class="form-control" placeholder="可选，例如：iCloud 钥匙串" autocomplete="off"></div>
+    <div class="form-group"><label class="form-label">密钥名称</label><input id="inp-name" class="form-control" placeholder="可选，例如：YubiKey / 备用手机" autocomplete="off"></div>
     <button id="btn-reg" class="pill-btn accent pk-btn" type="button">创建通行密钥并登录</button>
+    <button id="btn-reg-cross" class="pill-btn pk-btn sec hidden" type="button">使用安全密钥 / 另一台设备绑定</button>
     <div id="reg-links" class="pk-link-row">
       <button id="btn-toggle-invite" class="pk-link sec hidden" type="button">使用邀请码 / 恢复码</button>
       <button id="btn-back-login" class="pk-link hidden" type="button">返回通行密钥登录</button>
@@ -583,6 +587,9 @@ function setTab(mode) {{
   $('btn-go-open-reg').classList.toggle('hidden', !CFG.allowPublicRegistration || isBootstrap);
   $('btn-go-invite-reg').textContent = CFG.allowPublicRegistration ? '邀请码 / 恢复码' : '使用邀请码注册';
 
+  $('add-hint').classList.toggle('hidden', !isAdd);
+  $('btn-reg-cross').classList.toggle('hidden', !isAdd);
+  $('inp-name').placeholder = isAdd ? '可选，例如：YubiKey / 备用手机' : '可选，例如：iCloud 钥匙串';
   $('field-invite').classList.toggle('hidden', !needInviteField);
   $('field-user').classList.toggle('hidden', isAdd);
   $('lbl-user').textContent = isBootstrap ? '管理员用户名' : '用户名';
@@ -630,6 +637,27 @@ async function postJson(url, body) {{
   return data;
 }}
 
+function formatPasskeyError(e, isAdd, isLogin) {{
+  const name = (e && e.name) ? String(e.name) : '';
+  const msg = (e && e.message) ? String(e.message) : '';
+  if (name === 'InvalidStateError' || /invalid state/i.test(msg)) {{
+    if (isAdd) {{
+      return '当前设备 / iCloud 钥匙串已绑定过此账号的通行密钥（同一 iCloud 账号会自动同步，无需重复绑定）。如需添加备用密钥，请点击上方「使用安全密钥 / 另一台设备绑定」或选择其他密码管理器。';
+    }}
+    return '当前设备已存在该账号的通行密钥，请直接返回使用通行密钥登录。';
+  }}
+  if (name === 'NotAllowedError') {{
+    return isLogin ? '已取消登录或认证超时' : '已取消通行密钥创建或操作超时';
+  }}
+  if (name === 'SecurityError') {{
+    return '当前访问地址不支持通行密钥，请确认使用 HTTPS 域名访问';
+  }}
+  if (name === 'AbortError') {{
+    return '通行密钥操作已中断，请重试';
+  }}
+  return msg || (isLogin ? '认证已取消' : '注册已取消');
+}}
+
 async function runPasskeyLogin(isAuto) {{
   if (!window.PublicKeyCredential) {{
     if (!isAuto) setStatus('当前环境不支持通行密钥', true);
@@ -667,7 +695,7 @@ async function runPasskeyLogin(isAuto) {{
     if (isAuto) {{
       setStatus('');
     }} else {{
-      setStatus(e.message || '认证已取消', true);
+      setStatus(formatPasskeyError(e, false, true), true);
     }}
   }} finally {{
     $('btn-login').disabled = false;
@@ -679,21 +707,23 @@ if (currentMode === 'login' && CFG.hasUsers && !autoLoginTried) {{
   setTimeout(() => runPasskeyLogin(true), 120);
 }}
 
-$('btn-reg').onclick = async () => {{
+async function runPasskeyRegister(attachment) {{
   if (!window.PublicKeyCredential) return setStatus('当前环境不支持通行密钥', true);
   const isAdd = CFG.mode === 'add' && !!CFG.bindTicket;
   const canDirectReg = !CFG.hasUsers || !!CFG.allowPublicRegistration;
   const invite = $('inp-invite').value.trim();
   const username = $('inp-user').value.trim();
-  const passkeyName = $('inp-name').value.trim() || CFG.deviceName || 'iCloud 钥匙串';
+  const fallbackName = attachment === 'cross-platform' ? '备用安全密钥' : (CFG.deviceName || 'iCloud 钥匙串');
+  const passkeyName = $('inp-name').value.trim() || fallbackName;
   if (!isAdd && !canDirectReg && !invite) return setStatus('请输入邀请码', true);
   if (!isAdd && !invite && !username) return setStatus('请输入用户名', true);
   $('btn-reg').disabled = true;
-  setStatus('正在创建通行密钥…');
+  $('btn-reg-cross').disabled = true;
+  setStatus(attachment === 'cross-platform' ? '请连接安全密钥或使用另一台设备扫码…' : '正在创建通行密钥…');
   try {{
     const optBody = isAdd
-      ? {{ bind_ticket: CFG.bindTicket }}
-      : {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}) }};
+      ? {{ bind_ticket: CFG.bindTicket, ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }}
+      : {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}), ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }};
     const opt = await postJson('/api/app/auth/passkey/register/options', optBody);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);
@@ -721,11 +751,14 @@ $('btn-reg').onclick = async () => {{
     }});
     finishRedirect(res);
   }} catch (e) {{
-    setStatus(e.message || '注册已取消', true);
+    setStatus(formatPasskeyError(e, isAdd, false), true);
   }} finally {{
     $('btn-reg').disabled = false;
+    $('btn-reg-cross').disabled = false;
   }}
-}};
+}}
+$('btn-reg').onclick = () => runPasskeyRegister('');
+$('btn-reg-cross').onclick = () => runPasskeyRegister('cross-platform');
 </script>
 </body>
 </html>"""
