@@ -4,13 +4,15 @@ from __future__ import annotations
 import argparse
 import sys
 
+from . import __version__
 from .db import PosterDB
 from .server import run_server
 from .service import PosterService
 
 
 def _run_cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="python -m poster", description="Poster 服务端与通行密钥管理工具")
+    parser = argparse.ArgumentParser(prog="poster", description="Poster 服务端与通行密钥管理工具")
+    parser.add_argument("-V", "--version", action="version", version=f"poster-server {__version__}")
     sub = parser.add_subparsers(dest="cmd")
 
     p_inv = sub.add_parser("invite", help="生成一次性 Passkey 注册/初始化邀请码")
@@ -52,7 +54,12 @@ def _run_cli(argv: list[str]) -> int:
     return 1
 
 
-if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("invite", "recover", "-h", "--help"):
-        raise SystemExit(_run_cli(sys.argv[1:]))
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if args and args[0] in ("invite", "recover", "-h", "--help", "-V", "--version"):
+        raise SystemExit(_run_cli(args))
     run_server()
+
+
+if __name__ == "__main__":
+    main()
