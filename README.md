@@ -1,5 +1,6 @@
 # Poster Server — 自托管富文本与实时卡片推送服务端
 
+[![PyPI](https://img.shields.io/pypi/v/poster-server.svg)](https://pypi.org/project/poster-server/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 **Poster 开源服务端引擎**（采用 [Apache License 2.0](LICENSE) 协议开源），旨在全面突破传统推送工具的 4KB 字符与纯文本限制，提供 `poster.push.v1` 结构化协议、原生 APNs / SSE / Web Push 实时触达，以及极简 `/p/<key>/...` URL 推送体验。
@@ -28,7 +29,30 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 ## 快速启动
 
-### 一键部署 / 更新 / 卸载脚本（推荐）
+### 使用 `uv` / `uvx` 一行安装与运行（推荐）
+
+已发布至 PyPI（[`poster-server`](https://pypi.org/project/poster-server/)），支持通过 `uv` / `uvx`（以及 `pipx` / `pip`）自动管理隔离环境与 Python 3.11+ 版本，安装后同时提供 `poster` 与 `poster-server` 两个命令：
+
+```bash
+# 从 PyPI 永久安装为全局命令（推荐）
+uv tool install poster-server
+poster                    # 启动服务端（默认监听 0.0.0.0:8095，数据存 ./data/poster.db）
+poster --version          # 查看当前版本
+poster invite             # 生成一次性 Passkey 邀请码
+
+# 升级到最新版本
+uv tool upgrade poster-server
+
+# 免安装直接运行（类似 npx）
+uvx poster-server
+
+# 或直接从 GitHub 安装最新主分支
+uv tool install git+https://github.com/Level6me/poster
+```
+
+> 如需指定监听端口、数据路径或管理密码，直接传入环境变量即可（例如 `POSTER_PORT=8095 POSTER_DB_PATH=./data/poster.db POSTER_ADMIN_PASSWORD=your_password poster`）。
+
+### 一键部署 / 更新 / 卸载脚本（服务器常驻托管）
 
 基于 [deploy.sh](deploy.sh) 的全流程脚本，安装时可交互选择（或通过 `--mode` 指定）4 种部署方式：**Docker Compose（`docker`）**、**Python venv + systemd（`systemd`）**、**uv + systemd（`uv`，自动管理 Python 3.13）**、**PM2 进程托管（`pm2`）**；自动处理 `.env` 初始化与随机密码生成、更新前 SQLite 热备、健康探针与全局快捷命令 `poster`：
 
@@ -60,25 +84,7 @@ docker compose up -d --build
 
 默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`（否则容器启动时的 `/data` 可写性检查会直接报错并给出修复命令，避免 SQLite 静默失败）；APNs `.p8` 私钥建议 `chmod 400` 后放入该目录。经反向代理对外服务时，**必须**设置 `POSTER_TRUSTED_PROXIES`（见下表）。
 
-### 使用 `uv` / `uvx` 一行安装与运行（推荐）
-
-支持通过 `uv`（以及 `pipx` / `pip`）直接安装或免安装运行，安装后同时提供 `poster` 与 `poster-server` 两个命令：
-
-```bash
-# 从 PyPI 永久安装为全局命令
-uv tool install poster-server
-poster                    # 启动服务端（默认监听 0.0.0.0:8095，数据存 ./data/poster.db）
-poster --version          # 查看版本号
-poster invite             # 生成一次性 Passkey 邀请码
-
-# 免安装直接运行（类似 npx）
-uvx poster-server
-
-# 或直接从 GitHub 安装最新主分支
-uv tool install git+https://github.com/Level6me/poster
-```
-
-### 本地 Python 运行
+### 本地源码运行
 
 ```bash
 pip install -r requirements.txt
