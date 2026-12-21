@@ -304,6 +304,7 @@ class PosterDB:
                     parent_id TEXT NOT NULL DEFAULT '',
                     icon_locked INTEGER NOT NULL DEFAULT 0,
                     inbox_locked INTEGER NOT NULL DEFAULT 0,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 )
                 """
@@ -317,6 +318,12 @@ class PosterDB:
                 conn.execute("ALTER TABLE channels ADD COLUMN icon_locked INTEGER NOT NULL DEFAULT 0")
             if "inbox_locked" not in ch_cols:
                 conn.execute("ALTER TABLE channels ADD COLUMN inbox_locked INTEGER NOT NULL DEFAULT 0")
+            ch_owner_added = "owner_key_id" not in ch_cols
+            if ch_owner_added:
+                conn.execute("ALTER TABLE channels ADD COLUMN owner_key_id INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_channels_owner ON channels(owner_key_id)"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS push_keys (
@@ -623,6 +630,73 @@ class PosterDB:
                 "UPDATE OR IGNORE live_activity_tokens SET owner_key_id=? WHERE owner_key_id=0",
                 (owner_id,),
             )
+            # 一次性迁移旧库频道归属：default 保持全局 owner_key_id=0，其余旧频道按已有消息归属
+            # 或回填到默认主信箱（消除空频道如历史遗留频道泄露给新注册用户的问题）。
+            if ch_owner_added:
+                legacy_chs = conn.execute(
+                    "SELECT id FROM channels WHERE id != 'default' AND owner_key_id=0"
+                ).fetchall()
+                for ch_row in legacy_chs:
+                    cid = str(ch_row["id"])
+                    top_owner = conn.execute(
+                        "SELECT owner_key_id, COUNT(*) AS cnt FROM messages "
+                        "WHERE channel_id=? AND owner_key_id>0 "
+                        "GROUP BY owner_key_id ORDER BY cnt DESC, owner_key_id ASC LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    target_owner = int(top_owner["owner_key_id"]) if top_owner else owner_id
+                    if target_owner > 0:
+                        conn.execute(
+                            "UPDATE channels SET owner_key_id=? WHERE id=?",
+                            (target_owner, cid),
+                        )
+
+            # 媒体文件归属表：支持多用户上传同一内容哈希并严格校验 /media/<hash>.<ext> 读取权限。
+            media_tbl_exists = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_owners'"
+                ).fetchone()
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS media_owners (
+                    filename TEXT NOT NULL,
+                    owner_key_id INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (filename, owner_key_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_media_owners_owner ON media_owners(owner_key_id)"
+            )
+            if not media_tbl_exists:
+                media_re = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpg|webp|gif))")
+                now_ts = time.time()
+                for mrow in conn.execute(
+                    "SELECT owner_key_id, icon, image, images_json, blocks_json, body FROM messages WHERE owner_key_id > 0"
+                ).fetchall():
+                    m_owner = int(mrow["owner_key_id"] or 0)
+                    if m_owner <= 0:
+                        continue
+                    blob = "\n".join(
+                        str(mrow[k] or "")
+                        for k in ("icon", "image", "images_json", "blocks_json", "body")
+                    )
+                    for fname in set(media_re.findall(blob)):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+                            (fname, m_owner, now_ts),
+                        )
+                for crow in conn.execute(
+                    "SELECT owner_key_id, icon FROM channels WHERE owner_key_id > 0 AND icon LIKE '/media/%'"
+                ).fetchall():
+                    c_owner = int(crow["owner_key_id"] or 0)
+                    for fname in set(media_re.findall(str(crow["icon"] or ""))):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+                            (fname, c_owner, now_ts),
+                        )
             # 会话撤销表与 epoch：logout 只需撤销当前 jti，不必轮换全局 session_secret。
             conn.execute(
                 """

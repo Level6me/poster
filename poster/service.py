@@ -952,17 +952,30 @@ class PosterService:
         self._invalidate_keys_cache()
         return row
 
-    def delete_push_key(self, key_id: int) -> bool:
+    def delete_push_key(self, key_id: int, *, user_id: int | None = None) -> bool:
+        key_owner_uid = 0
         with self.db.tx(write=True) as conn:
-            if conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0] <= 1:
-                raise ValueError("至少需要保留一个推送密钥")
-            if not conn.execute("SELECT 1 FROM push_keys WHERE id=?", (key_id,)).fetchone():
+            row = conn.execute("SELECT id, user_id FROM push_keys WHERE id=?", (key_id,)).fetchone()
+            if not row:
                 return False
-            default_id = int(
-                conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()[0]
-            )
-            if int(key_id) == default_id:
-                raise ValueError("不能删除默认推送密钥")
+            key_owner_uid = int(row["user_id"] or 0)
+            if user_id is not None:
+                if key_owner_uid != int(user_id):
+                    raise PermissionError("无权删除他人密钥")
+                user_primary = conn.execute(
+                    "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC LIMIT 1",
+                    (int(user_id),),
+                ).fetchone()
+                if user_primary and int(key_id) == int(user_primary["id"]):
+                    raise ValueError("不能删除默认推送密钥")
+            else:
+                if conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0] <= 1:
+                    raise ValueError("至少需要保留一个推送密钥")
+                default_id = int(
+                    conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()[0]
+                )
+                if int(key_id) == default_id:
+                    raise ValueError("不能删除默认推送密钥")
             # 删除信箱前先清理其全部数据，避免孤儿消息，以及默认 key 改指后历史泄露。
             msg_ids = [
                 int(r[0])
@@ -971,8 +984,9 @@ class PosterService:
             conn.execute("DELETE FROM messages WHERE owner_key_id=?", (key_id,))
             for mid in msg_ids:
                 conn.execute("DELETE FROM messages_fts WHERE rowid=?", (mid,))
-            for table in ("card_history", "devices", "live_activity_tokens"):
+            for table in ("card_history", "devices", "live_activity_tokens", "media_owners"):
                 conn.execute(f"DELETE FROM {table} WHERE owner_key_id=?", (key_id,))
+            conn.execute("DELETE FROM channels WHERE owner_key_id=? AND id != 'default'", (key_id,))
             for sr in conn.execute("SELECT id, payload_json FROM scheduled_pushes").fetchall():
                 try:
                     obj = json.loads(str(sr["payload_json"] or "{}"))
@@ -983,7 +997,69 @@ class PosterService:
                     continue
             conn.execute("DELETE FROM push_keys WHERE id=?", (key_id,))
         self._invalidate_keys_cache()
+        if key_owner_uid > 0:
+            self.auth.invalidate_user_cache(key_owner_uid)
         return True
+
+    _MEDIA_URL_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpg|webp|gif))")
+
+    def record_media_owner(self, filename: str, owner_key_id: int | None) -> None:
+        if not filename or owner_key_id is None or int(owner_key_id) <= 0:
+            return
+        with self.db.tx(write=True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+                (str(filename), int(owner_key_id), time.time()),
+            )
+
+    def _record_message_media_owners_tx(self, conn, msg: dict[str, Any], owner_key_id: int) -> None:
+        if owner_key_id <= 0:
+            return
+        parts = [
+            str(msg.get("icon") or ""),
+            str(msg.get("image") or ""),
+            str(msg.get("body") or ""),
+            json.dumps(msg.get("images") or [], ensure_ascii=False),
+            json.dumps(msg.get("blocks") or [], ensure_ascii=False),
+        ]
+        fnames = set(self._MEDIA_URL_RE.findall("\n".join(parts)))
+        if not fnames:
+            return
+        now = time.time()
+        for fname in fnames:
+            conn.execute(
+                "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+                (fname, int(owner_key_id), now),
+            )
+
+    def can_access_media(
+        self,
+        filename: str,
+        owner_key_id: int | None,
+        *,
+        is_legacy_admin: bool = False,
+    ) -> bool:
+        if is_legacy_admin:
+            return True
+        with self.db.tx(write=False) as conn:
+            owners = [
+                int(r[0])
+                for r in conn.execute(
+                    "SELECT owner_key_id FROM media_owners WHERE filename=?",
+                    (str(filename),),
+                ).fetchall()
+            ]
+            if not owners:
+                # 无归属记录的历史/静态文件：只要调用方已通过认证即可访问。
+                return True
+            if owner_key_id is not None and int(owner_key_id) in owners:
+                return True
+            # 若作为公共全局频道（owner_key_id=0）图标引用，允许所有已登录用户读取。
+            ch_row = conn.execute(
+                "SELECT 1 FROM channels WHERE owner_key_id=0 AND icon=? LIMIT 1",
+                (f"/media/{filename}",),
+            ).fetchone()
+            return ch_row is not None
 
     # ---------- Channels ----------
     @staticmethod
@@ -1245,10 +1321,11 @@ class PosterService:
         init_icon = norm_icon or "📌"
         init_color = norm_color or (str(parent_row["color"]) if parent_row and parent_row.get("color") in VALID_TONES else "accent")
         init_show_in_inbox = 1 if (default_show_in_inbox or channel_id == "default") else 0
+        init_owner = 0 if channel_id == "default" else int(owner_key_id or 0)
         conn.execute(
-            "INSERT OR IGNORE INTO channels(id, name, icon, color, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,0,?)",
-            (channel_id, name, init_icon, init_color, init_show_in_inbox, 50, clean_parent, 0, now),
+            "INSERT OR IGNORE INTO channels(id, name, icon, color, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, owner_key_id, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,0,?,?)",
+            (channel_id, name, init_icon, init_color, init_show_in_inbox, 50, clean_parent, 0, init_owner, now),
         )
         rec = dict(conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone())
         if default_show_in_inbox and rec.get("parent_id"):
@@ -1337,7 +1414,12 @@ class PosterService:
             ),
         )
 
-        def build(stat_map: dict[str, dict[str, int]], *, isolate_other_owners: bool = False) -> list[dict[str, Any]]:
+        def build(
+            stat_map: dict[str, dict[str, int]],
+            *,
+            isolate_other_owners: bool = False,
+            target_owner: int | None = None,
+        ) -> list[dict[str, Any]]:
             rolled = self._rollup_channel_stats([dict(base, **stat_map.get(cid, zeros)) for cid, base in ordered])
             if not isolate_other_owners:
                 return rolled
@@ -1363,13 +1445,14 @@ class PosterService:
                 for it in rolled
                 if str(it["id"]) == "default"
                 or int(it.get("total") or 0) > 0
-                or other_rolled.get(str(it["id"]), 0) == 0
+                or (target_owner is not None and int(it.get("owner_key_id") or 0) == int(target_owner))
+                or (int(it.get("owner_key_id") or 0) == 0 and other_rolled.get(str(it["id"]), 0) == 0)
             ]
 
         return {
             "unread": {o: unread_by_owner.get(o, 0) for o in wanted},
             "admin_unread": sum(unread_by_owner.values()),
-            "channels": {o: build(st, isolate_other_owners=True) for o, st in owner_stats.items()},
+            "channels": {o: build(st, isolate_other_owners=True, target_owner=o) for o, st in owner_stats.items()},
             "admin_channels": build(admin_stats),
         }
 
@@ -1468,10 +1551,16 @@ class PosterService:
                 for it in rolled
                 if str(it["id"]) == "default"
                 or int(it.get("total") or 0) > 0
-                or other_rolled.get(str(it["id"]), 0) == 0
+                or int(it.get("owner_key_id") or 0) == int(owner_key_id)
+                or (int(it.get("owner_key_id") or 0) == 0 and other_rolled.get(str(it["id"]), 0) == 0)
             ]
 
-    def upsert_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def upsert_channel(
+        self,
+        payload: dict[str, Any],
+        *,
+        owner_key_id: int | None = None,
+    ) -> dict[str, Any]:
         raw_id = str(payload.get("id") or payload.get("name") or "").strip()
         cid = _SAFE_SLUG_RE.sub("-", raw_id).strip("-").lower()[:48]
         if not cid:
@@ -1512,9 +1601,17 @@ class PosterService:
         now = time.time()
         with self.db.tx(write=True) as conn:
             existing_ch = conn.execute(
-                "SELECT show_in_inbox, parent_id, icon, icon_locked, inbox_locked FROM channels WHERE id=?",
+                "SELECT show_in_inbox, parent_id, icon, icon_locked, inbox_locked, owner_key_id FROM channels WHERE id=?",
                 (cid,),
             ).fetchone()
+            if cid == "default":
+                resolved_owner = 0
+            elif existing_ch is not None and int(existing_ch["owner_key_id"] or 0) > 0:
+                resolved_owner = int(existing_ch["owner_key_id"])
+            elif owner_key_id is not None and int(owner_key_id) > 0:
+                resolved_owner = int(owner_key_id)
+            else:
+                resolved_owner = 0
             if "show_in_inbox" in payload:
                 inbox_locked = 1
             elif existing_ch is not None:
@@ -1555,65 +1652,157 @@ class PosterService:
                 icon_locked = 0
 
             conn.execute(
-                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO channels(id, name, icon, color, quiet_start, quiet_end, retention_days, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, owner_key_id, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET name=excluded.name, icon=excluded.icon, color=excluded.color, "
                 "quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, retention_days=excluded.retention_days, "
                 "show_in_inbox=excluded.show_in_inbox, sort_order=excluded.sort_order, parent_id=excluded.parent_id, "
-                "icon_locked=excluded.icon_locked, inbox_locked=excluded.inbox_locked",
-                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, now),
+                "icon_locked=excluded.icon_locked, inbox_locked=excluded.inbox_locked, owner_key_id=excluded.owner_key_id",
+                (cid, name, icon, color, q_start, q_end, retention, show_in_inbox, sort_order, parent_id, icon_locked, inbox_locked, resolved_owner, now),
             )
+            if resolved_owner > 0 and icon.startswith("/media/"):
+                for fname in set(self._MEDIA_URL_RE.findall(icon)):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+                        (fname, resolved_owner, now),
+                    )
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
         if retention > 0:
             self._wake_bg()
-        self._publish_owner_scoped("channel_update", {"channel": row})
-        self._emit_sync_event(
-            owner_key_id=0,
-            entity_type="channel",
-            entity_id=cid,
-            op="upsert",
-            payload={"channel": row},
-        )
-        return row
-
-    def delete_channel(self, channel_id: str) -> bool:
-        if channel_id == "default":
-            raise ValueError("不能删除默认综合频道")
-        with self.db.tx(write=True) as conn:
-            row = conn.execute("SELECT id FROM channels WHERE id=?", (channel_id,)).fetchone()
-            if not row:
-                return False
-            # 级联删除该频道及其全部后代子频道，并彻底清理名下所有消息、实时卡与卡片历史（不再转入 default）。
-            subtree_ids = [cid for cid in self._channel_subtree_ids(conn, channel_id) if cid != "default"]
-            ph = ",".join("?" for _ in subtree_ids)
-            msg_rows = conn.execute(
-                f"SELECT id, card_key, owner_key_id FROM messages WHERE channel_id IN ({ph})",
-                tuple(subtree_ids),
-            ).fetchall()
-            purged_messages = self._delete_message_rows(conn, msg_rows)
-            cur = conn.execute(f"DELETE FROM channels WHERE id IN ({ph})", tuple(subtree_ids))
-            deleted = cur.rowcount > 0
-        if deleted:
-            self._publish_owner_scoped(
+        if resolved_owner > 0:
+            self.hub.publish(
                 "channel_update",
                 {
-                    "deleted": channel_id,
-                    "deleted_channels": subtree_ids,
-                    "purged_messages": purged_messages,
+                    "channel": row,
+                    "unread": self.unread_count(owner_key_id=resolved_owner),
+                    "channels": self.list_channels(owner_key_id=resolved_owner),
                 },
+                owner_key_id=resolved_owner,
             )
-            if purged_messages > 0:
-                self._publish_owner_scoped(
-                    "badge_sync", {"channel": channel_id, "cleared": purged_messages}
-                )
-            self.auth.purge_view_history_for_channels(subtree_ids, clear_messages=True, clear_live_cards=True)
+            self._emit_sync_event(
+                owner_key_id=resolved_owner,
+                entity_type="channel",
+                entity_id=cid,
+                op="upsert",
+                payload={"channel": row},
+            )
+        else:
+            self._publish_owner_scoped("channel_update", {"channel": row})
             self._emit_sync_event(
                 owner_key_id=0,
                 entity_type="channel",
-                entity_id=channel_id,
-                op="delete",
-                payload={"deleted": channel_id, "deleted_channels": subtree_ids, "purged_messages": purged_messages},
+                entity_id=cid,
+                op="upsert",
+                payload={"channel": row},
             )
+        return row
+
+    def delete_channel(self, channel_id: str, *, owner_key_id: int | None = None) -> bool:
+        if channel_id == "default":
+            raise ValueError("不能删除默认综合频道")
+        with self.db.tx(write=True) as conn:
+            row = conn.execute("SELECT id, owner_key_id FROM channels WHERE id=?", (channel_id,)).fetchone()
+            if not row:
+                return False
+            # 级联删除该频道及其全部后代子频道，严格按 owner_key_id 隔离，绝不跨用户误删他人消息或历史。
+            subtree_ids = [cid for cid in self._channel_subtree_ids(conn, channel_id) if cid != "default"]
+            ph = ",".join("?" for _ in subtree_ids)
+            if owner_key_id is not None and int(owner_key_id) > 0:
+                own_int = int(owner_key_id)
+                msg_rows = conn.execute(
+                    f"SELECT id, card_key, owner_key_id FROM messages WHERE channel_id IN ({ph}) AND owner_key_id=?",
+                    (*subtree_ids, own_int),
+                ).fetchall()
+                purged_messages = self._delete_message_rows(conn, msg_rows)
+                removed_cids: list[str] = []
+                for sub_cid in subtree_ids:
+                    other_holder = conn.execute(
+                        "SELECT owner_key_id FROM messages WHERE channel_id=? AND owner_key_id != ? LIMIT 1",
+                        (sub_cid, own_int),
+                    ).fetchone()
+                    if other_holder is not None:
+                        conn.execute(
+                            "UPDATE channels SET owner_key_id=? WHERE id=? AND owner_key_id IN (0, ?)",
+                            (int(other_holder["owner_key_id"]), sub_cid, own_int),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "DELETE FROM channels WHERE id=? AND owner_key_id IN (0, ?)",
+                            (sub_cid, own_int),
+                        )
+                        if cur.rowcount > 0:
+                            removed_cids.append(sub_cid)
+                deleted = bool(removed_cids) or purged_messages > 0
+            else:
+                msg_rows = conn.execute(
+                    f"SELECT id, card_key, owner_key_id FROM messages WHERE channel_id IN ({ph})",
+                    tuple(subtree_ids),
+                ).fetchall()
+                purged_messages = self._delete_message_rows(conn, msg_rows)
+                cur = conn.execute(f"DELETE FROM channels WHERE id IN ({ph})", tuple(subtree_ids))
+                deleted = cur.rowcount > 0
+        if deleted:
+            if owner_key_id is not None and int(owner_key_id) > 0:
+                own_int = int(owner_key_id)
+                own_unread = self.unread_count(owner_key_id=own_int)
+                own_chs = self.list_channels(owner_key_id=own_int)
+                self.hub.publish(
+                    "channel_update",
+                    {
+                        "deleted": channel_id,
+                        "deleted_channels": subtree_ids,
+                        "purged_messages": purged_messages,
+                        "unread": own_unread,
+                        "channels": own_chs,
+                    },
+                    owner_key_id=own_int,
+                )
+                if purged_messages > 0:
+                    self.hub.publish(
+                        "badge_sync",
+                        {
+                            "channel": channel_id,
+                            "cleared": purged_messages,
+                            "unread": own_unread,
+                            "channels": own_chs,
+                        },
+                        owner_key_id=own_int,
+                    )
+                own_uid = self.auth.user_id_for_owner_key(own_int)
+                self.auth.purge_view_history_for_channels(
+                    subtree_ids,
+                    user_id=own_uid,
+                    clear_messages=True,
+                    clear_live_cards=True,
+                )
+                self._emit_sync_event(
+                    owner_key_id=own_int,
+                    entity_type="channel",
+                    entity_id=channel_id,
+                    op="delete",
+                    payload={"deleted": channel_id, "deleted_channels": subtree_ids, "purged_messages": purged_messages},
+                )
+            else:
+                self._publish_owner_scoped(
+                    "channel_update",
+                    {
+                        "deleted": channel_id,
+                        "deleted_channels": subtree_ids,
+                        "purged_messages": purged_messages,
+                    },
+                )
+                if purged_messages > 0:
+                    self._publish_owner_scoped(
+                        "badge_sync", {"channel": channel_id, "cleared": purged_messages}
+                    )
+                self.auth.purge_view_history_for_channels(subtree_ids, clear_messages=True, clear_live_cards=True)
+                self._emit_sync_event(
+                    owner_key_id=0,
+                    entity_type="channel",
+                    entity_id=channel_id,
+                    op="delete",
+                    payload={"deleted": channel_id, "deleted_channels": subtree_ids, "purged_messages": purged_messages},
+                )
         return deleted
 
     def clear_channel_messages(
@@ -1671,11 +1860,21 @@ class PosterService:
             unread = self.unread_count(conn, owner_key_id=owner)
         channels = self.list_channels(owner_key_id=owner)
         if deleted > 0:
-            self._publish_owner_scoped(
-                "badge_sync", {"channel": cid, "scope": resolved_scope, "cleared": deleted}
+            self.hub.publish(
+                "badge_sync",
+                {
+                    "unread": unread,
+                    "channels": channels,
+                    "channel": cid,
+                    "scope": resolved_scope,
+                    "cleared": deleted,
+                },
+                owner_key_id=owner,
             )
+            own_uid = self.auth.user_id_for_owner_key(owner)
             self.auth.purge_view_history_for_channels(
                 subtree_ids,
+                user_id=own_uid,
                 clear_messages=(resolved_scope in ("inbox", "all")),
                 clear_live_cards=(resolved_scope in ("live_cards", "all")),
             )
@@ -2493,6 +2692,7 @@ class PosterService:
                 event_name = "card_patch" if p["kind"] == "live_card" else "message_new"
 
             msg = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
+            self._record_message_media_owners_tx(conn, msg, owner)
             self.db.sync_fts(conn, msg_id, msg)
             if msg["card_key"]:
                 self._record_card_metrics(conn, msg["card_key"], msg["blocks"], now, owner_key_id=owner)
@@ -2799,6 +2999,8 @@ class PosterService:
                     ),
                 )
                 updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg["id"],)).fetchone())
+                if full_blocks_replaced:
+                    self._record_message_media_owners_tx(conn, updated, owner)
                 # 1Hz 高频指标/图表增量刷新未改动可检索文本时跳过 FTS5 trigram 重建，避免无谓写放大与 WAL 锁竞争。
                 fts_dirty = (
                     full_blocks_replaced
@@ -3812,6 +4014,7 @@ class PosterService:
 
         removed = 0
         survivors: list[tuple[os.DirEntry[str], float, int]] = []
+        unlinked_names: list[str] = []
         for entry, mtime, fsize in entries:
             age = now - mtime
             if age < min_age_seconds:
@@ -3835,6 +4038,7 @@ class PosterService:
             if should_delete:
                 try:
                     os.unlink(entry.path)
+                    unlinked_names.append(fname)
                     removed += 1
                     continue
                 except OSError:
@@ -3854,10 +4058,15 @@ class PosterService:
                         break
                     try:
                         os.unlink(entry.path)
+                        unlinked_names.append(entry.name)
                         total_bytes -= fsize
                         removed += 1
                     except OSError:
                         pass
+        if unlinked_names:
+            with self.db.tx(write=True) as conn:
+                for fn in unlinked_names:
+                    conn.execute("DELETE FROM media_owners WHERE filename=?", (fn,))
         return removed
 
     def _delete_message_rows(self, conn, rows) -> int:
@@ -4006,10 +4215,11 @@ class PosterService:
             purged += self._delete_message_rows(conn, expired)
 
             all_chs = conn.execute(
-                "SELECT id, parent_id, retention_days FROM channels"
+                "SELECT id, parent_id, retention_days, owner_key_id FROM channels"
             ).fetchall()
             ch_parent = {str(r["id"]): str(r["parent_id"] or "") for r in all_chs}
             ch_ret_raw = {str(r["id"]): int(r["retention_days"] or 0) for r in all_chs}
+            ch_owner_map = {str(r["id"]): int(r["owner_key_id"] or 0) for r in all_chs}
             for cid in ch_ret_raw:
                 eff_ret = ch_ret_raw[cid]
                 if eff_ret <= 0:
@@ -4024,13 +4234,22 @@ class PosterService:
                 if eff_ret <= 0:
                     continue
                 cutoff = now - eff_ret * 86400
-                # 保护已置顶、已收藏与稍后阅读消息不被留存清理误删。
-                stale = conn.execute(
-                    "SELECT id, owner_key_id, card_key, kind FROM messages "
-                    "WHERE channel_id=? AND kind='message' AND pinned=0 AND starred=0 "
-                    "AND read_later_at<=0 AND created_at <= ?",
-                    (cid, cutoff),
-                ).fetchall()
+                # 保护已置顶、已收藏与稍后阅读消息不被留存清理误删；有归属的频道仅清理该归属信箱。
+                ch_own = ch_owner_map.get(cid, 0)
+                if ch_own > 0:
+                    stale = conn.execute(
+                        "SELECT id, owner_key_id, card_key, kind FROM messages "
+                        "WHERE channel_id=? AND owner_key_id=? AND kind='message' AND pinned=0 AND starred=0 "
+                        "AND read_later_at<=0 AND created_at <= ?",
+                        (cid, ch_own, cutoff),
+                    ).fetchall()
+                else:
+                    stale = conn.execute(
+                        "SELECT id, owner_key_id, card_key, kind FROM messages "
+                        "WHERE channel_id=? AND kind='message' AND pinned=0 AND starred=0 "
+                        "AND read_later_at<=0 AND created_at <= ?",
+                        (cid, cutoff),
+                    ).fetchall()
                 for r in stale:
                     purged_records.append((int(r["id"]), int(r["owner_key_id"] or 0), str(r["card_key"] or ""), str(r["kind"] or "message")))
                 purged += self._delete_message_rows(conn, stale)

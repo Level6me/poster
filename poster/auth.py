@@ -1416,6 +1416,7 @@ class AuthManager:
         self,
         channel_ids: list[str],
         *,
+        user_id: int | None = None,
         clear_messages: bool = True,
         clear_live_cards: bool = True,
     ) -> int:
@@ -1429,9 +1430,13 @@ class AuthManager:
             kind_clause = " AND kind='message'"
         else:
             kind_clause = " AND kind='live_card'"
+        user_clause = ""
+        if user_id is not None and int(user_id) > 0:
+            user_clause = " AND user_id=?"
+            params.append(int(user_id))
         with self.db.tx(write=True) as conn:
             cur = conn.execute(
-                f"DELETE FROM user_view_history WHERE channel IN ({ph}){kind_clause}",
+                f"DELETE FROM user_view_history WHERE channel IN ({ph}){kind_clause}{user_clause}",
                 params,
             )
             return cur.rowcount
