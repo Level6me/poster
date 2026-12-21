@@ -44,6 +44,9 @@ from .schema import (
     normalize_actions as _normalize_actions,
     normalize_bilingual_block as _normalize_bilingual_block,
     normalize_blocks as _normalize_blocks,
+    normalize_single_block as _normalize_single_block,
+    VALID_LOG_LEVELS as _VALID_LOG_LEVELS,
+    VALID_STATUS_POINTS as _VALID_STATUS_POINTS,
     normalize_channel_icon as _normalize_channel_icon,
     normalize_gallery_images as _normalize_gallery_images,
     normalize_html_block as _normalize_html_block,
@@ -88,16 +91,23 @@ _REVOKED_PRUNE_INTERVAL = 3600.0
 _REVOKED_EXP_COLUMNS = ("exp", "expires_at", "exp_at")
 
 
+_LITE_V2_PREVIEW_TYPES = frozenset({"hero_kpi", "rings", "stat_grid", "status_strip", "gauge", "bar_stack"})
+
+
 def _slim_blocks_for_list(blocks: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], bool]:
-    """Project only lightweight preview blocks (up to 3 metrics + 1 progress) for lite=1 list responses."""
+    """Project only lightweight preview blocks (up to 3 metrics + 1 progress, or up to 2 lightweight v2 blocks) for lite=1 list responses."""
     if not blocks:
         return [], False
     slim: list[dict[str, Any]] = []
     truncated = False
     has_metrics = False
     has_progress = False
+    v2_preview_count = 0
     for blk in blocks:
         btype = blk.get("type")
+        if blk.get("display") == "detail":
+            truncated = True
+            continue
         if btype == "metrics" and not has_metrics and isinstance(blk.get("items"), list):
             items = blk["items"]
             if len(items) > 3:
@@ -107,9 +117,147 @@ def _slim_blocks_for_list(blocks: list[dict[str, Any]] | None) -> tuple[list[dic
         elif btype == "progress" and not has_progress:
             slim.append(blk)
             has_progress = True
+        elif btype in _LITE_V2_PREVIEW_TYPES and v2_preview_count < 2:
+            slim.append(blk)
+            v2_preview_count += 1
         else:
             truncated = True
     return slim, truncated
+
+
+def _apply_single_block_patch(
+    cur: dict[str, Any],
+    patch: dict[str, Any],
+    *,
+    default_tone: str,
+    allow_row: bool,
+) -> dict[str, Any] | None:
+    if _to_bool(patch.get("remove"), False):
+        return None
+    btype = str(cur.get("type") or "")
+    # 1. chart 增量追加数据点（1Hz 滑动窗口，避免重传完整数组）
+    if btype == "chart" and isinstance(patch.get("append"), dict):
+        updated = dict(cur)
+        append_map = patch["append"]
+        latest_map = patch.get("latest") if isinstance(patch.get("latest"), dict) else {}
+        new_series: list[dict[str, Any]] = []
+        for sr in cur.get("series") or []:
+            srec = dict(sr)
+            skey = str(srec.get("key") or "")
+            if skey in append_map:
+                raw_v = append_map[skey]
+                if not isinstance(raw_v, bool) and isinstance(raw_v, (int, float)):
+                    vals = list(srec.get("values") or [])
+                    vals.append(round(float(raw_v), 4))
+                    if len(vals) > LIMITS["max_chart_points"]:
+                        vals = vals[-LIMITS["max_chart_points"] :]
+                    srec["values"] = vals
+            if skey in latest_map and latest_map[skey] is not None:
+                srec["latest"] = _sanitize_single_line(latest_map[skey], 24)
+            new_series.append(srec)
+        updated["series"] = new_series
+        if isinstance(patch.get("footer_stats"), list):
+            norm_tmp = _normalize_single_block(
+                {"type": "stat_grid", "items": patch["footer_stats"]},
+                default_tone=default_tone,
+                allow_row=False,
+            )
+            if norm_tmp and norm_tmp.get("items"):
+                updated["footer_stats"] = norm_tmp["items"][:4]
+        return updated
+
+    # 2. log_tail 增量追加日志行
+    if btype == "log_tail" and isinstance(patch.get("append_lines"), list):
+        updated = dict(cur)
+        lines = list(cur.get("lines") or [])
+        for ln in patch["append_lines"]:
+            if isinstance(ln, str):
+                txt = _sanitize_single_line(ln, 240)
+                if txt:
+                    lines.append({"level": "info", "text": txt})
+            elif isinstance(ln, dict):
+                txt = _sanitize_single_line(ln.get("text") or "", 240)
+                if not txt:
+                    continue
+                lv = _sanitize_single_line(ln.get("level") or "info", 10).lower()
+                if lv not in _VALID_LOG_LEVELS:
+                    lv = "info"
+                lrec: dict[str, Any] = {"level": lv, "text": txt}
+                ts = _sanitize_single_line(ln.get("ts") or "", 20)
+                if ts:
+                    lrec["ts"] = ts
+                lines.append(lrec)
+        updated["lines"] = lines[-LIMITS["max_log_lines"] :]
+        return updated
+
+    # 3. status_strip 增量追加单个心跳点
+    if btype == "status_strip" and patch.get("append_point") is not None:
+        updated = dict(cur)
+        pt = _sanitize_single_line(patch.get("append_point"), 12).lower()
+        pt = pt if pt in _VALID_STATUS_POINTS else "empty"
+        pts = list(cur.get("points") or [])
+        pts.append(pt)
+        updated["points"] = pts[-LIMITS["max_status_points"] :]
+        if patch.get("uptime") is not None:
+            updated["uptime"] = _sanitize_single_line(patch.get("uptime"), 24)
+        if patch.get("latency") is not None:
+            updated["latency"] = _sanitize_single_line(patch.get("latency"), 24)
+        return updated
+
+    # 4. 整块字段合并 / 替换（保留原有 type 与 id）
+    merged_raw = dict(cur)
+    for k, v in patch.items():
+        if k not in ("remove",):
+            merged_raw[k] = v
+    merged_raw.setdefault("type", btype)
+    norm = _normalize_single_block(merged_raw, default_tone=default_tone, allow_row=allow_row)
+    return norm if norm is not None else cur
+
+
+def _apply_block_patches(
+    blocks: list[dict[str, Any]],
+    raw_patches: Any,
+    *,
+    default_tone: str,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_patches, list) or not raw_patches:
+        return blocks
+    result = [dict(b) for b in blocks]
+    for raw_p in raw_patches[: LIMITS["max_blocks"]]:
+        if not isinstance(raw_p, dict):
+            continue
+        pid = _sanitize_single_line(raw_p.get("id") or "", LIMITS["block_id"])
+        if not pid:
+            continue
+        matched = False
+        for i, cur in enumerate(result):
+            if cur.get("id") == pid:
+                updated = _apply_single_block_patch(cur, raw_p, default_tone=default_tone, allow_row=True)
+                if updated is None:
+                    result.pop(i)
+                else:
+                    result[i] = updated
+                matched = True
+                break
+            if cur.get("type") == "row" and isinstance(cur.get("items"), list):
+                row_items = list(cur["items"])
+                for j, child in enumerate(row_items):
+                    if isinstance(child, dict) and child.get("id") == pid:
+                        updated_child = _apply_single_block_patch(child, raw_p, default_tone=default_tone, allow_row=False)
+                        if updated_child is not None:
+                            row_items[j] = updated_child
+                            new_row = dict(cur)
+                            new_row["items"] = row_items
+                            result[i] = new_row
+                        matched = True
+                        break
+                if matched:
+                    break
+        if not matched and not _to_bool(raw_p.get("remove"), False) and len(result) < LIMITS["max_blocks"]:
+            norm_new = _normalize_single_block(raw_p, default_tone=default_tone, allow_row=True)
+            if norm_new is not None:
+                result.append(norm_new)
+    return result
 
 
 def _validate_outbound_url(url: Any) -> str:
@@ -2339,6 +2487,11 @@ class PosterService:
                     h_mode = _sanitize_single_line(raw_patch.get("html_mode") or raw_patch.get("htmlMode") or "inline", 16).lower() or "inline"
                     h_blk = _normalize_html_block(raw_patch["html"], default_mode=h_mode) if raw_patch["html"] else None
                     _replace_or_remove_block("html", h_blk)
+
+                # 7. Blocks v2: 按 block.id 定向原地补丁（支持 chart.append / log_tail.append_lines / status_strip.append_point / 整块替换或移除）
+                has_bp, raw_bp = pick_patch("patch_blocks", "patchBlocks")
+                if has_bp and raw_bp:
+                    blocks = _apply_block_patches(blocks, raw_bp, default_tone=tone)
 
                 has_title, raw_title = pick_patch("title")
                 title = _sanitize_single_line(raw_title, LIMITS["title"]) if has_title else msg["title"]

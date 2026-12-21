@@ -36,7 +36,37 @@ VALID_BLOCK_TYPES: tuple[str, ...] = (
     "markdown",
     "gallery",
     "html",
+    # Blocks v2: 通用仪表盘与数据可视化原生块（向下兼容 poster.push.v1）
+    "section",
+    "row",
+    "callout",
+    "divider",
+    "hero_kpi",
+    "stat_grid",
+    "rings",
+    "gauge",
+    "bar_stack",
+    "chart",
+    "donut",
+    "heatmap",
+    "table",
+    "status_strip",
+    "node_grid",
+    "rank_bars",
+    "steps",
+    "log_tail",
+    "countdown",
 )
+VALID_BLOCK_DISPLAY_MODES: tuple[str, ...] = ("both", "list", "detail")
+VALID_BLOCK_SURFACES: tuple[str, ...] = ("card", "plain")
+VALID_CHART_KINDS: tuple[str, ...] = ("line", "area", "bar", "step")
+VALID_RING_STYLES: tuple[str, ...] = ("single", "segmented", "concentric")
+VALID_TABLE_ALIGNS: tuple[str, ...] = ("leading", "center", "trailing")
+VALID_STATUS_POINTS: tuple[str, ...] = ("ok", "warn", "down", "empty")
+VALID_NODE_STATUSES: tuple[str, ...] = ("ok", "warn", "down", "idle")
+VALID_STEP_STATUSES: tuple[str, ...] = ("done", "active", "failed", "pending")
+VALID_LOG_LEVELS: tuple[str, ...] = ("info", "warn", "error", "debug")
+VALID_COUNTDOWN_MODES: tuple[str, ...] = ("countdown", "elapsed")
 VALID_HTML_MODES: set[str] = set(HTML_MODE_ORDER)
 VALID_GALLERY_LAYOUTS: set[str] = set(GALLERY_LAYOUT_ORDER)
 VALID_ACTION_TYPES: tuple[str, ...] = ("open_url", "copy", "webhook")
@@ -101,6 +131,22 @@ LIMITS: dict[str, int] = {
     "max_media_bytes": 5 * 1024 * 1024,
     "meta_bytes": 4_096,
     "card_min_refresh_interval_seconds": 1,
+    # Blocks v2 通用上限
+    "max_blocks": 40,
+    "block_id": 48,
+    "max_stat_grid": 16,
+    "max_rings": 4,
+    "max_chart_series": 4,
+    "max_chart_points": 120,
+    "max_table_cols": 6,
+    "max_table_rows": 25,
+    "max_status_points": 60,
+    "max_nodes": 24,
+    "max_rank_bars": 12,
+    "max_heatmap_cells": 168,
+    "max_steps": 8,
+    "max_log_lines": 30,
+    "max_segments": 8,
 }
 
 SAFE_SLUG_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -290,6 +336,25 @@ BLOCK_LIMITS_SPEC: dict[str, dict[str, int]] = {
     "markdown": {"text": LIMITS["body"]},
     "gallery": {"max_images": LIMITS["max_images"], "caption": LIMITS["image_caption"]},
     "html": {"html": LIMITS["html"]},
+    "section": {"title": 64, "subtitle": 120, "icon": 32, "badge": 32},
+    "row": {"items": 2},
+    "callout": {"title": 80, "text": 500, "icon": 32},
+    "divider": {"label": 32},
+    "hero_kpi": {"label": 48, "value": 32, "unit": 16, "delta": 24, "badge": 24, "caption": 100, "sparkline_points": 60},
+    "stat_grid": {"max_items": LIMITS["max_stat_grid"]},
+    "rings": {"max_rings": LIMITS["max_rings"], "max_stats": 8},
+    "gauge": {"label": 48, "max_zones": 5},
+    "bar_stack": {"max_segments": LIMITS["max_segments"]},
+    "chart": {"max_series": LIMITS["max_chart_series"], "max_points": LIMITS["max_chart_points"]},
+    "donut": {"max_items": LIMITS["max_segments"]},
+    "heatmap": {"max_cells": LIMITS["max_heatmap_cells"]},
+    "table": {"max_cols": LIMITS["max_table_cols"], "max_rows": LIMITS["max_table_rows"]},
+    "status_strip": {"max_points": LIMITS["max_status_points"]},
+    "node_grid": {"max_items": LIMITS["max_nodes"]},
+    "rank_bars": {"max_items": LIMITS["max_rank_bars"]},
+    "steps": {"max_items": LIMITS["max_steps"]},
+    "log_tail": {"max_lines": LIMITS["max_log_lines"]},
+    "countdown": {"label": 64, "finished_text": 48},
 }
 
 ACTION_LIMITS_SPEC: dict[str, int] = {
@@ -1265,53 +1330,575 @@ def normalize_html_block(blk: Any, *, default_mode: str = "inline") -> dict[str,
     return {"type": "html", "mode": mode, "html": clean}
 
 
+def _to_float(val: Any, default: float | None = None) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if (f == f and f not in (float("inf"), float("-inf"))) else default
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        f = float(s)
+        return f if (f == f and f not in (float("inf"), float("-inf"))) else default
+    except ValueError:
+        return default
+
+
+def _to_float_list(raw: Any, max_len: int) -> list[float]:
+    if not isinstance(raw, list):
+        return []
+    out: list[float] = []
+    for item in raw:
+        f = _to_float(item)
+        if f is not None:
+            out.append(round(f, 4))
+            if len(out) >= max_len:
+                break
+    return out
+
+
+def _normalize_stat_items(raw_items: Any, max_items: int) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        label = sanitize_single_line(it.get("label") or "", 48)
+        value = sanitize_single_line(to_scalar_str(it.get("value"), ""), 48)
+        if not label and not value:
+            continue
+        rec: dict[str, Any] = {
+            "label": label,
+            "value": value,
+            "tone": normalize_tone(it.get("tone"), default="neutral"),
+        }
+        unit = sanitize_single_line(it.get("unit") or "", 16)
+        if unit:
+            rec["unit"] = unit
+        sub = sanitize_single_line(it.get("sub") or "", 48)
+        if sub:
+            rec["sub"] = sub
+        out.append(rec)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _attach_common_block_meta(out: dict[str, Any], raw: dict[str, Any]) -> dict[str, Any]:
+    bid = sanitize_single_line(raw.get("id") or "", LIMITS["block_id"])
+    if bid:
+        out["id"] = bid
+    disp = sanitize_single_line(raw.get("display") or "", 12).lower()
+    if disp in VALID_BLOCK_DISPLAY_MODES and disp != "both":
+        out["display"] = disp
+    surf = sanitize_single_line(raw.get("surface") or "", 12).lower()
+    if surf in VALID_BLOCK_SURFACES and surf != "card":
+        out["surface"] = surf
+    return out
+
+
+def normalize_single_block(
+    blk: Any,
+    *,
+    default_tone: str = "accent",
+    allow_row: bool = True,
+) -> dict[str, Any] | None:
+    if not isinstance(blk, dict):
+        return None
+    btype = sanitize_single_line(blk.get("type") or "", 24).lower()
+    if not btype:
+        return None
+
+    out: dict[str, Any] | None = None
+    if btype in {"metrics", "kv"}:
+        items = normalize_metrics_items(blk.get("items") if "items" in blk else blk.get("data"))
+        if items:
+            out = {"type": "metrics", "items": items}
+    elif btype == "progress":
+        out = normalize_progress_block(blk, default_tone=default_tone)
+    elif btype == "bilingual":
+        out = normalize_bilingual_block(blk)
+    elif btype == "timeline":
+        tl_items = normalize_timeline_items(blk.get("items"))
+        if tl_items:
+            out = {"type": "timeline", "items": tl_items}
+    elif btype == "markdown":
+        md_txt = sanitize_multiline(
+            blk.get("text")
+            if blk.get("text") is not None
+            else (blk.get("markdown") if blk.get("markdown") is not None else blk.get("content")),
+            LIMITS["body"],
+            strip_edges=True,
+        )
+        if md_txt:
+            out = {"type": "markdown", "text": md_txt}
+    elif btype == "gallery":
+        out = normalize_gallery_block(blk)
+    elif btype == "html":
+        out = normalize_html_block(blk)
+    elif btype == "section":
+        title = sanitize_single_line(blk.get("title") or "", 64)
+        if title:
+            out = {"type": "section", "title": title, "tone": normalize_tone(blk.get("tone"), default=default_tone)}
+            sub = sanitize_single_line(blk.get("subtitle") or "", 120)
+            if sub:
+                out["subtitle"] = sub
+            icon = sanitize_single_line(blk.get("icon") or "", 32)
+            if icon:
+                out["icon"] = icon
+            badge = sanitize_single_line(blk.get("badge") or "", 32)
+            if badge:
+                out["badge"] = badge
+            if to_bool(blk.get("collapsible"), False):
+                out["collapsible"] = True
+            if to_bool(blk.get("collapsed"), False):
+                out["collapsed"] = True
+    elif btype == "row" and allow_row:
+        raw_items = blk.get("items")
+        if isinstance(raw_items, list):
+            children: list[dict[str, Any]] = []
+            for ch in raw_items:
+                norm_ch = normalize_single_block(ch, default_tone=default_tone, allow_row=False)
+                if norm_ch is not None:
+                    children.append(norm_ch)
+                if len(children) >= 2:
+                    break
+            if len(children) == 2:
+                out = {"type": "row", "items": children}
+                raw_ratio = blk.get("ratio")
+                if isinstance(raw_ratio, list) and len(raw_ratio) == 2:
+                    r0 = _to_float(raw_ratio[0])
+                    r1 = _to_float(raw_ratio[1])
+                    if r0 and r1 and r0 > 0 and r1 > 0:
+                        out["ratio"] = [round(max(0.25, min(4.0, r0)), 2), round(max(0.25, min(4.0, r1)), 2)]
+    elif btype == "callout":
+        text = sanitize_multiline(blk.get("text") or "", 500, strip_edges=True)
+        if text:
+            out = {"type": "callout", "text": text, "tone": normalize_tone(blk.get("tone"), default=default_tone)}
+            title = sanitize_single_line(blk.get("title") or "", 80)
+            if title:
+                out["title"] = title
+            icon = sanitize_single_line(blk.get("icon") or "", 32)
+            if icon:
+                out["icon"] = icon
+    elif btype == "divider":
+        out = {"type": "divider"}
+        label = sanitize_single_line(blk.get("label") or "", 32)
+        if label:
+            out["label"] = label
+    elif btype == "hero_kpi":
+        label = sanitize_single_line(blk.get("label") or "", 48)
+        value = sanitize_single_line(to_scalar_str(blk.get("value"), ""), 32)
+        if label or value:
+            out = {
+                "type": "hero_kpi",
+                "label": label,
+                "value": value,
+                "tone": normalize_tone(blk.get("tone"), default=default_tone),
+            }
+            for k, lim in (("unit", 16), ("delta", 24), ("badge", 24), ("caption", 100)):
+                v = sanitize_single_line(blk.get(k) or "", lim)
+                if v:
+                    out[k] = v
+            if blk.get("delta_tone"):
+                out["delta_tone"] = normalize_tone(blk.get("delta_tone"), default="neutral")
+            sp = _to_float_list(blk.get("sparkline"), 60)
+            if sp:
+                out["sparkline"] = sp
+    elif btype == "stat_grid":
+        items = _normalize_stat_items(blk.get("items"), LIMITS["max_stat_grid"])
+        if items:
+            cols = to_int(blk.get("columns"), 2)
+            cols = cols if cols in (2, 3, 4) else 2
+            out = {"type": "stat_grid", "columns": cols, "items": items}
+    elif btype == "rings":
+        raw_rings = blk.get("rings")
+        rings: list[dict[str, Any]] = []
+        if isinstance(raw_rings, list):
+            for rg in raw_rings:
+                if not isinstance(rg, dict):
+                    continue
+                val = _to_float(rg.get("value"))
+                mx = _to_float(rg.get("max"), 100.0)
+                if val is None or mx is None or mx <= 0:
+                    continue
+                rings.append({
+                    "label": sanitize_single_line(rg.get("label") or "", 32),
+                    "value": round(max(0.0, val), 4),
+                    "max": round(mx, 4),
+                    "tone": normalize_tone(rg.get("tone"), default=default_tone),
+                })
+                if len(rings) >= LIMITS["max_rings"]:
+                    break
+        if rings:
+            style = sanitize_single_line(blk.get("style") or "single", 16).lower()
+            if style not in VALID_RING_STYLES:
+                style = "single"
+            out = {"type": "rings", "style": style, "rings": rings}
+            ct = sanitize_single_line(blk.get("center_text") or "", 16)
+            if ct:
+                out["center_text"] = ct
+            cs = sanitize_single_line(blk.get("center_sub") or "", 24)
+            if cs:
+                out["center_sub"] = cs
+            stats = _normalize_stat_items(blk.get("stats"), 8)
+            if stats:
+                out["stats"] = stats
+    elif btype == "gauge":
+        val = _to_float(blk.get("value"))
+        mn = _to_float(blk.get("min"), 0.0)
+        mx = _to_float(blk.get("max"), 100.0)
+        if val is not None and mn is not None and mx is not None and mx > mn:
+            out = {
+                "type": "gauge",
+                "value": round(val, 4),
+                "min": round(mn, 4),
+                "max": round(mx, 4),
+                "tone": normalize_tone(blk.get("tone"), default=default_tone),
+            }
+            for k, lim in (("label", 48), ("display_value", 24), ("unit", 16)):
+                v = sanitize_single_line(blk.get(k) or "", lim)
+                if v:
+                    out[k] = v
+            zones: list[dict[str, Any]] = []
+            if isinstance(blk.get("zones"), list):
+                for z in blk["zones"]:
+                    if not isinstance(z, dict):
+                        continue
+                    zt = _to_float(z.get("to"))
+                    if zt is None:
+                        continue
+                    zones.append({"to": round(zt, 4), "tone": normalize_tone(z.get("tone"), default="neutral")})
+                    if len(zones) >= 5:
+                        break
+            if zones:
+                out["zones"] = zones
+    elif btype == "bar_stack":
+        segs: list[dict[str, Any]] = []
+        if isinstance(blk.get("segments"), list):
+            for s in blk["segments"]:
+                if not isinstance(s, dict):
+                    continue
+                val = _to_float(s.get("value"))
+                if val is None or val < 0:
+                    continue
+                rec: dict[str, Any] = {
+                    "label": sanitize_single_line(s.get("label") or "", 32),
+                    "value": round(val, 4),
+                    "tone": normalize_tone(s.get("tone"), default=default_tone),
+                }
+                disp = sanitize_single_line(s.get("display") or "", 24)
+                if disp:
+                    rec["display"] = disp
+                segs.append(rec)
+                if len(segs) >= LIMITS["max_segments"]:
+                    break
+        if segs:
+            out = {"type": "bar_stack", "segments": segs}
+            title = sanitize_single_line(blk.get("title") or "", 64)
+            if title:
+                out["title"] = title
+            tl = sanitize_single_line(blk.get("total_label") or "", 32)
+            if tl:
+                out["total_label"] = tl
+            if "show_legend" in blk:
+                out["show_legend"] = to_bool(blk.get("show_legend"), True)
+    elif btype == "chart":
+        series_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("series"), list):
+            for idx, sr in enumerate(blk["series"]):
+                if not isinstance(sr, dict):
+                    continue
+                vals = _to_float_list(sr.get("values"), LIMITS["max_chart_points"])
+                mkey = sanitize_single_line(sr.get("metric_key") or "", 48)
+                if not vals and not mkey:
+                    continue
+                srec: dict[str, Any] = {
+                    "key": sanitize_single_line(sr.get("key") or f"s{idx}", 32) or f"s{idx}",
+                    "label": sanitize_single_line(sr.get("label") or "", 32),
+                    "tone": normalize_tone(sr.get("tone"), default=default_tone),
+                    "values": vals,
+                }
+                if mkey:
+                    srec["metric_key"] = mkey
+                latest = sanitize_single_line(sr.get("latest") or "", 24)
+                if latest:
+                    srec["latest"] = latest
+                series_out.append(srec)
+                if len(series_out) >= LIMITS["max_chart_series"]:
+                    break
+        if series_out:
+            kind = sanitize_single_line(blk.get("kind") or "line", 12).lower()
+            if kind not in VALID_CHART_KINDS:
+                kind = "line"
+            h = max(60, min(220, to_int(blk.get("height"), 110)))
+            out = {
+                "type": "chart",
+                "kind": kind,
+                "height": h,
+                "show_grid": to_bool(blk.get("show_grid"), True),
+                "series": series_out,
+            }
+            unit = sanitize_single_line(blk.get("unit") or "", 16)
+            if unit:
+                out["unit"] = unit
+            ymin = _to_float(blk.get("y_min"))
+            ymax = _to_float(blk.get("y_max"))
+            if ymin is not None:
+                out["y_min"] = round(ymin, 4)
+            if ymax is not None:
+                out["y_max"] = round(ymax, 4)
+            if isinstance(blk.get("x_labels"), list):
+                xl = [sanitize_single_line(x, 20) for x in blk["x_labels"][:6] if sanitize_single_line(x, 20)]
+                if xl:
+                    out["x_labels"] = xl
+            fstats = _normalize_stat_items(blk.get("footer_stats"), 4)
+            if fstats:
+                out["footer_stats"] = fstats
+    elif btype == "donut":
+        items_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("items"), list):
+            for it in blk["items"]:
+                if not isinstance(it, dict):
+                    continue
+                val = _to_float(it.get("value"))
+                if val is None or val < 0:
+                    continue
+                rec = {
+                    "label": sanitize_single_line(it.get("label") or "", 32),
+                    "value": round(val, 4),
+                    "tone": normalize_tone(it.get("tone"), default=default_tone),
+                }
+                disp = sanitize_single_line(it.get("display") or "", 24)
+                if disp:
+                    rec["display"] = disp
+                items_out.append(rec)
+                if len(items_out) >= LIMITS["max_segments"]:
+                    break
+        if items_out:
+            out = {"type": "donut", "items": items_out}
+            for k, lim in (("title", 64), ("center_text", 20), ("center_sub", 24)):
+                v = sanitize_single_line(blk.get(k) or "", lim)
+                if v:
+                    out[k] = v
+    elif btype == "heatmap":
+        raw_lv = blk.get("levels")
+        if isinstance(raw_lv, list):
+            levels = [max(0, min(4, to_int(x, 0))) for x in raw_lv[: LIMITS["max_heatmap_cells"]]]
+            if levels:
+                cols = max(4, min(24, to_int(blk.get("columns"), 7)))
+                out = {
+                    "type": "heatmap",
+                    "columns": cols,
+                    "tone": normalize_tone(blk.get("tone"), default="success"),
+                    "levels": levels,
+                }
+                for k, lim in (("title", 64), ("legend_min", 16), ("legend_max", 16)):
+                    v = sanitize_single_line(blk.get(k) or "", lim)
+                    if v:
+                        out[k] = v
+    elif btype == "table":
+        raw_cols = blk.get("columns")
+        raw_rows = blk.get("rows")
+        cols_out: list[dict[str, Any]] = []
+        if isinstance(raw_cols, list):
+            for c in raw_cols[: LIMITS["max_table_cols"]]:
+                if isinstance(c, str):
+                    lbl = sanitize_single_line(c, 32)
+                    if lbl:
+                        cols_out.append({"label": lbl, "align": "leading"})
+                elif isinstance(c, dict):
+                    lbl = sanitize_single_line(c.get("label") or "", 32)
+                    align = sanitize_single_line(c.get("align") or "leading", 12).lower()
+                    if align not in VALID_TABLE_ALIGNS:
+                        align = "leading"
+                    cols_out.append({"label": lbl, "align": align})
+        rows_out: list[list[dict[str, Any]]] = []
+        if cols_out and isinstance(raw_rows, list):
+            ncols = len(cols_out)
+            for row in raw_rows[: LIMITS["max_table_rows"]]:
+                if not isinstance(row, list):
+                    continue
+                norm_row: list[dict[str, Any]] = []
+                for cell in row[:ncols]:
+                    if isinstance(cell, dict):
+                        crec: dict[str, Any] = {"text": sanitize_single_line(to_scalar_str(cell.get("text"), ""), 64)}
+                        if cell.get("tone"):
+                            crec["tone"] = normalize_tone(cell.get("tone"), default="neutral")
+                        if to_bool(cell.get("mono"), False):
+                            crec["mono"] = True
+                        if to_bool(cell.get("badge"), False):
+                            crec["badge"] = True
+                        if to_bool(cell.get("dot"), False):
+                            crec["dot"] = True
+                        pct = _to_float(cell.get("percent"))
+                        if pct is not None:
+                            crec["percent"] = round(max(0.0, min(100.0, pct)), 1)
+                        norm_row.append(crec)
+                    else:
+                        norm_row.append({"text": sanitize_single_line(to_scalar_str(cell, ""), 64)})
+                while len(norm_row) < ncols:
+                    norm_row.append({"text": ""})
+                rows_out.append(norm_row)
+        if cols_out and rows_out:
+            out = {"type": "table", "columns": cols_out, "rows": rows_out}
+    elif btype == "status_strip":
+        raw_pts = blk.get("points")
+        if isinstance(raw_pts, list):
+            pts: list[str] = []
+            for p in raw_pts[: LIMITS["max_status_points"]]:
+                ps = sanitize_single_line(p, 12).lower()
+                pts.append(ps if ps in VALID_STATUS_POINTS else "empty")
+            if pts:
+                out = {
+                    "type": "status_strip",
+                    "title": sanitize_single_line(blk.get("title") or "", 64),
+                    "tone": normalize_tone(blk.get("tone"), default="success"),
+                    "points": pts,
+                }
+                for k, lim in (("uptime", 24), ("latency", 24), ("start_label", 24), ("end_label", 24)):
+                    v = sanitize_single_line(blk.get(k) or "", lim)
+                    if v:
+                        out[k] = v
+    elif btype == "node_grid":
+        nodes_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("items"), list):
+            for nd in blk["items"][: LIMITS["max_nodes"]]:
+                if not isinstance(nd, dict):
+                    continue
+                name = sanitize_single_line(nd.get("name") or "", 40)
+                if not name:
+                    continue
+                st = sanitize_single_line(nd.get("status") or "ok", 12).lower()
+                if st not in VALID_NODE_STATUSES:
+                    st = "idle"
+                nrec: dict[str, Any] = {"name": name, "status": st}
+                val = sanitize_single_line(to_scalar_str(nd.get("value"), ""), 32)
+                if val:
+                    nrec["value"] = val
+                sub = sanitize_single_line(nd.get("sub") or "", 40)
+                if sub:
+                    nrec["sub"] = sub
+                nodes_out.append(nrec)
+        if nodes_out:
+            cols = to_int(blk.get("columns"), 2)
+            cols = cols if cols in (2, 3, 4) else 2
+            out = {"type": "node_grid", "columns": cols, "items": nodes_out}
+    elif btype == "rank_bars":
+        bars_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("items"), list):
+            for it in blk["items"][: LIMITS["max_rank_bars"]]:
+                if not isinstance(it, dict):
+                    continue
+                lbl = sanitize_single_line(it.get("label") or "", 64)
+                val = _to_float(it.get("value"))
+                if not lbl or val is None or val < 0:
+                    continue
+                brec: dict[str, Any] = {
+                    "label": lbl,
+                    "value": round(val, 4),
+                    "tone": normalize_tone(it.get("tone"), default=default_tone),
+                }
+                mx = _to_float(it.get("max"))
+                if mx is not None and mx > 0:
+                    brec["max"] = round(mx, 4)
+                disp = sanitize_single_line(it.get("display") or "", 24)
+                if disp:
+                    brec["display"] = disp
+                bars_out.append(brec)
+        if bars_out:
+            out = {"type": "rank_bars", "items": bars_out}
+            title = sanitize_single_line(blk.get("title") or "", 64)
+            if title:
+                out["title"] = title
+    elif btype == "steps":
+        steps_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("items"), list):
+            for it in blk["items"][: LIMITS["max_steps"]]:
+                if not isinstance(it, dict):
+                    continue
+                lbl = sanitize_single_line(it.get("label") or "", 48)
+                if not lbl:
+                    continue
+                st = sanitize_single_line(it.get("status") or "pending", 12).lower()
+                if st not in VALID_STEP_STATUSES:
+                    st = "pending"
+                srec: dict[str, Any] = {"label": lbl, "status": st}
+                det = sanitize_single_line(it.get("detail") or "", 80)
+                if det:
+                    srec["detail"] = det
+                steps_out.append(srec)
+        if steps_out:
+            direction = sanitize_single_line(blk.get("direction") or "horizontal", 12).lower()
+            out = {
+                "type": "steps",
+                "direction": "vertical" if direction == "vertical" else "horizontal",
+                "items": steps_out,
+            }
+    elif btype == "log_tail":
+        lines_out: list[dict[str, Any]] = []
+        if isinstance(blk.get("lines"), list):
+            for ln in blk["lines"][-LIMITS["max_log_lines"] :]:
+                if isinstance(ln, str):
+                    txt = sanitize_single_line(ln, 240)
+                    if txt:
+                        lines_out.append({"level": "info", "text": txt})
+                elif isinstance(ln, dict):
+                    txt = sanitize_single_line(ln.get("text") or "", 240)
+                    if not txt:
+                        continue
+                    lv = sanitize_single_line(ln.get("level") or "info", 10).lower()
+                    if lv not in VALID_LOG_LEVELS:
+                        lv = "info"
+                    lrec: dict[str, Any] = {"level": lv, "text": txt}
+                    ts = sanitize_single_line(ln.get("ts") or "", 20)
+                    if ts:
+                        lrec["ts"] = ts
+                    lines_out.append(lrec)
+        if lines_out:
+            out = {
+                "type": "log_tail",
+                "max_lines": max(3, min(12, to_int(blk.get("max_lines"), 6))),
+                "lines": lines_out,
+            }
+            title = sanitize_single_line(blk.get("title") or "", 48)
+            if title:
+                out["title"] = title
+    elif btype == "countdown":
+        ts = _parse_timestamp_seconds(blk.get("target_ts") if blk.get("target_ts") is not None else blk.get("ts"))
+        if ts is not None and ts > 0:
+            mode = sanitize_single_line(blk.get("mode") or "countdown", 16).lower()
+            if mode not in VALID_COUNTDOWN_MODES:
+                mode = "countdown"
+            out = {
+                "type": "countdown",
+                "label": sanitize_single_line(blk.get("label") or "", 64),
+                "target_ts": ts,
+                "mode": mode,
+                "tone": normalize_tone(blk.get("tone"), default=default_tone),
+            }
+            ft = sanitize_single_line(blk.get("finished_text") or "", 48)
+            if ft:
+                out["finished_text"] = ft
+
+    if out is None:
+        return None
+    return _attach_common_block_meta(out, blk)
+
+
 def normalize_blocks(raw_blocks: Any, *, default_tone: str = "accent") -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     if not isinstance(raw_blocks, list):
         return blocks
-
     for blk in raw_blocks:
-        if not isinstance(blk, dict):
-            continue
-        btype = sanitize_single_line(blk.get("type") or "", 24).lower()
-        if not btype:
-            continue
-
-        if btype in {"metrics", "kv"}:
-            items = normalize_metrics_items(blk.get("items") if "items" in blk else blk.get("data"))
-            if items:
-                blocks.append({"type": "metrics", "items": items})
-        elif btype == "progress":
-            p_blk = normalize_progress_block(blk, default_tone=default_tone)
-            if p_blk:
-                blocks.append(p_blk)
-        elif btype == "bilingual":
-            bi_blk = normalize_bilingual_block(blk)
-            if bi_blk:
-                blocks.append(bi_blk)
-        elif btype == "timeline":
-            tl_items = normalize_timeline_items(blk.get("items"))
-            if tl_items:
-                blocks.append({"type": "timeline", "items": tl_items})
-        elif btype == "markdown":
-            md_txt = sanitize_multiline(
-                blk.get("text")
-                if blk.get("text") is not None
-                else (blk.get("markdown") if blk.get("markdown") is not None else blk.get("content")),
-                LIMITS["body"],
-                strip_edges=True,
-            )
-            if md_txt:
-                blocks.append({"type": "markdown", "text": md_txt})
-        elif btype == "gallery":
-            g_blk = normalize_gallery_block(blk)
-            if g_blk:
-                blocks.append(g_blk)
-        elif btype == "html":
-            h_blk = normalize_html_block(blk)
-            if h_blk:
-                blocks.append(h_blk)
-        # Unknown/unsupported block types are intentionally dropped to enforce strict schema hygiene.
+        norm = normalize_single_block(blk, default_tone=default_tone, allow_row=True)
+        if norm is not None:
+            blocks.append(norm)
+            if len(blocks) >= LIMITS["max_blocks"]:
+                break
     return blocks
 
 
@@ -1419,6 +2006,11 @@ def derive_summary(
         if btype and btype not in by_type:
             by_type[btype] = blk
 
+    if "hero_kpi" in by_type:
+        hk = by_type["hero_kpi"]
+        s = f"{hk.get('label') or ''}: {hk.get('value') or ''}{hk.get('unit') or ''}".strip(": ")
+        if s:
+            return s[: LIMITS["auto_summary"]]
     if "metrics" in by_type and by_type["metrics"].get("items"):
         parts = [
             f"{it.get('label')}: {it.get('value')}{it.get('unit') or ''}"
@@ -1427,6 +2019,21 @@ def derive_summary(
         s = " · ".join(parts)[: LIMITS["auto_summary"]]
         if s:
             return s
+    if "stat_grid" in by_type and by_type["stat_grid"].get("items"):
+        parts = [
+            f"{it.get('label')}: {it.get('value')}{it.get('unit') or ''}"
+            for it in by_type["stat_grid"]["items"][:3]
+        ]
+        s = " · ".join(parts)[: LIMITS["auto_summary"]]
+        if s:
+            return s
+    if "callout" in by_type and by_type["callout"].get("text"):
+        return _WS_COLLAPSE_RE.sub(" ", str(by_type["callout"]["text"]))[: LIMITS["auto_summary"]]
+    if "status_strip" in by_type:
+        ss = by_type["status_strip"]
+        s = " · ".join(p for p in (ss.get("title"), ss.get("uptime"), ss.get("latency")) if p)
+        if s:
+            return s[: LIMITS["auto_summary"]]
     if "bilingual" in by_type:
         bi = by_type["bilingual"]
         txt = str(bi.get("translation") or bi.get("original") or "").strip()
@@ -1492,6 +2099,27 @@ def extract_blocks_search_text(blocks: list[dict[str, Any]] | None) -> str:
         elif btype == "timeline":
             for it in blk.get("items") or []:
                 chunks.append(f"{it.get('title') or ''} {it.get('text') or ''}".strip())
+        elif btype == "section":
+            chunks.append(f"{blk.get('title') or ''} {blk.get('subtitle') or ''} {blk.get('badge') or ''}".strip())
+        elif btype == "hero_kpi":
+            chunks.append(f"{blk.get('label') or ''} {blk.get('value') or ''}{blk.get('unit') or ''} {blk.get('caption') or ''}".strip())
+        elif btype == "callout":
+            chunks.append(f"{blk.get('title') or ''} {blk.get('text') or ''}".strip())
+        elif btype == "stat_grid":
+            for it in blk.get("items") or []:
+                chunks.append(f"{it.get('label') or ''} {it.get('value') or ''}".strip())
+        elif btype == "table":
+            for row in blk.get("rows") or []:
+                chunks.append(" ".join(str(c.get("text") or "") for c in row if isinstance(c, dict)))
+        elif btype == "status_strip":
+            chunks.append(f"{blk.get('title') or ''} {blk.get('uptime') or ''} {blk.get('latency') or ''}".strip())
+        elif btype == "node_grid":
+            for nd in blk.get("items") or []:
+                chunks.append(f"{nd.get('name') or ''} {nd.get('value') or ''} {nd.get('sub') or ''}".strip())
+        elif btype == "row":
+            sub = extract_blocks_search_text(blk.get("items") or [])
+            if sub:
+                chunks.append(sub)
     return "\n".join(c for c in chunks if c)
 
 
