@@ -1095,11 +1095,6 @@ class PosterHandler(BaseHTTPRequestHandler):
         if not fpath.is_file():
             self._respond_json(404, {"error": "not_found", "message": "媒体文件不存在"})
             return True
-        try:
-            raw = fpath.read_bytes()
-        except OSError:
-            self._respond_json(503, {"error": "media_unavailable"})
-            return True
         etag = f'"{fname.split(".")[0][:16]}"'
         inm = self.headers.get("If-None-Match", "").strip()
         if inm == etag or (inm.startswith("W/") and inm[2:] == etag):
@@ -1110,6 +1105,27 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._send_connection_headers()
             self.end_headers()
             return True
+        if head_only:
+            try:
+                fsize = fpath.stat().st_size
+            except OSError:
+                self._respond_json(503, {"error": "media_unavailable"})
+                return True
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_hsts_header_if_https()
+            self.send_header("Content-Length", str(fsize))
+            self._send_connection_headers()
+            self.end_headers()
+            return True
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            self._respond_json(503, {"error": "media_unavailable"})
+            return True
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("ETag", etag)
@@ -1119,8 +1135,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self._send_connection_headers()
         self.end_headers()
-        if not head_only:
-            self.wfile.write(raw)
+        self.wfile.write(raw)
         return True
 
     def _handle_media_upload(self) -> None:
@@ -1534,15 +1549,19 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b": ping\n\n")
                     self.wfile.flush()
                     continue
-                wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                # 仅持久化 sync_delta 事件推进 Last-Event-ID（使用真实 sync_events.seq），
-                # 普通实时广播帧不再写入内存自增的 hub.next_event_id()，彻底杜绝双序号体系串号污染游标。
-                if ev == "sync_delta" and isinstance(payload, dict) and payload.get("seq"):
-                    event_id = int(payload["seq"])
-                    frame = f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n"
+                wire_bytes = getattr(payload, "_wire_bytes", None)
+                if isinstance(wire_bytes, bytes):
+                    self.wfile.write(wire_bytes)
                 else:
-                    frame = f"event: {ev}\ndata: {wire}\n\n"
-                self.wfile.write(frame.encode("utf-8"))
+                    wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    # 仅持久化 sync_delta 事件推进 Last-Event-ID（使用真实 sync_events.seq），
+                    # 普通实时广播帧不再写入内存自增的 hub.next_event_id()，彻底杜绝双序号体系串号污染游标。
+                    if ev == "sync_delta" and isinstance(payload, dict) and payload.get("seq"):
+                        event_id = int(payload["seq"])
+                        frame = f"id: {event_id}\nevent: {ev}\ndata: {wire}\n\n"
+                    else:
+                        frame = f"event: {ev}\ndata: {wire}\n\n"
+                    self.wfile.write(frame.encode("utf-8"))
                 self.wfile.flush()
                 if ev in ("close", "session_revoked"):
                     break
