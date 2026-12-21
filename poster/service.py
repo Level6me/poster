@@ -2622,7 +2622,23 @@ class PosterService:
                     ),
                 )
                 updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg["id"],)).fetchone())
-                self.db.sync_fts(conn, updated["id"], updated)
+                # 1Hz 高频指标/图表增量刷新未改动可检索文本时跳过 FTS5 trigram 重建，避免无谓写放大与 WAL 锁竞争。
+                fts_dirty = (
+                    full_blocks_replaced
+                    or title != msg["title"]
+                    or subtitle != msg["subtitle"]
+                    or body != msg["body"]
+                    or summary != msg["summary"]
+                    or tags != msg["tags"]
+                    or thread != msg["thread"]
+                    or updated["channel"] != msg["channel"]
+                    or "bilingual" in raw_patch
+                    or "html" in raw_patch
+                    or "timeline" in raw_patch
+                    or has_tl_append
+                )
+                if fts_dirty:
+                    self.db.sync_fts(conn, updated["id"], updated)
                 # Only record history for metrics actually updated (or all metrics if full blocks were replaced)
                 only_keys = None if full_blocks_replaced else set(changed_metric_keys)
                 if full_blocks_replaced or changed_metric_keys:
@@ -2652,11 +2668,16 @@ class PosterService:
         if expires_at > 0:
             self._wake_bg()
 
-        self.hub.publish(
-            "card_patch",
-            {"message": updated, "changed_metrics": changed_metric_keys, "unread": unread, "channels": self.list_channels(owner_key_id=owner)},
-            owner_key_id=owner,
-        )
+        channel_changed = (updated["channel"] != msg["channel"]) or (bool(pinned) != bool(msg["pinned"]))
+        patch_payload: dict[str, Any] = {
+            "message": updated,
+            "changed_metrics": changed_metric_keys,
+            "unread": unread,
+        }
+        # 仅在频道或置顶变化时才附带全量 channels 统计，彻底消除 1Hz 实时卡刷新导致的每秒全表聚合扫描与带宽膨胀。
+        if channel_changed:
+            patch_payload["channels"] = self.list_channels(owner_key_id=owner)
+        self.hub.publish("card_patch", patch_payload, owner_key_id=owner)
         effective_level = _normalize_level(
             raw_patch.get("level"),
             silent=raw_patch.get("silent", False),
@@ -3824,12 +3845,20 @@ class PosterService:
                 gen_before = self._bg_gen
             try:
                 self.process_due_tasks()
+            except RuntimeError:
+                if self._stop.is_set():
+                    break
+                logger.exception("Background task loop error")
             except Exception:
                 logger.exception("Background task loop error")
             if self._stop.is_set():
                 break
             try:
                 self._recover_stuck_scheduled_pushes(stale_only=True)
+            except RuntimeError:
+                if self._stop.is_set():
+                    break
+                logger.exception("Failed to recover stuck scheduled pushes in background loop")
             except Exception:
                 logger.exception("Failed to recover stuck scheduled pushes in background loop")
             now = time.time()
@@ -3837,6 +3866,10 @@ class PosterService:
                 self._last_revoked_prune = now
                 try:
                     self.prune_revoked_sessions()
+                except RuntimeError:
+                    if self._stop.is_set():
+                        break
+                    logger.exception("Failed to prune revoked sessions in background loop")
                 except Exception:
                     logger.exception("Failed to prune revoked sessions in background loop")
             delay = self._next_wakeup_delay()

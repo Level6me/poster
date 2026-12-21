@@ -72,6 +72,7 @@
     }
   },
   "block_field_aliases": {
+    "bar_stack": {},
     "bilingual": {
       "original": [
         "en",
@@ -82,6 +83,11 @@
         "target"
       ]
     },
+    "callout": {},
+    "chart": {},
+    "countdown": {},
+    "divider": {},
+    "donut": {},
     "gallery": {
       "caption": [
         "alt"
@@ -93,11 +99,15 @@
         "src"
       ]
     },
+    "gauge": {},
+    "heatmap": {},
+    "hero_kpi": {},
     "html": {
       "html": [
         "content"
       ]
     },
+    "log_tail": {},
     "markdown": {
       "text": [
         "markdown",
@@ -109,11 +119,20 @@
         "data"
       ]
     },
+    "node_grid": {},
     "progress": {
       "percent": [
         "value"
       ]
     },
+    "rank_bars": {},
+    "rings": {},
+    "row": {},
+    "section": {},
+    "stat_grid": {},
+    "status_strip": {},
+    "steps": {},
+    "table": {},
     "timeline": {
       "text": [
         "message",
@@ -263,6 +282,29 @@
     "countdown"
   ],
   "blocks_spec": {
+    "bar_stack": {
+      "field_aliases": {},
+      "limits": {
+        "max_segments": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "total_label",
+        "show_legend"
+      ],
+      "renderers": {
+        "ios_view": "BarStackBlockView",
+        "web_css_class": "v2-bar-stack"
+      },
+      "required": [
+        "type",
+        "segments"
+      ],
+      "widget_supported": false
+    },
     "bilingual": {
       "field_aliases": {
         "original": [
@@ -295,6 +337,142 @@
       "requires_any_of_content": [
         "translation",
         "original"
+      ],
+      "widget_supported": false
+    },
+    "callout": {
+      "field_aliases": {},
+      "limits": {
+        "icon": 32,
+        "text": 500,
+        "title": 80
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "tone",
+        "icon"
+      ],
+      "renderers": {
+        "ios_view": "CalloutBlockView",
+        "web_css_class": "v2-callout"
+      },
+      "required": [
+        "type",
+        "text"
+      ],
+      "widget_supported": false
+    },
+    "chart": {
+      "field_aliases": {},
+      "kinds": [
+        "line",
+        "area",
+        "bar",
+        "step"
+      ],
+      "limits": {
+        "max_points": 120,
+        "max_series": 4
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "kind",
+        "height",
+        "unit",
+        "y_min",
+        "y_max",
+        "x_labels",
+        "smooth",
+        "show_grid",
+        "show_legend",
+        "footer_stats"
+      ],
+      "renderers": {
+        "ios_view": "ChartBlockView",
+        "web_css_class": "v2-chart"
+      },
+      "required": [
+        "type",
+        "series"
+      ],
+      "widget_supported": false
+    },
+    "countdown": {
+      "field_aliases": {},
+      "limits": {
+        "finished_text": 48,
+        "label": 64
+      },
+      "modes": [
+        "countdown",
+        "elapsed"
+      ],
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "label",
+        "mode",
+        "tone",
+        "finished_text"
+      ],
+      "renderers": {
+        "ios_view": "CountdownBlockView",
+        "web_css_class": "v2-countdown"
+      },
+      "required": [
+        "type",
+        "target_ts"
+      ],
+      "widget_supported": false
+    },
+    "divider": {
+      "field_aliases": {},
+      "limits": {
+        "label": 32
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "label"
+      ],
+      "renderers": {
+        "ios_view": "DividerBlockView",
+        "web_css_class": "v2-divider"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "donut": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "center_value",
+        "center_label",
+        "show_legend"
+      ],
+      "renderers": {
+        "ios_view": "DonutBlockView",
+        "web_css_class": "v2-donut"
+      },
+      "required": [
+        "type",
+        "items"
       ],
       "widget_supported": false
     },
@@ -341,6 +519,91 @@
       "url_policy": "http(s) or local /media/<hash>.<ext>; invalid URLs dropped and de-duplicated",
       "widget_supported": false
     },
+    "gauge": {
+      "field_aliases": {},
+      "limits": {
+        "label": 48,
+        "max_zones": 5
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "label",
+        "min",
+        "max",
+        "unit",
+        "tone",
+        "zones"
+      ],
+      "renderers": {
+        "ios_view": "GaugeBlockView",
+        "web_css_class": "v2-gauge"
+      },
+      "required": [
+        "type",
+        "value"
+      ],
+      "widget_supported": false
+    },
+    "heatmap": {
+      "field_aliases": {},
+      "limits": {
+        "max_cells": 168
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "columns",
+        "tone",
+        "legend"
+      ],
+      "renderers": {
+        "ios_view": "HeatmapBlockView",
+        "web_css_class": "v2-heatmap"
+      },
+      "required": [
+        "type",
+        "cells"
+      ],
+      "widget_supported": false
+    },
+    "hero_kpi": {
+      "field_aliases": {},
+      "limits": {
+        "badge": 24,
+        "caption": 100,
+        "delta": 24,
+        "label": 48,
+        "sparkline_points": 60,
+        "unit": 16,
+        "value": 32
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "unit",
+        "delta",
+        "delta_tone",
+        "badge",
+        "tone",
+        "caption",
+        "sparkline"
+      ],
+      "renderers": {
+        "ios_view": "HeroKPIBlockView",
+        "web_css_class": "v2-hero-kpi"
+      },
+      "required": [
+        "type",
+        "label",
+        "value"
+      ],
+      "widget_supported": false
+    },
     "html": {
       "client_difference": "Web 区分 inline / sandbox；iOS 统一 WKWebView 且禁用 JavaScript",
       "field_aliases": {
@@ -367,6 +630,34 @@
         "html"
       ],
       "whitelist_ref": "html_whitelist",
+      "widget_supported": false
+    },
+    "log_tail": {
+      "field_aliases": {},
+      "limits": {
+        "max_lines": 30
+      },
+      "log_levels": [
+        "info",
+        "warn",
+        "error",
+        "debug"
+      ],
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "max_lines"
+      ],
+      "renderers": {
+        "ios_view": "LogTailBlockView",
+        "web_css_class": "v2-log-tail"
+      },
+      "required": [
+        "type",
+        "lines"
+      ],
       "widget_supported": false
     },
     "markdown": {
@@ -443,6 +734,33 @@
       ],
       "widget_supported": false
     },
+    "node_grid": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24
+      },
+      "node_statuses": [
+        "ok",
+        "warn",
+        "down",
+        "idle"
+      ],
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "columns"
+      ],
+      "renderers": {
+        "ios_view": "NodeGridBlockView",
+        "web_css_class": "v2-node-grid"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
     "progress": {
       "accepts": [
         "object",
@@ -476,6 +794,218 @@
         "type"
       ],
       "widget_supported": true
+    },
+    "rank_bars": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 12
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "unit",
+        "max"
+      ],
+      "renderers": {
+        "ios_view": "RankBarsBlockView",
+        "web_css_class": "v2-rank-bars"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "rings": {
+      "field_aliases": {},
+      "limits": {
+        "max_rings": 4,
+        "max_stats": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "style",
+        "stats",
+        "stats_columns",
+        "header",
+        "ring_caption"
+      ],
+      "renderers": {
+        "ios_view": "RingsBlockView",
+        "web_css_class": "v2-rings"
+      },
+      "required": [
+        "type",
+        "rings"
+      ],
+      "styles": [
+        "single",
+        "segmented",
+        "concentric"
+      ],
+      "widget_supported": false
+    },
+    "row": {
+      "field_aliases": {},
+      "limits": {
+        "items": 2
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "ratios"
+      ],
+      "renderers": {
+        "ios_view": "RowBlockView",
+        "web_css_class": "v2-row"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "section": {
+      "field_aliases": {},
+      "limits": {
+        "badge": 32,
+        "icon": 32,
+        "subtitle": 120,
+        "title": 64
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "subtitle",
+        "icon",
+        "tone",
+        "badge",
+        "collapsible",
+        "collapsed"
+      ],
+      "renderers": {
+        "ios_view": "SectionBlockView",
+        "web_css_class": "v2-section"
+      },
+      "required": [
+        "type",
+        "title"
+      ],
+      "widget_supported": false
+    },
+    "stat_grid": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 16
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "columns",
+        "compact"
+      ],
+      "renderers": {
+        "ios_view": "StatGridBlockView",
+        "web_css_class": "v2-stat-grid"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "status_strip": {
+      "field_aliases": {},
+      "limits": {
+        "max_points": 60
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "title",
+        "uptime",
+        "latency",
+        "tone",
+        "start_label",
+        "end_label"
+      ],
+      "point_states": [
+        "ok",
+        "warn",
+        "down",
+        "empty"
+      ],
+      "renderers": {
+        "ios_view": "StatusStripBlockView",
+        "web_css_class": "v2-status-strip"
+      },
+      "required": [
+        "type",
+        "points"
+      ],
+      "widget_supported": false
+    },
+    "steps": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface"
+      ],
+      "renderers": {
+        "ios_view": "StepsBlockView",
+        "web_css_class": "v2-steps"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "step_statuses": [
+        "done",
+        "active",
+        "failed",
+        "pending"
+      ],
+      "widget_supported": false
+    },
+    "table": {
+      "aligns": [
+        "leading",
+        "center",
+        "trailing"
+      ],
+      "field_aliases": {},
+      "limits": {
+        "max_cols": 6,
+        "max_rows": 25
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "dense"
+      ],
+      "renderers": {
+        "ios_view": "TableBlockView",
+        "web_css_class": "v2-table"
+      },
+      "required": [
+        "type",
+        "columns",
+        "rows"
+      ],
+      "widget_supported": false
     },
     "timeline": {
       "accepts": [
@@ -679,25 +1209,34 @@
     "GET /api/app/messages?lite=1": {
       "kept_blocks": [
         "metrics",
-        "progress"
+        "progress",
+        "hero_kpi",
+        "rings",
+        "stat_grid",
+        "status_strip",
+        "gauge",
+        "bar_stack"
       ],
       "limitations": [
-        "其余 5 种块不下发，响应中标记 truncated=true；完整内容请用详情接口"
+        "其余块及 display=detail 的块不下发，响应中标记 truncated=true；完整内容请用详情接口"
       ],
       "metrics_preview_items": 3,
-      "truncated_flag": true
+      "truncated_flag": true,
+      "v2_preview_max_blocks": 2
     },
     "PATCH /api/v1/cards/<key>": {
       "blocks_full_replace": true,
       "incremental": [
         "metrics (deep merge by key)",
-        "timeline_append (prepend, capped at 30)"
+        "timeline_append (prepend, capped at 30)",
+        "patch_blocks (by block.id: chart.append, log_tail.append_lines, status_strip.append_point, replace, remove; supports row children)"
       ],
       "limitations": [
-        "gallery 与 markdown 没有顶层简写覆盖层，必须整体替换 blocks 数组",
+        "gallery 与 markdown 没有顶层简写覆盖层，必须整体替换 blocks 数组或通过 patch_blocks 按 id 替换",
         "progress / bilingual / timeline / html 的顶层简写是替换或删除整块"
       ],
       "mode": "patch",
+      "patch_blocks_by_id": true,
       "shorthand_overlays": [
         "metrics",
         "progress",

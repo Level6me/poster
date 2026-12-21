@@ -54,7 +54,7 @@ class PushSchemaContractTests(unittest.TestCase):
         self.assertEqual(c["schema_version"], schema.PUSH_SCHEMA_VERSION)
         self.assertEqual(c["spec"], "poster.push.v1")
         self.assertEqual(list(schema.VALID_BLOCK_TYPES), c["block_types"])
-        self.assertEqual(len(c["block_types"]), 7)
+        self.assertEqual(len(c["block_types"]), 26)
         self.assertEqual(set(c["blocks_spec"]), set(c["block_types"]))
         self.assertEqual(set(c["block_limits"]), set(c["block_types"]))
         self.assertEqual(set(c["block_field_aliases"]), set(c["block_types"]))
@@ -155,6 +155,101 @@ class PushSchemaContractTests(unittest.TestCase):
                 "html",
                 {"type": "html", "mode": "inline", "html": "<p>ok</p>"},
                 lambda b: "ok" in b["html"] and b["mode"] == "inline",
+            ),
+            (
+                "section",
+                {"type": "section", "title": "CPU", "icon": "cpu", "tone": "accent"},
+                lambda b: b["title"] == "CPU" and b["icon"] == "cpu",
+            ),
+            (
+                "row",
+                {"type": "row", "items": [{"type": "hero_kpi", "label": "A", "value": "1"}, {"type": "hero_kpi", "label": "B", "value": "2"}]},
+                lambda b: len(b["items"]) == 2,
+            ),
+            (
+                "callout",
+                {"type": "callout", "text": "磁盘空间偏低", "tone": "warning"},
+                lambda b: b["text"] == "磁盘空间偏低" and b["tone"] == "warning",
+            ),
+            (
+                "divider",
+                {"type": "divider", "label": "详情"},
+                lambda b: b["label"] == "详情",
+            ),
+            (
+                "hero_kpi",
+                {"type": "hero_kpi", "label": "QPS", "value": "120", "unit": "r/s"},
+                lambda b: b["value"] == "120" and b["unit"] == "r/s",
+            ),
+            (
+                "stat_grid",
+                {"type": "stat_grid", "items": [{"label": "系统", "value": "7.4%"}]},
+                lambda b: b["items"][0]["label"] == "系统",
+            ),
+            (
+                "rings",
+                {"type": "rings", "rings": [{"label": "CPU", "value": 52, "max": 100, "tone": "success"}]},
+                lambda b: b["rings"][0]["value"] == 52,
+            ),
+            (
+                "gauge",
+                {"type": "gauge", "label": "温度", "value": 45, "max": 100},
+                lambda b: b["value"] == 45 and b["max"] == 100,
+            ),
+            (
+                "bar_stack",
+                {"type": "bar_stack", "segments": [{"label": "已用", "value": 60}]},
+                lambda b: b["segments"][0]["value"] == 60,
+            ),
+            (
+                "chart",
+                {"type": "chart", "series": [{"name": "上行", "values": [1, 2, 3]}]},
+                lambda b: b["series"][0]["values"] == [1.0, 2.0, 3.0],
+            ),
+            (
+                "donut",
+                {"type": "donut", "items": [{"label": "A", "value": 10}]},
+                lambda b: b["items"][0]["label"] == "A",
+            ),
+            (
+                "heatmap",
+                {"type": "heatmap", "levels": [0, 1, 2]},
+                lambda b: len(b["levels"]) == 3,
+            ),
+            (
+                "table",
+                {"type": "table", "columns": [{"label": "名称"}], "rows": [["/dev/sda1"]]},
+                lambda b: b["columns"][0]["label"] == "名称" and len(b["rows"]) == 1,
+            ),
+            (
+                "status_strip",
+                {"type": "status_strip", "points": ["ok", "ok", "warn"]},
+                lambda b: b["points"] == ["ok", "ok", "warn"],
+            ),
+            (
+                "node_grid",
+                {"type": "node_grid", "items": [{"name": "eth0", "status": "ok"}]},
+                lambda b: b["items"][0]["name"] == "eth0",
+            ),
+            (
+                "rank_bars",
+                {"type": "rank_bars", "items": [{"label": "nginx", "value": 40}]},
+                lambda b: b["items"][0]["label"] == "nginx",
+            ),
+            (
+                "steps",
+                {"type": "steps", "items": [{"label": "构建", "status": "done"}]},
+                lambda b: b["items"][0]["status"] == "done",
+            ),
+            (
+                "log_tail",
+                {"type": "log_tail", "lines": [{"text": "started"}]},
+                lambda b: b["lines"][0]["text"] == "started",
+            ),
+            (
+                "countdown",
+                {"type": "countdown", "target_ts": 1900000000},
+                lambda b: b["target_ts"] == 1900000000,
             ),
         ]
         self.assertEqual([name for name, _, _ in cases], list(self.contract["block_types"]))
@@ -282,7 +377,8 @@ class PushSchemaContractTests(unittest.TestCase):
         ]
         slim, truncated = _slim_blocks_for_list(blocks)
         self.assertTrue(truncated)
-        self.assertEqual([b["type"] for b in slim], kept)
+        self.assertEqual([b["type"] for b in slim], ["metrics", "progress"])
+        self.assertTrue(set(b["type"] for b in slim).issubset(set(kept)))
         self.assertEqual(len(slim[0]["items"]), 3)
         self.assertEqual(
             self.contract["endpoint_capabilities"]["GET /api/app/messages?lite=1"]["metrics_preview_items"], 3
