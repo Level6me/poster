@@ -696,7 +696,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             header_key = self.headers.get("X-Poster-Key", "").strip()
             if header_key:
                 key_rec = self.svc.verify_push_key(header_key)
-                if key_rec and (principal.is_admin or int(key_rec["id"]) in principal.owned_key_ids):
+                # 个人 App 接口严格锁定在当前登录用户的自有密钥集合内，禁止管理员借 X-Poster-Key 横向切入他人信箱。
+                if key_rec and int(key_rec["id"]) in principal.owned_key_ids:
                     return (self.svc.resolve_mailbox_owner_id(key_rec), principal.is_admin)
             owner_id = principal.primary_key_id if principal.primary_key_id > 0 else None
             return (owner_id, principal.is_admin)
@@ -772,14 +773,14 @@ class PosterHandler(BaseHTTPRequestHandler):
         return getattr(self.server, "auth_mode", "") == "passkey_only"
 
     def _visible_push_keys(self, owner: int | None, is_admin: bool) -> list[dict[str, Any]]:
-        """非管理端只能看到自己信箱/账号名下的密钥，防止横向读取他人信箱。"""
+        """个人 App 视图严格仅返回当前账号/信箱名下的密钥，绝不混入其他用户密钥（全站密钥管理统一走 /api/admin/keys）。"""
         keys = [self._public_push_key(k) for k in self.svc.list_push_keys()]
-        if is_admin:
-            return keys
         principal = self._session_principal()
-        if principal is not None and principal.owned_key_ids:
+        if principal is not None:
             allowed = set(principal.owned_key_ids)
             return [k for k in keys if int(k.get("id") or 0) in allowed]
+        if is_admin:
+            return keys
         return [k for k in keys if int(k.get("id") or 0) == owner]
 
     def _require_admin(self, is_admin: bool) -> bool:
@@ -912,6 +913,12 @@ class PosterHandler(BaseHTTPRequestHandler):
         with self.svc.db.tx(write=False) as conn:
             subtree_ids = self.svc._channel_subtree_ids(conn, cid)
             ph = ",".join("?" for _ in subtree_ids)
+            ch_other = conn.execute(
+                f"SELECT 1 FROM channels WHERE id IN ({ph}) AND owner_key_id > 0 AND owner_key_id != ? LIMIT 1",
+                (*subtree_ids, int(owner)),
+            ).fetchone()
+            if ch_other is not None:
+                return True
             row = conn.execute(
                 f"SELECT 1 FROM messages WHERE channel_id IN ({ph}) AND owner_key_id != ? LIMIT 1",
                 (*subtree_ids, int(owner)),
@@ -1061,34 +1068,40 @@ class PosterHandler(BaseHTTPRequestHandler):
             return ".webp", "image/webp"
         return None
 
-    def _is_media_authorized(self) -> bool:
-        """启用账号认证或管理密码的部署下，`/media/<hash>.<ext>` 必须携带有效会话或推送密钥，禁止匿名读取。"""
+    def _resolve_media_requester(self) -> tuple[bool, int | None, bool]:
+        """校验 `/media/<hash>.<ext>` 访问权限，返回 (authorized, owner_key_id, is_legacy_admin)。"""
         auth_enabled = (
             self._is_passkey_only_mode()
             or self.svc.auth.user_count() > 0
             or bool(getattr(self.server, "admin_password", ""))
         )
         if not auth_enabled:
-            return True
-        if self._session_principal() is not None:
-            return True
-        if self._device_key() is not None:
-            return True
+            return True, None, True
+        principal = self._session_principal()
+        if principal is not None:
+            return True, (principal.primary_key_id if principal.primary_key_id > 0 else None), False
+        key_rec = self._device_key()
+        if key_rec is not None:
+            return True, self.svc.resolve_mailbox_owner_id(key_rec), False
         if self._admin_identity():
-            return True
-        return False
+            return True, None, True
+        return False, None, False
 
     def _serve_media(self, path: str, *, head_only: bool = False) -> bool:
         m = self._MEDIA_FILE_RE.fullmatch(path)
         if not m:
             return False
-        if not self._is_media_authorized():
+        authorized, media_owner, is_legacy_admin = self._resolve_media_requester()
+        if not authorized:
             if getattr(self, "_read_key_rate_limited", False):
                 self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
             else:
                 self._respond_json(401, {"error": "unauthorized", "message": "访问媒体资源需要登录或推送密钥"})
             return True
         fname = m.group(1)
+        if not self.svc.can_access_media(fname, media_owner, is_legacy_admin=is_legacy_admin):
+            self._respond_json(403, {"error": "forbidden", "message": "无权访问该媒体资源"})
+            return True
         ext = os.path.splitext(fname)[1].lower()
         ctype = self._MEDIA_MIME_BY_EXT.get(ext, "application/octet-stream")
         fpath = self._media_dir() / fname
@@ -1141,15 +1154,25 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _handle_media_upload(self) -> None:
         from .schema import LIMITS
 
-        authed = self._is_app_authed()
-        if not authed:
+        principal = self._session_principal()
+        uploader_owner: int | None = None
+        if principal is not None:
+            authed = True
+            uploader_owner = principal.primary_key_id if principal.primary_key_id > 0 else None
+        else:
+            authed = self._is_app_authed()
+            key_rec = None
             token = self._extract_push_key()
             if token:
                 key_rec, limited = self._verify_push_key_with_limit(token)
                 if limited:
                     self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
                     return
-                authed = bool(key_rec)
+                if key_rec:
+                    authed = True
+                    uploader_owner = self.svc.resolve_mailbox_owner_id(key_rec)
+            if authed and uploader_owner is None:
+                uploader_owner = self.svc.default_owner_key_id() or None
         if not authed:
             self._respond_json(401, {"error": "unauthorized", "message": "需要有效的推送密钥或已登录会话"})
             return
@@ -1260,6 +1283,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             tmp_path = fpath.with_suffix(ext + f".tmp.{secrets.token_hex(4)}")
             tmp_path.write_bytes(img_bytes)
             tmp_path.replace(fpath)
+        self.svc.record_media_owner(fname, uploader_owner)
         self._respond_json(
             200,
             {
@@ -1922,7 +1946,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "vapid_public_key": self.svc.get_setting("vapid_public_b64"),
                     "apns": apns_st,
                     "channels": self.svc.list_channels(owner_key_id=owner),
-                    "devices": self.svc.list_devices() if is_admin else [],
+                    "devices": (
+                        self.svc.list_devices(owner_key_id=owner)
+                        if principal is not None
+                        else (self.svc.list_devices() if is_admin else [])
+                    ),
                     "keys": self._visible_push_keys(owner, is_admin),
                     "unread": self.svc.unread_count(owner_key_id=owner),
                     "latest_seq": self.svc.auth.latest_sync_seq(user_id=uid, owner_key_id=owner),
@@ -2022,7 +2050,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, {"items": self.svc.list_channels(owner_key_id=owner)})
                 return
             if path == "/api/app/devices":
-                self._respond_json(200, {"items": self.svc.list_devices() if is_admin else []})
+                devices_out = (
+                    self.svc.list_devices(owner_key_id=owner)
+                    if principal is not None
+                    else (self.svc.list_devices() if is_admin else [])
+                )
+                self._respond_json(200, {"items": devices_out})
                 return
             if path == "/api/app/keys":
                 self._respond_json(200, {"items": self._visible_push_keys(owner, is_admin)})
@@ -2158,6 +2191,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 target_uid = int(body.get("user_id") or 0)
                 if target_uid > 0:
                     self.svc.auth.assign_push_key_to_user(int(rec["id"]), target_uid)
+                    self.svc._invalidate_keys_cache()
                 out = self._public_push_key(rec)
                 out["device_secret"] = self._generate_device_secret(int(rec["id"]))
                 self._respond_json(200, out)
@@ -2569,7 +2603,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if not self._require_global_write(owner, is_admin, channel_id=target_cid):
                     return
                 try:
-                    self._respond_json(200, self.svc.upsert_channel(body))
+                    self._respond_json(200, self.svc.upsert_channel(body, owner_key_id=owner))
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
@@ -2649,7 +2683,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dev_test = re.fullmatch(r"/api/app/devices/([^/]+)/test", path)
             if m_dev_test:
-                if not self._require_admin(is_admin):
+                if self._session_principal() is None and not self._require_admin(is_admin):
                     return
                 self._respond_json(
                     200, self.svc.send_device_test(unquote(m_dev_test.group(1)), owner_key_id=owner)
@@ -3008,7 +3042,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if not self._require_global_write(owner, is_admin, channel_id=target_cid):
                     return
                 try:
-                    deleted = self.svc.delete_channel(target_cid)
+                    deleted = self.svc.delete_channel(target_cid, owner_key_id=owner)
                     self._respond_json(200 if deleted else 404, {"ok": deleted})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
@@ -3022,6 +3056,16 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_key = re.fullmatch(r"/api/app/keys/([0-9]+)", path)
             if m_key:
+                principal = self._session_principal()
+                if principal is not None:
+                    try:
+                        deleted = self.svc.delete_push_key(int(m_key.group(1)), user_id=principal.user_id)
+                        self._respond_json(200 if deleted else 404, {"ok": deleted})
+                    except PermissionError as exc:
+                        self._respond_json(403, {"error": "forbidden", "message": str(exc)})
+                    except ValueError as exc:
+                        self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                    return
                 if not self._require_admin(is_admin):
                     return
                 try:

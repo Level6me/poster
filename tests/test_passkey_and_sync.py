@@ -683,6 +683,174 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(opt4["publicKey"]["user"]["name"], "alice")
         self.assertEqual(len(opt4["publicKey"]["excludeCredentials"]), 1)
 
+    def test_multi_user_strict_isolation_keys_devices_channels_history_and_media(self) -> None:
+        """Admin and member accounts must never leak keys, devices, empty channels (e.g. portguard), history, or media across users."""
+        alice, _, _ = self._register_admin_with_passkey("alice_iso")
+        alice_hdr = {"Authorization": f"Bearer {alice['access_token']}"}
+
+        # Register second user Bob
+        self.svc.auth.set_allow_public_registration(True)
+        st_opt, opt = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"flow": "signup", "username": "bob_iso", "display_name": "Bob"},
+        )
+        self.assertEqual(st_opt, 200, opt)
+        _, cose_b = _make_es256_keypair()
+        cred_b = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose_b,
+        )
+        st_ver, bob = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt["challenge_id"], "name": "Bob iPhone", "credential": cred_b},
+        )
+        self.assertEqual(st_ver, 200, bob)
+        bob_hdr = {"Authorization": f"Bearer {bob['access_token']}"}
+
+        # 1. Keys isolation: Admin Alice must NOT see Bob's keys in /api/app/keys, /bootstrap, or /auth/me
+        bob_key_token = bob["push_key"]
+        for endpoint in ("/api/app/keys", "/api/app/bootstrap?include_feed=0", "/api/app/auth/me"):
+            st, data = self._req("GET", endpoint, headers=alice_hdr)
+            self.assertEqual(st, 200, (endpoint, data))
+            items = data.get("items") if "items" in data else data.get("keys", [])
+            tokens = {k["token"] for k in items}
+            self.assertIn(alice["push_key"], tokens)
+            self.assertNotIn(bob_key_token, tokens, f"{endpoint} leaked Bob's push key to Alice")
+
+        # Bob creates and deletes his own secondary key; Alice cannot delete Bob's key via /api/app/keys/<id>
+        st_new, bob_sec = self._req("POST", "/api/app/keys", {"name": "Bob Secondary"}, headers=bob_hdr)
+        self.assertEqual(st_new, 200, bob_sec)
+        st_forb, _ = self._req("DELETE", f"/api/app/keys/{bob_sec['id']}", headers=alice_hdr)
+        self.assertEqual(st_forb, 403)
+        st_del_ok, _ = self._req("DELETE", f"/api/app/keys/{bob_sec['id']}", headers=bob_hdr)
+        self.assertEqual(st_del_ok, 200)
+        # Bob cannot delete his own primary key
+        bob_primary_id = bob["keys"][0]["id"]
+        st_del_pri, _ = self._req("DELETE", f"/api/app/keys/{bob_primary_id}", headers=bob_hdr)
+        self.assertEqual(st_del_pri, 400)
+
+        # 2. Devices isolation: Alice sees only Alice's devices; Bob sees only Bob's devices
+        st_da, dev_a = self._req(
+            "POST",
+            "/api/app/devices",
+            {"channel_type": "app_session", "device_id": "dev-alice-1", "name": "Alice iPhone"},
+            headers=alice_hdr,
+        )
+        self.assertEqual(st_da, 200, dev_a)
+        st_db, dev_b = self._req(
+            "POST",
+            "/api/app/devices",
+            {"channel_type": "app_session", "device_id": "dev-bob-1", "name": "Bob iPhone"},
+            headers=bob_hdr,
+        )
+        self.assertEqual(st_db, 200, dev_b)
+
+        st_la, list_a = self._req("GET", "/api/app/devices", headers=alice_hdr)
+        self.assertEqual(st_la, 200)
+        ids_a = {d["device_id"] for d in list_a["items"]}
+        self.assertIn("dev-alice-1", ids_a)
+        self.assertNotIn("dev-bob-1", ids_a)
+
+        st_lb, list_b = self._req("GET", "/api/app/devices", headers=bob_hdr)
+        self.assertEqual(st_lb, 200)
+        ids_b = {d["device_id"] for d in list_b["items"]}
+        self.assertIn("dev-bob-1", ids_b)
+        self.assertNotIn("dev-alice-1", ids_b)
+
+        # Admin Alice cannot pivot into Bob's mailbox by passing X-Poster-Key: bob_key_token
+        self._req(
+            "POST",
+            "/api/v1/push",
+            {"title": "Bob Secret Msg", "channel": "default", "notify": False},
+            headers={"X-Poster-Key": bob_key_token},
+        )
+        st_pivot, pivot_msgs = self._req(
+            "GET",
+            "/api/app/messages",
+            headers={**alice_hdr, "X-Poster-Key": bob_key_token},
+        )
+        self.assertEqual(st_pivot, 200)
+        self.assertNotIn("Bob Secret Msg", [m["title"] for m in pivot_msgs["items"]])
+
+        # 3. Empty channel isolation (portguard regression) & channel delete/clear isolation
+        st_pg, _ = self._req(
+            "POST",
+            "/api/app/channels",
+            {"id": "portguard", "name": "PortGuard", "icon": "🛡️"},
+            headers=alice_hdr,
+        )
+        self.assertEqual(st_pg, 200)
+        st_cb, chs_b = self._req("GET", "/api/app/channels", headers=bob_hdr)
+        self.assertEqual(st_cb, 200)
+        self.assertNotIn("portguard", {c["id"] for c in chs_b["items"]})
+        st_ca, chs_a = self._req("GET", "/api/app/channels", headers=alice_hdr)
+        self.assertEqual(st_ca, 200)
+        self.assertIn("portguard", {c["id"] for c in chs_a["items"]})
+
+        # Shared channel ops: both push messages + record view history; Alice deleting ops must NOT touch Bob
+        st_p1, m1 = self._req(
+            "POST",
+            "/api/v1/push",
+            {"title": "Alice Ops", "channel": "ops", "notify": False},
+            headers={"X-Poster-Key": alice["push_key"]},
+        )
+        st_p2, m2 = self._req(
+            "POST",
+            "/api/v1/push",
+            {"title": "Bob Ops", "channel": "ops", "notify": False},
+            headers={"X-Poster-Key": bob_key_token},
+        )
+        self.assertEqual(st_p1, 200)
+        self.assertEqual(st_p2, 200)
+        self.svc.auth.record_view_history(
+            int(bob["user"]["id"]),
+            {
+                "id": f"msg:{m2['message']['id']}",
+                "message_id": int(m2["message"]["id"]),
+                "kind": "message",
+                "title": "Bob Ops",
+                "channel": "ops",
+            },
+        )
+        st_del_ch, _ = self._req("DELETE", "/api/app/channels/ops", headers=alice_hdr)
+        self.assertEqual(st_del_ch, 200)
+        st_bm, bob_msgs = self._req("GET", "/api/app/messages?channel=ops", headers=bob_hdr)
+        self.assertEqual(st_bm, 200)
+        self.assertEqual([m["title"] for m in bob_msgs["items"]], ["Bob Ops"])
+        self.assertEqual(len(self.svc.auth.list_view_history(int(bob["user"]["id"]))), 1)
+
+        # 4. Media ownership isolation: Alice uploads PNG -> Alice reads 200, Bob gets 403
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 48
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/v1/media",
+            body=png_bytes,
+            headers={
+                "Host": "poster.example.com",
+                "X-Forwarded-Proto": "https",
+                "Content-Type": "image/png",
+                "Authorization": f"Bearer {alice['access_token']}",
+            },
+        )
+        resp_up = conn.getresponse()
+        up_data = json.loads(resp_up.read().decode("utf-8"))
+        conn.close()
+        self.assertEqual(resp_up.status, 200, up_data)
+        media_url = up_data["url"]
+
+        st_ma, _ = self._req("GET", media_url, headers=alice_hdr)
+        self.assertEqual(st_ma, 200)
+        st_mb, _ = self._req("GET", media_url, headers=bob_hdr)
+        self.assertEqual(st_mb, 403)
+        st_mb_key, _ = self._req("GET", media_url, headers={"X-Poster-Key": bob_key_token})
+        self.assertEqual(st_mb_key, 403)
+
 
 if __name__ == "__main__":
     unittest.main()
