@@ -697,7 +697,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             if header_key:
                 key_rec = self.svc.verify_push_key(header_key)
                 if key_rec and (principal.is_admin or int(key_rec["id"]) in principal.owned_key_ids):
-                    return (int(key_rec["id"]), principal.is_admin)
+                    return (self.svc.resolve_mailbox_owner_id(key_rec), principal.is_admin)
             owner_id = principal.primary_key_id if principal.primary_key_id > 0 else None
             return (owner_id, principal.is_admin)
 
@@ -726,7 +726,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
         self._device_key_present = key_rec is not None
         if key_rec is not None:
-            return (int(key_rec["id"]), False)
+            return (self.svc.resolve_mailbox_owner_id(key_rec), False)
         if self._admin_identity():
             return (None, True)
         if self._is_app_authed():  # 免密公开部署：匿名请求落到默认信箱
@@ -1614,7 +1614,12 @@ class PosterHandler(BaseHTTPRequestHandler):
         src = "shorthand"
 
         try:
-            res = self.svc.push(payload, channel_scope=scope, source=src, owner_key_id=int(key_rec["id"]))
+            res = self.svc.push(
+                payload,
+                channel_scope=scope,
+                source=src,
+                owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+            )
             self._respond_json(200, {"code": 200, "message": "success", **res})
         except PermissionError as exc:
             self._respond_json(403, {"code": 403, "error": "forbidden", "message": str(exc)})
@@ -2059,7 +2064,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 scope = key_rec.get("channel_scope") or ""
                 if scope:
                     payload["channel"] = scope
-                owner = int(key_rec["id"])
+                owner = self.svc.resolve_mailbox_owner_id(key_rec)
                 # H1: an Idempotency-Key turns a retry into a natural upsert.
                 # Only the SHA-256 digest of the header reaches the business
                 # layer; the raw header is never trusted or stored.
@@ -2665,6 +2670,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                 principal = self._session_principal()
                 if principal is not None:
                     self.svc.auth.assign_push_key_to_user(int(rec["id"]), principal.user_id)
+                    self.svc._invalidate_keys_cache()
+                    rec["user_id"] = principal.user_id
                 out = self._public_push_key(rec)
                 # 新建密钥同时下发一次设备注册证明；hash 绝不外发。
                 out["device_secret"] = self._generate_device_secret(int(rec["id"]))
@@ -2704,7 +2711,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if scope:
                     payload["channel"] = scope
                 self._respond_json(
-                    200, self.svc.push(payload, channel_scope=scope, owner_key_id=int(key_rec["id"]))
+                    200,
+                    self.svc.push(
+                        payload,
+                        channel_scope=scope,
+                        owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+                    ),
                 )
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
@@ -2777,7 +2789,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     200,
                     self.svc.patch_card(
                         unquote(m_card.group(1)), patch,
-                        channel_scope=scope, owner_key_id=int(key_rec["id"]),
+                        channel_scope=scope, owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
                     ),
                 )
             except PermissionError as exc:
@@ -2879,7 +2891,9 @@ class PosterHandler(BaseHTTPRequestHandler):
             scope = key_rec.get("channel_scope") or ""
             try:
                 deleted = self.svc.delete_by_key_or_id(
-                    unquote(m_v1.group(1)), channel_scope=scope, owner_key_id=int(key_rec["id"])
+                    unquote(m_v1.group(1)),
+                    channel_scope=scope,
+                    owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
                 )
                 self._respond_json(200 if deleted else 404, {"ok": deleted, "deleted": deleted})
             except PermissionError as exc:

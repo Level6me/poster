@@ -614,6 +614,11 @@ class PosterService:
         self._bg_thread: threading.Thread | None = None
 
         try:
+            self.consolidate_user_secondary_key_mailboxes()
+        except Exception as exc:
+            logger.warning("Failed to consolidate user secondary key mailboxes: %s", exc)
+
+        try:
             with self.db.tx(write=False) as _conn:
                 cols = {str(r[1]) for r in _conn.execute("PRAGMA table_info(revoked_sessions)").fetchall()}
                 self._revoked_exp_col = next((c for c in _REVOKED_EXP_COLUMNS if c in cols), "")
@@ -869,6 +874,65 @@ class PosterService:
             except Exception as exc:
                 logger.debug("Failed to flush push_key last_used_at: %s", exc)
         return dict(rec)
+
+    def resolve_mailbox_owner_id(self, key_rec: dict[str, Any] | None) -> int:
+        """将同一 Passkey 账号下创建的多个推送密钥统一路由至该账号主信箱（primary_key_id）。
+
+        - Passkey 用户（push_keys.user_id > 0）在「设置 → 密钥管理」创建的任意副密钥，
+          推送内容均归属该用户主信箱，确保本人 App 收件箱/实时卡/SSE/APNs 实时可见，
+          且删除副密钥时仅吊销令牌、不会误删主信箱消息；
+        - 未绑定账号的传统设备密钥（user_id == 0）保持按自身 key_id 独立隔离，完全兼容旧语义。
+        """
+        if not key_rec:
+            return self.default_owner_key_id()
+        key_id = int(key_rec["id"])
+        uid = int(key_rec.get("user_id") or 0)
+        if uid <= 0:
+            return key_id
+        cache = self._load_keys_cache()
+        same_user_ids = [
+            int(k["id"])
+            for k in cache.values()
+            if int(k.get("user_id") or 0) == uid
+        ]
+        return min(same_user_ids) if same_user_ids else key_id
+
+    def consolidate_user_secondary_key_mailboxes(self) -> int:
+        """一次性归并 Passkey 用户副密钥历史遗留的孤立消息/实时卡到该用户主信箱。"""
+        moved = 0
+        with self.db.tx(write=True) as conn:
+            rows = conn.execute(
+                "SELECT id, user_id FROM push_keys WHERE user_id > 0 ORDER BY user_id ASC, id ASC"
+            ).fetchall()
+            primary_by_user: dict[int, int] = {}
+            secondary_pairs: list[tuple[int, int]] = []
+            for r in rows:
+                uid = int(r["user_id"])
+                kid = int(r["id"])
+                if uid not in primary_by_user:
+                    primary_by_user[uid] = kid
+                elif kid != primary_by_user[uid]:
+                    secondary_pairs.append((kid, primary_by_user[uid]))
+            for sec_id, pri_id in secondary_pairs:
+                cur = conn.execute(
+                    "UPDATE messages SET owner_key_id=? "
+                    "WHERE owner_key_id=? AND ("
+                    "card_key IS NULL OR card_key='' OR card_key NOT IN ("
+                    "SELECT card_key FROM messages WHERE owner_key_id=? AND card_key IS NOT NULL AND card_key!=''"
+                    "))",
+                    (pri_id, sec_id, pri_id),
+                )
+                moved += int(cur.rowcount or 0)
+                conn.execute("UPDATE card_history SET owner_key_id=? WHERE owner_key_id=?", (pri_id, sec_id))
+                conn.execute("UPDATE OR IGNORE devices SET owner_key_id=? WHERE owner_key_id=?", (pri_id, sec_id))
+                conn.execute(
+                    "UPDATE OR IGNORE live_activity_tokens SET owner_key_id=? WHERE owner_key_id=?",
+                    (pri_id, sec_id),
+                )
+                conn.execute("UPDATE sync_events SET owner_key_id=? WHERE owner_key_id=?", (pri_id, sec_id))
+        if moved > 0:
+            logger.info("Consolidated %d messages/cards from secondary user keys into primary mailboxes", moved)
+        return moved
 
     def list_push_keys(self) -> list[dict[str, Any]]:
         with self.db.tx(write=False) as conn:
