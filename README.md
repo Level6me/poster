@@ -10,9 +10,9 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 ## 核心特性
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
-2. **标准结构化数据块引擎 (`poster.push.v1`)**：内置 `metrics`（KV 指标卡 + 涨跌语义色 + 24 点 Sparkline 趋势图）、`bilingual`（双语译文对照）、`gallery`（多图画廊 + 原生灯箱）、`progress`（进度条 + 状态注记）、`timeline`（标题/正文/语义色时间线）、`markdown`（独立排版块）、`html`（安全渲染块）以及 `actions`（外链 / 复制 / 服务端代理 Webhook），严格按发送顺序混排渲染。
-3. **原生 iOS 客户端 + 多通道实时触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + 灵动岛 Live Activity + 通知服务扩展 NSE 附件）、**SSE 实时事件流**、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
-4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge 与 SSE 实时局部刷新，默认 `notify: false` 不新增记录、不增加未读、不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
+2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2)**：内置 7 种基础块（`metrics`、`bilingual`、`gallery`、`progress`、`timeline`、`markdown`、`html`）与 **19 种通用原生仪表盘可视化扩展块**（`section`、`row` Bento 混排、`hero_kpi`、`stat_grid`、`rings` 单/分段/同心三环、`gauge`、`bar_stack`、`chart` 多系列折线/面积/柱状/阶梯图、`donut`、`heatmap`、`table`、`status_strip`、`node_grid`、`rank_bars`、`steps`、`log_tail`、`countdown`、`callout`、`divider`）以及 3 种 `actions`，严格按发送顺序混排渲染。
+3. **原生 iOS 客户端 + 多通道实时触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + 灵动岛 Live Activity + 通知服务扩展 NSE 附件）、**SSE 实时事件流**（15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
 7. **协议自描述与轻量化接入**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，并附带零依赖 Python / Node.js 单文件客户端与 iOS App 内置一键测试工具。
@@ -22,7 +22,8 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 | 文档 | 内容 |
 | --- | --- |
 | [服务端完整 Wiki](docs/wiki/Home.md) | 部署运维、全量环境变量、核心架构、API 手册、APNs/SSE 机制、安全规范与排障 |
-| [README §2 标准消息推送内容规范](#2-七种标准结构化数据块-blocks) | 顶层字段表、七块速查、各端能力差异、归一化示例 |
+| [仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md) | 19 种原生仪表盘/图表/状态/终端块字段规范、`patch_blocks` 增量更新与开箱示例 |
+| [README §2 标准消息推送内容规范](#2-结构化数据块-blocks7-种基础块--19-种-blocks-v2-仪表盘块) | 顶层字段表、全量块速查、各端能力差异、归一化示例 |
 | [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、渲染说明、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
 | [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
 | [契约导出脚本](tools/export_push_schema.py) | `python tools/export_push_schema.py` 重新导出、`--check` 在 CI 校验一致性 |
@@ -154,11 +155,11 @@ python3 -m poster
 | `ttl` / `delay` | `int` | 秒 | `schedule_at`, `scheduleAt` | `ttl` 到期自动焚毁；`delay` / `schedule_at` 持久化定时投递 |
 | `source` / `meta` | `string` / `object` | `<= 4KB` | `sender`, `sound` | 写入标准 `meta`（含 `schema_version: 1`、`source` 及扩展字段） |
 
-### 2. 七种标准结构化数据块 (`blocks`)
+### 2. 结构化数据块 (`blocks`：7 种基础块 + 19 种 Blocks v2 仪表盘块)
 
-`blocks` 是**可任意混排**的富内容组件数组：一条消息可同时含「正文 + 指标卡 + 图片墙 + 时间线」。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`，不是第三种类型。除 `blocks` 外，详情页还会渲染顶层 `body`、`images`、`actions`、标签、`footer` 等字段，它们不占这 7 个名额。
+`blocks` 是**可任意混排**的富内容与原生可视化组件数组：除 7 种基础内容块外，**v1.3.0 起向下兼容扩展 19 种通用仪表盘可视化块（Blocks v2）**，同时服务于实时卡片与收件箱消息（老版本客户端遇到未识别块将安全忽略）。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`。
 
-> **完整规范**：[内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md)（逐块字段表、渲染说明、错误示例、新增块 SOP）· [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）。
+> **完整规范**：[仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md) · [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) · [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）。
 
 #### 2.1 逐块字段速查
 
@@ -179,9 +180,9 @@ python3 -m poster
 | 场景 | 支持范围 |
 | --- | --- |
 | `POST /api/v1/push`、`PUT /cards/<key>` 顶层简写 | 仅 `metrics` / `progress` / `bilingual` / `timeline` / `html`（另有 `format=html` + `body`）；**`gallery`、`markdown` 必须放进 `blocks` 数组** |
-| `PATCH /api/v1/cards/<key>` | 支持整体替换 `blocks`；简写覆盖层同样只有上述 5 种，其中 `metrics` 按 key 深度合并、`timeline_append` 增量前插，其余为整块替换/删除。更新 `gallery` / `markdown` 请整体传 `blocks` |
-| `GET /api/app/messages?lite=1` | 仅保留 `metrics`（前 3 项）与 `progress`，其余 5 种不下发且标记 `truncated=true`；完整内容请用详情接口 |
-| iOS App 详情页 | 7 块 + 3 动作 + 原生图片灯箱，严格按 `blocks` 顺序渲染；HTML 统一使用禁用 JS 与严格 CSP 的 `WKWebView`；外链仅 https |
+| `PATCH /api/v1/cards/<key>` | 支持整体替换 `blocks`、**`patch_blocks` 按 `id` 定向原地补丁**（含 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` / `remove`）；简写覆盖层支持上述 5 种（`metrics` 深度合并、`timeline_append` 前插） |
+| `GET /api/app/messages?lite=1` | 保留 `metrics`（前 3 项）、`progress` 及最多 2 个轻量 v2 预览块（`hero_kpi` / `rings` / `stat_grid` / `status_strip` / `gauge` / `bar_stack`，自动跳过 `display:"detail"`），其余标记 `truncated=true` |
+| iOS App 详情页 / 实时卡 | 原生 SwiftUI 渲染全部 **7 种基础块 + 19 种 Blocks v2 块** + 3 动作 + 原生图片灯箱；实时卡列表支持 Bento 混排与 `display:"list"\|"detail"\|"both"` 控制；HTML 统一禁用 JS 与严格 CSP |
 | 锁屏通知（Web Push / APNs NSE） | **不渲染任何块**，只有文本、图标、主图附件、`copy` category、thread/badge；载荷 ≤ 4096 B |
 | Widget / 灵动岛 | 仅 `progress` 的 `percent/status` + `summary`；取 `pinned && !privacy` 的前 20 张实时卡 |
 
@@ -198,6 +199,20 @@ python3 -m poster
 ```
 
 `html.sandbox` 的安全约束：运行于**空 `sandbox` 的 iframe**（无 `allow-scripts` / `allow-popups` / `allow-same-origin`、无 postMessage 桥、无 `<base target="_blank">`），服务端额外剔除 `position`/`inset`/`z-index`/`opacity`/`pointer-events` 等可用于覆盖点击的 CSS 属性，`<a href>` 仅放行公网 https，`<a href>`/`<img src>` 均禁止私网地址。完整标签/CSS 白名单见契约 `html_whitelist`。
+
+#### 2.4 Blocks v2 仪表盘与可视化扩展块（19 种）
+
+所有 v2 块支持公共元数据：`id`（供 `patch_blocks` 定向增量更新）、`display`（`both` / `list` / `detail`）、`surface`（`card` / `plain`）。
+
+| 分类 | 块类型 (`type`) | 典型用途 |
+| --- | --- | --- |
+| 布局骨架 | `section`、`row`、`callout`、`divider` | 彩色图标分区头、Bento 2 列比例混排、语义提示条、分隔线 |
+| 焦点与仪表 | `hero_kpi`、`stat_grid`、`rings`、`gauge`、`bar_stack` | 大号主指标、彩色竖条网格、单/分段/同心三环、210° 刻度仪、堆叠占比条 |
+| 图表与趋势 | `chart`、`donut`、`heatmap` | 多系列折线/面积/柱状/阶梯图、分类环形饼图、强度热力格 |
+| 表格与状态 | `table`、`status_strip`、`node_grid`、`rank_bars` | 紧凑多列表格、Uptime 心跳条、多节点方阵、比例底条排行榜 |
+| 实时运行态 | `steps`、`log_tail`、`countdown` | 阶段流水线、深色终端日志窗、客户端本地每秒自驱动正/倒计时 |
+
+详细字段规格、`patch_blocks` 增量语法与完整推送示例请见 [仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md)。
 
 #### 2.4 非法输入的归一化（不报错，静默清洗）
 
