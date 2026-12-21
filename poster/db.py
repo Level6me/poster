@@ -71,6 +71,9 @@ class PosterDB:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA cache_size=-32000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA mmap_size=67108864")
         with self._conns_lock:
             self._all_conns.add(conn)
         return conn
@@ -91,16 +94,21 @@ class PosterDB:
     def _acquire_conn(self) -> sqlite3.Connection:
         if self._closed:
             raise RuntimeError("PosterDB is closed")
-        while True:
-            try:
-                conn = self._pool.get_nowait()
-            except queue.Empty:
-                return self._new_connection()
-            try:
-                conn.execute("SELECT 1")
-                return conn
-            except sqlite3.Error:
-                self._close_conn(conn)
+        try:
+            return self._pool.get_nowait()
+        except queue.Empty:
+            return self._new_connection()
+
+    def _begin_with_retry(self, sql: str) -> sqlite3.Connection:
+        conn = self._acquire_conn()
+        try:
+            conn.execute(sql)
+            return conn
+        except sqlite3.Error:
+            self._close_conn(conn)
+            conn = self._new_connection()
+            conn.execute(sql)
+            return conn
 
     def _release_conn(self, conn: sqlite3.Connection) -> None:
         if self._closed:
@@ -165,9 +173,8 @@ class PosterDB:
 
         if write:
             with self._write_lock:
-                conn = self._acquire_conn()
+                conn = self._begin_with_retry("BEGIN IMMEDIATE")
                 try:
-                    conn.execute("BEGIN IMMEDIATE")
                     self._local.active_tx = (conn, True, 0)
                     try:
                         yield conn
@@ -185,9 +192,8 @@ class PosterDB:
                 finally:
                     self._release_conn(conn)
         else:
-            conn = self._acquire_conn()
+            conn = self._begin_with_retry("BEGIN")
             try:
-                conn.execute("BEGIN")
                 self._local.active_tx = (conn, False, 0)
                 try:
                     yield conn
@@ -576,6 +582,9 @@ class PosterDB:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_unread_count ON messages(is_read, kind, expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_unread ON messages(owner_key_id, kind, is_read, level, expires_at)"
             )
             conn.execute(
                 """

@@ -481,6 +481,10 @@ class SSEHub:
                     if self._owners.get(id(q)) in (None, int(owner_key_id))
                     and not (skip_v2_dup and self._sessions.get(id(q)))
                 ]
+        if not targets:
+            return
+        if isinstance(data, dict) and not isinstance(data, _EncodedSSEPayload):
+            data = _EncodedSSEPayload(data, _encode_sse_frame(event, data))
         for q in targets:
             self._put(q, event, data)
 
@@ -493,6 +497,24 @@ class SSEHub:
     def active_count(self) -> int:
         with self._lock:
             return len(self._subs)
+
+
+class _EncodedSSEPayload(dict):
+    """dict 子类：携带一次性预编码的 SSE wire bytes，多设备扇出零重复 json.dumps 且完全兼容 dict 读取。"""
+
+    __slots__ = ("_wire_bytes",)
+
+    def __init__(self, data: dict[str, Any], wire_bytes: bytes):
+        super().__init__(data)
+        self._wire_bytes = wire_bytes
+
+
+def _encode_sse_frame(event: str, payload: dict[str, Any]) -> bytes:
+    wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if event == "sync_delta" and payload.get("seq"):
+        event_id = int(payload["seq"])
+        return f"id: {event_id}\nevent: {event}\ndata: {wire}\n\n".encode("utf-8")
+    return f"event: {event}\ndata: {wire}\n\n".encode("utf-8")
 
 
 class PosterService:
@@ -577,6 +599,8 @@ class PosterService:
         发生在 push() 成功之后、状态回写 sent 之前，此时重启不能重复通知。
         """
         now = time.time()
+        if self._stop.is_set() or getattr(self.db, "_closed", False):
+            return 0
         try:
             with self.db.tx(write=True) as conn:
                 stuck = conn.execute(
@@ -1259,16 +1283,25 @@ class PosterService:
                     """
                     SELECT
                         c.*,
-                        COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
-                        COALESCE(SUM(CASE WHEN m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS active_unread,
-                        COALESCE(SUM(CASE WHEN m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
-                        COALESCE(SUM(CASE WHEN m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards
+                        COALESCE(agg.unread, 0) AS unread,
+                        COALESCE(agg.active_unread, 0) AS active_unread,
+                        COALESCE(agg.total, 0) AS total,
+                        COALESCE(agg.live_cards, 0) AS live_cards
                     FROM channels c
-                    LEFT JOIN messages m ON m.channel_id = c.id
-                    GROUP BY c.id
+                    LEFT JOIN (
+                        SELECT
+                            channel_id,
+                            SUM(CASE WHEN is_read=0 AND kind='message' THEN 1 ELSE 0 END) AS unread,
+                            SUM(CASE WHEN is_read=0 AND kind='message' AND level != 'passive' THEN 1 ELSE 0 END) AS active_unread,
+                            COUNT(*) AS total,
+                            SUM(CASE WHEN kind='live_card' THEN 1 ELSE 0 END) AS live_cards
+                        FROM messages
+                        WHERE expires_at=0 OR expires_at>?
+                        GROUP BY channel_id
+                    ) agg ON agg.channel_id = c.id
                     ORDER BY c.sort_order ASC, c.created_at ASC
                     """,
-                    [now, now, now, now],
+                    [now],
                 ).fetchall()
                 return self._rollup_channel_stats([dict(r) for r in rows])
 
@@ -1276,17 +1309,27 @@ class PosterService:
                 """
                 SELECT
                     c.*,
-                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.is_read=0 AND m.kind='message' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS unread,
-                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS active_unread,
-                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS total,
-                    COALESCE(SUM(CASE WHEN m.owner_key_id = ? AND m.kind='live_card' AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS live_cards,
-                    COALESCE(SUM(CASE WHEN m.owner_key_id != ? AND m.id IS NOT NULL AND (m.expires_at=0 OR m.expires_at>?) THEN 1 ELSE 0 END), 0) AS _other_total
+                    COALESCE(agg.unread, 0) AS unread,
+                    COALESCE(agg.active_unread, 0) AS active_unread,
+                    COALESCE(agg.total, 0) AS total,
+                    COALESCE(agg.live_cards, 0) AS live_cards,
+                    COALESCE(agg._other_total, 0) AS _other_total
                 FROM channels c
-                LEFT JOIN messages m ON m.channel_id = c.id
-                GROUP BY c.id
+                LEFT JOIN (
+                    SELECT
+                        channel_id,
+                        SUM(CASE WHEN owner_key_id = ? AND is_read=0 AND kind='message' THEN 1 ELSE 0 END) AS unread,
+                        SUM(CASE WHEN owner_key_id = ? AND is_read=0 AND kind='message' AND level != 'passive' THEN 1 ELSE 0 END) AS active_unread,
+                        SUM(CASE WHEN owner_key_id = ? THEN 1 ELSE 0 END) AS total,
+                        SUM(CASE WHEN owner_key_id = ? AND kind='live_card' THEN 1 ELSE 0 END) AS live_cards,
+                        SUM(CASE WHEN owner_key_id != ? THEN 1 ELSE 0 END) AS _other_total
+                    FROM messages
+                    WHERE expires_at=0 OR expires_at>?
+                    GROUP BY channel_id
+                ) agg ON agg.channel_id = c.id
                 ORDER BY c.sort_order ASC, c.created_at ASC
                 """,
-                [owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now, owner_key_id, now],
+                [owner_key_id, owner_key_id, owner_key_id, owner_key_id, owner_key_id, now],
             ).fetchall()
             raw_items = [dict(r) for r in rows]
             rolled = self._rollup_channel_stats(raw_items)
@@ -1972,21 +2015,34 @@ class PosterService:
         return result
 
     # ---------- Push / Upsert / Patch / Retract ----------
+    @staticmethod
+    def _hidden_channel_ids(conn) -> list[str]:
+        return [
+            str(r[0])
+            for r in conn.execute("SELECT id FROM channels WHERE show_in_inbox = 0").fetchall()
+        ]
+
     def unread_count(self, conn=None, *, owner_key_id: int | None = None) -> int:
         now = time.time()
-        sql = (
-            "SELECT COUNT(*) FROM messages m "
-            "WHERE m.is_read=0 AND m.kind='message' AND m.level != 'passive' AND (m.expires_at=0 OR m.expires_at>?) "
-            "AND COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = m.channel_id), 1) = 1"
-        )
-        params: list[Any] = [now]
-        if owner_key_id is not None:
-            sql += " AND m.owner_key_id = ?"
-            params.append(owner_key_id)
-        if conn is not None:
-            return int(conn.execute(sql, params).fetchone()[0])
-        with self.db.tx(write=False) as c:
+
+        def _query(c) -> int:
+            hidden = self._hidden_channel_ids(c)
+            where = ["m.is_read=0", "m.kind='message'", "m.level != 'passive'", "(m.expires_at=0 OR m.expires_at>?)"]
+            params: list[Any] = [now]
+            if owner_key_id is not None:
+                where.insert(0, "m.owner_key_id = ?")
+                params.insert(0, owner_key_id)
+            if hidden:
+                ph = ",".join("?" for _ in hidden)
+                where.append(f"m.channel_id NOT IN ({ph})")
+                params.extend(hidden)
+            sql = "SELECT COUNT(*) FROM messages m WHERE " + " AND ".join(where)
             return int(c.execute(sql, params).fetchone()[0])
+
+        if conn is not None:
+            return _query(conn)
+        with self.db.tx(write=False) as c:
+            return _query(c)
 
     def _record_card_metrics(
         self,
@@ -2018,12 +2074,16 @@ class PosterService:
                     "VALUES (?,?,?,?,?)",
                     (owner, card_key, mkey, num, now),
                 )
-                conn.execute(
-                    "DELETE FROM card_history WHERE owner_key_id=? AND card_key=? AND metric_key=? AND id NOT IN ("
+                cutoff = conn.execute(
                     "SELECT id FROM card_history WHERE owner_key_id=? AND card_key=? AND metric_key=? "
-                    "ORDER BY recorded_at DESC, id DESC LIMIT 24)",
-                    (owner, card_key, mkey, owner, card_key, mkey),
-                )
+                    "ORDER BY recorded_at DESC, id DESC LIMIT 1 OFFSET 23",
+                    (owner, card_key, mkey),
+                ).fetchone()
+                if cutoff is not None:
+                    conn.execute(
+                        "DELETE FROM card_history WHERE owner_key_id=? AND card_key=? AND metric_key=? AND id < ?",
+                        (owner, card_key, mkey, int(cutoff[0])),
+                    )
 
     def _load_card_histories(
         self, conn, card_keys: list[str], *, owner_key_id: int | None = None
@@ -2641,13 +2701,16 @@ class PosterService:
                     self.db.sync_fts(conn, updated["id"], updated)
                 # Only record history for metrics actually updated (or all metrics if full blocks were replaced)
                 only_keys = None if full_blocks_replaced else set(changed_metric_keys)
-                if full_blocks_replaced or changed_metric_keys:
+                has_metrics_block = any(b.get("type") == "metrics" for b in (updated.get("blocks") or []))
+                if has_metrics_block and (full_blocks_replaced or changed_metric_keys):
                     self._record_card_metrics(
                         conn, clean_key, updated["blocks"], now, owner_key_id=owner, only_keys=only_keys
                     )
-                updated["history"] = self._load_card_histories(
-                    conn, [clean_key], owner_key_id=owner
-                ).get(clean_key, {})
+                updated["history"] = (
+                    self._load_card_histories(conn, [clean_key], owner_key_id=owner).get(clean_key, {})
+                    if has_metrics_block
+                    else {}
+                )
                 unread = self.unread_count(conn, owner_key_id=owner)
 
         # Call push() outside the write transaction so SSE/WebPush never fire pre-COMMIT
@@ -2810,8 +2873,7 @@ class PosterService:
             where.append("owner_key_id = ?")
             params.append(owner_key_id)
 
-        if not include_hidden and kind != "live_card" and not read_later_only:
-            where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
+        exclude_hidden = (not include_hidden and kind != "live_card" and not read_later_only)
         if thread:
             clean_thread = _normalize_thread(thread)
             if clean_thread:
@@ -2861,6 +2923,12 @@ class PosterService:
             else "*"
         )
         with self.db.tx(write=False) as conn:
+            if exclude_hidden:
+                hidden = self._hidden_channel_ids(conn)
+                if hidden:
+                    ph_h = ",".join("?" for _ in hidden)
+                    where.append(f"channel_id NOT IN ({ph_h})")
+                    params.extend(hidden)
             if channel:
                 subtree_ids = self._channel_subtree_ids(conn, channel)
                 ph = ",".join("?" for _ in subtree_ids)
@@ -2913,8 +2981,7 @@ class PosterService:
             where.append("owner_key_id = ?")
             params.append(owner_key_id)
 
-        if not include_hidden:
-            where.append("COALESCE((SELECT c.show_in_inbox FROM channels c WHERE c.id = messages.channel_id), 1) = 1")
+        exclude_hidden_threads = not include_hidden
         if unread_only:
             where.append("is_read = 0")
         if starred_only:
@@ -2946,6 +3013,12 @@ class PosterService:
 
         group_expr = "CASE WHEN thread != '' THEN 'th:' || channel_id || ':' || thread ELSE 'msg:' || id END"
         with self.db.tx(write=False) as conn:
+            if exclude_hidden_threads:
+                hidden = self._hidden_channel_ids(conn)
+                if hidden:
+                    ph_h = ",".join("?" for _ in hidden)
+                    where.append(f"channel_id NOT IN ({ph_h})")
+                    params.extend(hidden)
             if channel:
                 subtree_ids = self._channel_subtree_ids(conn, channel)
                 ph = ",".join("?" for _ in subtree_ids)
@@ -3840,23 +3913,23 @@ class PosterService:
         return max(0.2, min(60.0, next_ts - now))
 
     def _background_loop(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not getattr(self.db, "_closed", False):
             with self._bg_cond:
                 gen_before = self._bg_gen
             try:
                 self.process_due_tasks()
             except RuntimeError:
-                if self._stop.is_set():
+                if self._stop.is_set() or getattr(self.db, "_closed", False):
                     break
                 logger.exception("Background task loop error")
             except Exception:
                 logger.exception("Background task loop error")
-            if self._stop.is_set():
+            if self._stop.is_set() or getattr(self.db, "_closed", False):
                 break
             try:
                 self._recover_stuck_scheduled_pushes(stale_only=True)
             except RuntimeError:
-                if self._stop.is_set():
+                if self._stop.is_set() or getattr(self.db, "_closed", False):
                     break
                 logger.exception("Failed to recover stuck scheduled pushes in background loop")
             except Exception:
@@ -3867,7 +3940,7 @@ class PosterService:
                 try:
                     self.prune_revoked_sessions()
                 except RuntimeError:
-                    if self._stop.is_set():
+                    if self._stop.is_set() or getattr(self.db, "_closed", False):
                         break
                     logger.exception("Failed to prune revoked sessions in background loop")
                 except Exception:
