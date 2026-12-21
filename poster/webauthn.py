@@ -722,8 +722,8 @@ async function runPasskeyRegister(attachment) {{
   setStatus(attachment === 'cross-platform' ? '请连接安全密钥或使用另一台设备扫码…' : '正在创建通行密钥…');
   try {{
     const optBody = isAdd
-      ? {{ bind_ticket: CFG.bindTicket, ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }}
-      : {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}), ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }};
+      ? {{ flow: 'add', bind_ticket: CFG.bindTicket, ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }}
+      : {{ flow: 'signup', username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}), ...(attachment ? {{ authenticator_attachment: attachment }} : {{}}) }};
     const opt = await postJson('/api/app/auth/passkey/register/options', optBody);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);
