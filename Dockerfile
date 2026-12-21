@@ -14,6 +14,8 @@ COPY poster /app/poster
 ENV POSTER_HOST=0.0.0.0 \
     POSTER_PORT=8095 \
     POSTER_DB_PATH=/data/poster.db \
+    TZ=Asia/Shanghai \
+    POSTER_TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 

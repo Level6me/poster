@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import logging
@@ -14,6 +15,10 @@ import threading
 import time
 from typing import Any
 import urllib.parse
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None  # type: ignore[assignment]
 
 from .apns import (
     APNsConfig,
@@ -244,7 +249,15 @@ def _apply_block_patches(
                 for j, child in enumerate(row_items):
                     if isinstance(child, dict) and child.get("id") == pid:
                         updated_child = _apply_single_block_patch(child, raw_p, default_tone=default_tone, allow_row=False)
-                        if updated_child is not None:
+                        if updated_child is None:
+                            row_items.pop(j)
+                            if not row_items:
+                                result.pop(i)
+                            else:
+                                new_row = dict(cur)
+                                new_row["items"] = row_items
+                                result[i] = new_row
+                        else:
                             row_items[j] = updated_child
                             new_row = dict(cur)
                             new_row["items"] = row_items
@@ -299,12 +312,51 @@ def _escape_like(val: str) -> str:
     return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_NAMED_TZ_FALLBACK_OFFSETS: dict[str, int] = {
+    "Asia/Shanghai": 8 * 3600,
+    "Asia/Chongqing": 8 * 3600,
+    "Asia/Hong_Kong": 8 * 3600,
+    "Asia/Taipei": 8 * 3600,
+    "Asia/Singapore": 8 * 3600,
+    "Asia/Tokyo": 9 * 3600,
+    "Asia/Seoul": 9 * 3600,
+    "UTC": 0,
+    "Etc/UTC": 0,
+}
+
+
+def _resolve_quiet_tz():
+    tz_name = (os.getenv("POSTER_TZ") or os.getenv("TZ") or "").strip()
+    if not tz_name:
+        return None
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(tz_name)
+        except Exception:
+            pass
+    if tz_name in _NAMED_TZ_FALLBACK_OFFSETS:
+        return timezone(timedelta(seconds=_NAMED_TZ_FALLBACK_OFFSETS[tz_name]))
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_name, flags=re.IGNORECASE)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hrs = int(m.group(2))
+        mins = int(m.group(3) or 0)
+        if hrs <= 14 and mins < 60:
+            return timezone(timedelta(seconds=sign * (hrs * 3600 + mins * 60)))
+    return None
+
+
 def _in_quiet_window(start_hhmm: str, end_hhmm: str, now_ts: float | None = None) -> bool:
     if not (_HHMM_RE.match(start_hhmm or "") and _HHMM_RE.match(end_hhmm or "")):
         return False
     if start_hhmm == end_hhmm:
         return False
-    now_hm = time.strftime("%H:%M", time.localtime(now_ts or time.time()))
+    ts = now_ts or time.time()
+    tz = _resolve_quiet_tz()
+    if tz is not None:
+        now_hm = datetime.fromtimestamp(ts, tz=tz).strftime("%H:%M")
+    else:
+        now_hm = time.strftime("%H:%M", time.localtime(ts))
     if start_hhmm < end_hhmm:
         return start_hhmm <= now_hm < end_hhmm
     return now_hm >= start_hhmm or now_hm < end_hhmm
@@ -2388,9 +2440,10 @@ class PosterService:
         if expires_at > 0 or ch.get("retention_days", 0) > 0:
             self._wake_bg()
 
+        channels_snap = self.list_channels(owner_key_id=owner)
         self.hub.publish(
             event_name,
-            {"message": msg, "unread": unread, "channels": self.list_channels(owner_key_id=owner)},
+            {"message": msg, "unread": unread, "channels": channels_snap},
             owner_key_id=owner,
         )
         self._emit_sync_event(
@@ -2398,7 +2451,7 @@ class PosterService:
             entity_type="live_card" if p["kind"] == "live_card" else "message",
             entity_id=str(msg.get("card_key") or msg_id),
             op="upsert",
-            payload={"message": msg, "unread": unread},
+            payload={"message": msg, "unread": unread, "channels": channels_snap},
         )
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
@@ -2732,21 +2785,39 @@ class PosterService:
             self._wake_bg()
 
         channel_changed = (updated["channel"] != msg["channel"]) or (bool(pinned) != bool(msg["pinned"]))
+        state_changed = str(updated.get("card_state") or "live") != str(prev_state or "live")
         patch_payload: dict[str, Any] = {
             "message": updated,
             "changed_metrics": changed_metric_keys,
             "unread": unread,
         }
         # 仅在频道或置顶变化时才附带全量 channels 统计，彻底消除 1Hz 实时卡刷新导致的每秒全表聚合扫描与带宽膨胀。
+        channels_snap: list[dict[str, Any]] | None = None
         if channel_changed:
-            patch_payload["channels"] = self.list_channels(owner_key_id=owner)
+            channels_snap = self.list_channels(owner_key_id=owner)
+            patch_payload["channels"] = channels_snap
         self.hub.publish("card_patch", patch_payload, owner_key_id=owner)
+        # 仅在关键状态切换（live/paused/completed/failed）或频道/置顶变更时写入持久化 sync_events，
+        # 既不污染 1Hz 增量表，又保证断线重连通过 Last-Event-ID 补拉不会丢失实时卡终态切换。
+        if state_changed or channel_changed:
+            sync_payload: dict[str, Any] = {"message": updated, "unread": unread}
+            if channels_snap is not None:
+                sync_payload["channels"] = channels_snap
+            self._emit_sync_event(
+                owner_key_id=owner,
+                entity_type="live_card",
+                entity_id=clean_key,
+                op="upsert",
+                payload=sync_payload,
+            )
         effective_level = _normalize_level(
             raw_patch.get("level"),
             silent=raw_patch.get("silent", False),
             default=updated["level"] or "active",
         )
-        if effective_level == "active" and _in_quiet_window(ch["quiet_start"], ch["quiet_end"], now):
+        q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
+        q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
+        if effective_level == "active" and _in_quiet_window(q_start, q_end, now):
             effective_level = "passive"
 
         should_notify = notify_flag and effective_level != "passive"
@@ -2819,9 +2890,10 @@ class PosterService:
                     "DELETE FROM card_history WHERE card_key=? AND owner_key_id=?", (ck, eff_owner)
                 )
             unread = self.unread_count(conn, owner_key_id=eff_owner)
+        channels_snap = self.list_channels(owner_key_id=eff_owner)
         self.hub.publish(
             "message_delete",
-            {"id": msg_id, "card_key": ck, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
+            {"id": msg_id, "card_key": ck, "unread": unread, "channels": channels_snap},
             owner_key_id=eff_owner,
         )
         self.auth.purge_view_history_for_message(message_id=msg_id, card_key=ck)
@@ -2830,7 +2902,7 @@ class PosterService:
             entity_type="live_card" if kind_val == "live_card" else "message",
             entity_id=str(ck or msg_id),
             op="delete",
-            payload={"id": msg_id, "card_key": ck, "unread": unread},
+            payload={"id": msg_id, "card_key": ck, "unread": unread, "channels": channels_snap},
         )
         self._dispatch_silent_badge_sync(eff_owner, unread)
         # Dispatch silent Web Push retraction so mobile/desktop lockscreen notification closes automatically
@@ -3156,9 +3228,10 @@ class PosterService:
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
             eff_owner = owner_key_id if owner_key_id is not None else int(row["owner_key_id"] or 0)
             unread = self.unread_count(conn, owner_key_id=eff_owner)
+        channels_snap = self.list_channels(owner_key_id=eff_owner)
         self.hub.publish(
             "message_update",
-            {"message": updated, "unread": unread, "channels": self.list_channels(owner_key_id=eff_owner)},
+            {"message": updated, "unread": unread, "channels": channels_snap},
             owner_key_id=eff_owner,
         )
         self._emit_sync_event(
@@ -3166,7 +3239,7 @@ class PosterService:
             entity_type="live_card" if updated.get("kind") == "live_card" else "message",
             entity_id=str(updated.get("card_key") or msg_id),
             op="upsert",
-            payload={"message": updated, "unread": unread, "action": action},
+            payload={"message": updated, "unread": unread, "action": action, "channels": channels_snap},
             origin_device_id=origin_device_id,
         )
         if action in ("read", "unread"):
@@ -3209,7 +3282,12 @@ class PosterService:
                 entity_type="message",
                 entity_id=channel_id or "all",
                 op="read_all",
-                payload={"channel": channel_id, "updated": count, "unread": unread},
+                payload={
+                    "channel": channel_id,
+                    "updated": count,
+                    "unread": unread,
+                    "channels": self.list_channels(owner_key_id=owner),
+                },
                 origin_device_id=origin_device_id,
             )
             self._dispatch_silent_badge_sync(owner, unread, origin_device_id=origin_device_id)
@@ -3853,23 +3931,44 @@ class PosterService:
                         (str(exc)[:240], item["id"]),
                     )
 
+        purged_records: list[tuple[int, int, str, str]] = []
         with self.db.tx(write=True) as conn:
             expired = conn.execute(
-                "SELECT id, owner_key_id, card_key FROM messages WHERE expires_at > 0 AND expires_at <= ?",
+                "SELECT id, owner_key_id, card_key, kind FROM messages WHERE expires_at > 0 AND expires_at <= ?",
                 (now,),
             ).fetchall()
+            for r in expired:
+                purged_records.append((int(r["id"]), int(r["owner_key_id"] or 0), str(r["card_key"] or ""), str(r["kind"] or "message")))
             purged += self._delete_message_rows(conn, expired)
 
-            ret_channels = conn.execute(
-                "SELECT id, retention_days FROM channels WHERE retention_days > 0"
+            all_chs = conn.execute(
+                "SELECT id, parent_id, retention_days FROM channels"
             ).fetchall()
-            for ch in ret_channels:
-                cutoff = now - int(ch["retention_days"]) * 86400
+            ch_parent = {str(r["id"]): str(r["parent_id"] or "") for r in all_chs}
+            ch_ret_raw = {str(r["id"]): int(r["retention_days"] or 0) for r in all_chs}
+            for cid in ch_ret_raw:
+                eff_ret = ch_ret_raw[cid]
+                if eff_ret <= 0:
+                    seen = {cid}
+                    pid = ch_parent.get(cid, "")
+                    while pid and pid not in seen:
+                        seen.add(pid)
+                        if ch_ret_raw.get(pid, 0) > 0:
+                            eff_ret = ch_ret_raw[pid]
+                            break
+                        pid = ch_parent.get(pid, "")
+                if eff_ret <= 0:
+                    continue
+                cutoff = now - eff_ret * 86400
+                # 保护已置顶、已收藏与稍后阅读消息不被留存清理误删。
                 stale = conn.execute(
-                    "SELECT id, owner_key_id, card_key FROM messages "
-                    "WHERE channel_id=? AND kind='message' AND pinned=0 AND created_at <= ?",
-                    (ch["id"], cutoff),
+                    "SELECT id, owner_key_id, card_key, kind FROM messages "
+                    "WHERE channel_id=? AND kind='message' AND pinned=0 AND starred=0 "
+                    "AND read_later_at<=0 AND created_at <= ?",
+                    (cid, cutoff),
                 ).fetchall()
+                for r in stale:
+                    purged_records.append((int(r["id"]), int(r["owner_key_id"] or 0), str(r["card_key"] or ""), str(r["kind"] or "message")))
                 purged += self._delete_message_rows(conn, stale)
 
             # sent / failed 记录同样按 7 天保留期清理，避免失败任务永久堆积。
@@ -3879,6 +3978,27 @@ class PosterService:
             )
 
         if purged:
+            # 对单次清理数量温和的场景逐条下发删除增量事件，确保客户端立即移除内存与本地缓存中的过期条目。
+            owner_channels_cache: dict[int, tuple[int, list[dict[str, Any]]]] = {}
+            for msg_id, own_id, ck, kind_val in purged_records[:50]:
+                if own_id not in owner_channels_cache:
+                    owner_channels_cache[own_id] = (
+                        self.unread_count(owner_key_id=own_id),
+                        self.list_channels(owner_key_id=own_id),
+                    )
+                own_unread, own_chs = owner_channels_cache[own_id]
+                self.hub.publish(
+                    "message_delete",
+                    {"id": msg_id, "card_key": ck, "unread": own_unread, "channels": own_chs},
+                    owner_key_id=own_id,
+                )
+                self._emit_sync_event(
+                    owner_key_id=own_id,
+                    entity_type="live_card" if kind_val == "live_card" else "message",
+                    entity_id=str(ck or msg_id),
+                    op="delete",
+                    payload={"id": msg_id, "card_key": ck, "unread": own_unread, "channels": own_chs},
+                )
             self._publish_owner_scoped("badge_sync")
         if purged or (now - self._last_media_gc >= 600.0):
             self._last_media_gc = now
