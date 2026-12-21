@@ -122,17 +122,58 @@
     }
   },
   "block_limits": {
+    "bar_stack": {
+      "max_segments": 8
+    },
     "bilingual": {
       "lang": 16,
       "original": 100000,
       "translation": 100000
     },
+    "callout": {
+      "icon": 32,
+      "text": 500,
+      "title": 80
+    },
+    "chart": {
+      "max_points": 120,
+      "max_series": 4
+    },
+    "countdown": {
+      "finished_text": 48,
+      "label": 64
+    },
+    "divider": {
+      "label": 32
+    },
+    "donut": {
+      "max_items": 8
+    },
     "gallery": {
       "caption": 160,
       "max_images": 16
     },
+    "gauge": {
+      "label": 48,
+      "max_zones": 5
+    },
+    "heatmap": {
+      "max_cells": 168
+    },
+    "hero_kpi": {
+      "badge": 24,
+      "caption": 100,
+      "delta": 24,
+      "label": 48,
+      "sparkline_points": 60,
+      "unit": 16,
+      "value": 32
+    },
     "html": {
       "html": 200000
+    },
+    "log_tail": {
+      "max_lines": 30
     },
     "markdown": {
       "text": 200000
@@ -145,11 +186,43 @@
       "unit": 24,
       "value": 120
     },
+    "node_grid": {
+      "max_items": 24
+    },
     "progress": {
       "label": 80,
       "percent_max": 100,
       "percent_min": 0,
       "status": 48
+    },
+    "rank_bars": {
+      "max_items": 12
+    },
+    "rings": {
+      "max_rings": 4,
+      "max_stats": 8
+    },
+    "row": {
+      "items": 2
+    },
+    "section": {
+      "badge": 32,
+      "icon": 32,
+      "subtitle": 120,
+      "title": 64
+    },
+    "stat_grid": {
+      "max_items": 16
+    },
+    "status_strip": {
+      "max_points": 60
+    },
+    "steps": {
+      "max_items": 8
+    },
+    "table": {
+      "max_cols": 6,
+      "max_rows": 25
     },
     "timeline": {
       "max_items": 30,
@@ -168,7 +241,26 @@
     "timeline",
     "markdown",
     "gallery",
-    "html"
+    "html",
+    "section",
+    "row",
+    "callout",
+    "divider",
+    "hero_kpi",
+    "stat_grid",
+    "rings",
+    "gauge",
+    "bar_stack",
+    "chart",
+    "donut",
+    "heatmap",
+    "table",
+    "status_strip",
+    "node_grid",
+    "rank_bars",
+    "steps",
+    "log_tail",
+    "countdown"
   ],
   "blocks_spec": {
     "bilingual": {
@@ -482,7 +574,26 @@
         "timeline",
         "markdown",
         "gallery",
-        "html"
+        "html",
+        "section",
+        "row",
+        "callout",
+        "divider",
+        "hero_kpi",
+        "stat_grid",
+        "rings",
+        "gauge",
+        "bar_stack",
+        "chart",
+        "donut",
+        "heatmap",
+        "table",
+        "status_strip",
+        "node_grid",
+        "rank_bars",
+        "steps",
+        "log_tail",
+        "countdown"
       ],
       "html_modes": [
         "inline",
@@ -521,7 +632,26 @@
         "timeline",
         "markdown",
         "gallery",
-        "html"
+        "html",
+        "section",
+        "row",
+        "callout",
+        "divider",
+        "hero_kpi",
+        "stat_grid",
+        "rings",
+        "gauge",
+        "bar_stack",
+        "chart",
+        "donut",
+        "heatmap",
+        "table",
+        "status_strip",
+        "node_grid",
+        "rank_bars",
+        "steps",
+        "log_tail",
+        "countdown"
       ],
       "html_modes": [
         "inline",
@@ -584,7 +714,26 @@
         "timeline",
         "markdown",
         "gallery",
-        "html"
+        "html",
+        "section",
+        "row",
+        "callout",
+        "divider",
+        "hero_kpi",
+        "stat_grid",
+        "rings",
+        "gauge",
+        "bar_stack",
+        "chart",
+        "donut",
+        "heatmap",
+        "table",
+        "status_strip",
+        "node_grid",
+        "rank_bars",
+        "steps",
+        "log_tail",
+        "countdown"
       ],
       "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
       "notes": "gallery / markdown 只能通过 blocks 数组传入",
@@ -604,7 +753,26 @@
         "timeline",
         "markdown",
         "gallery",
-        "html"
+        "html",
+        "section",
+        "row",
+        "callout",
+        "divider",
+        "hero_kpi",
+        "stat_grid",
+        "rings",
+        "gauge",
+        "bar_stack",
+        "chart",
+        "donut",
+        "heatmap",
+        "table",
+        "status_strip",
+        "node_grid",
+        "rank_bars",
+        "steps",
+        "log_tail",
+        "countdown"
       ],
       "mode": "upsert",
       "top_level_shorthands": [
@@ -919,6 +1087,7 @@
     "action_label": 48,
     "auto_summary": 140,
     "bilingual_text": 100000,
+    "block_id": 48,
     "body": 200000,
     "card_key": 80,
     "card_min_refresh_interval_seconds": 1,
@@ -928,9 +1097,23 @@
     "html": 200000,
     "image_caption": 160,
     "max_actions": 8,
+    "max_blocks": 40,
+    "max_chart_points": 120,
+    "max_chart_series": 4,
+    "max_heatmap_cells": 168,
     "max_images": 16,
+    "max_log_lines": 30,
     "max_media_bytes": 5242880,
     "max_metrics": 24,
+    "max_nodes": 24,
+    "max_rank_bars": 12,
+    "max_rings": 4,
+    "max_segments": 8,
+    "max_stat_grid": 16,
+    "max_status_points": 60,
+    "max_steps": 8,
+    "max_table_cols": 6,
+    "max_table_rows": 25,
     "max_tags": 16,
     "max_timeline": 30,
     "meta_bytes": 4096,
