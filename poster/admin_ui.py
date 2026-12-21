@@ -726,7 +726,7 @@ $('btn-pk-reg').onclick = async () => {{
   if (!invite && !username) return setAuthErr('请输入用户名');
   $('btn-pk-reg').disabled = true; setAuthErr('');
   try {{
-    const optBody = {{ username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}) }};
+    const optBody = {{ flow: 'signup', username, display_name: username, ...(invite ? {{ invite_code: invite }} : {{}}) }};
     const opt = await api('POST', '/api/app/auth/passkey/register/options', optBody, false);
     const pub = opt.publicKey;
     pub.challenge = b64ToBuf(pub.challenge);

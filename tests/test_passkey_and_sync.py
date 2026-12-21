@@ -612,6 +612,77 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         )
         self.assertEqual(st_push, 200, push_res)
 
+    def test_stale_session_cookie_does_not_hijack_new_account_registration_or_bind_ticket(self) -> None:
+        """Stale browser poster_session Cookie must NEVER hijack new signup, recovery, or another user's bind_ticket."""
+        alice_bundle, _, _ = self._register_admin_with_passkey("alice")
+        stale_cookie_hdr = {"Cookie": f"poster_session={alice_bundle['access_token']}"}
+        self.svc.auth.set_allow_public_registration(True)
+
+        # 1. Open registration with a new username while carrying Alice's stale Cookie
+        st_opt, opt = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"flow": "signup", "username": "jiang", "display_name": "jiang"},
+            headers=stale_cookie_hdr,
+        )
+        self.assertEqual(st_opt, 200, opt)
+        self.assertEqual(opt["publicKey"]["user"]["name"], "jiang")
+        self.assertEqual(opt["publicKey"]["excludeCredentials"], [])
+
+        _, cose_j = _make_es256_keypair()
+        cred_j = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt["publicKey"]["challenge"],
+            cred_id=secrets.token_bytes(32),
+            cose_key=cose_j,
+        )
+        st_ver, jiang_bundle = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {"challenge_id": opt["challenge_id"], "name": "jiangposter", "credential": cred_j},
+            headers=stale_cookie_hdr,
+        )
+        self.assertEqual(st_ver, 200, jiang_bundle)
+        self.assertEqual(jiang_bundle["user"]["username"], "jiang")
+        self.assertNotEqual(jiang_bundle["user"]["id"], alice_bundle["user"]["id"])
+        self.assertNotEqual(jiang_bundle["push_key"], alice_bundle["push_key"])
+
+        # 2. Invite registration without explicit flow field while carrying Alice's stale Cookie
+        inv = self.svc.auth.create_invite(purpose="invite_member", role="member", ttl_seconds=600)
+        st_opt2, opt2 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"invite_code": inv["code"], "username": "bob_new", "display_name": "Bob New"},
+            headers=stale_cookie_hdr,
+        )
+        self.assertEqual(st_opt2, 200, opt2)
+        self.assertEqual(opt2["publicKey"]["user"]["name"], "bob_new")
+        self.assertEqual(opt2["publicKey"]["excludeCredentials"], [])
+
+        # 3. bind_ticket for jiang while carrying Alice's stale Cookie must bind to jiang (not Alice)
+        tk = self.svc.auth.create_bind_ticket(int(jiang_bundle["user"]["id"]), ttl_seconds=300)
+        st_opt3, opt3 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"bind_ticket": tk["ticket"]},
+            headers=stale_cookie_hdr,
+        )
+        self.assertEqual(st_opt3, 200, opt3)
+        self.assertEqual(opt3["publicKey"]["user"]["name"], "jiang")
+        self.assertEqual(len(opt3["publicKey"]["excludeCredentials"]), 1)
+
+        # 4. Direct API add_passkey with Bearer and no username/invite still works for Alice
+        st_opt4, opt4 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {},
+            headers={"Authorization": f"Bearer {alice_bundle['access_token']}"},
+        )
+        self.assertEqual(st_opt4, 200, opt4)
+        self.assertEqual(opt4["publicKey"]["user"]["name"], "alice")
+        self.assertEqual(len(opt4["publicKey"]["excludeCredentials"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

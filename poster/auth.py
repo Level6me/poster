@@ -772,15 +772,21 @@ class AuthManager:
         meta: dict[str, Any] = {"rp_id": rp_id}
         user_id: int | None = None
 
-        resolved_user = current_user
-        if resolved_user is None and bind_ticket:
-            tk = self.peek_invite(bind_ticket)
+        raw_ticket = str(bind_ticket or "").strip()
+        raw_invite = str(invite_code or "").strip()
+        raw_username = str(username or "").strip()
+
+        resolved_user: dict[str, Any] | None = None
+        if raw_ticket:
+            tk = self.peek_invite(raw_ticket)
             if not tk or tk.get("purpose") != "bind_passkey":
                 raise ValueError("通行密钥绑定票据无效或已过期")
             resolved_user = self.get_user(int(tk["target_user_id"]))
             if not resolved_user or resolved_user.get("status") != "active":
                 raise ValueError("目标账号不可用")
             meta["bind_ticket_id"] = tk["id"]
+        elif current_user is not None and not raw_invite and not raw_username:
+            resolved_user = current_user
 
         if resolved_user is not None:
             user_id = int(resolved_user["id"])
@@ -796,7 +802,6 @@ class AuthManager:
                     })
             meta["flow"] = "add_passkey"
         else:
-            raw_invite = str(invite_code or "").strip()
             if raw_invite:
                 inv = self.peek_invite(raw_invite)
                 if not inv or inv.get("purpose") == "bind_passkey":

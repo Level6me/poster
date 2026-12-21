@@ -2183,16 +2183,26 @@ class PosterHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
                 return
-            principal = self._session_principal()
-            current_user = self.svc.auth.get_user(principal.user_id) if principal else None
+            raw_invite = str(body.get("invite_code") or "").strip()
+            raw_ticket = str(body.get("bind_ticket") or "").strip()
+            raw_username = str(body.get("username") or "").strip()
+            raw_flow = str(body.get("flow") or "").strip().lower()
+            # 仅在明确追加通行密钥（无 bind_ticket 且未提供新用户名/邀请码，或显式 flow=add）时
+            # 读取当前会话，避免浏览器残留的 poster_session Cookie 把新账号注册/恢复劫持为给旧账号追加密钥。
+            current_user = None
+            if not raw_ticket and raw_flow != "signup" and (
+                raw_flow in ("add", "add_passkey") or (not raw_invite and not raw_username)
+            ):
+                principal = self._session_principal()
+                current_user = self.svc.auth.get_user(principal.user_id) if principal else None
             try:
                 opts = self.svc.auth.begin_passkey_registration(
                     rp_id=self._effective_rp_id(),
                     rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
-                    invite_code=str(body.get("invite_code") or ""),
-                    bind_ticket=str(body.get("bind_ticket") or ""),
+                    invite_code=raw_invite,
+                    bind_ticket=raw_ticket,
                     current_user=current_user,
-                    username=str(body.get("username") or ""),
+                    username=raw_username,
                     display_name=str(body.get("display_name") or ""),
                     authenticator_attachment=str(body.get("authenticator_attachment") or ""),
                 )
