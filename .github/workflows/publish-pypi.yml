@@ -2,8 +2,10 @@ name: Publish to PyPI
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "poster/__init__.py"
   workflow_dispatch:
 
 permissions:
@@ -18,23 +20,60 @@ jobs:
       url: https://pypi.org/p/poster-server
     permissions:
       id-token: write
-      contents: read
+      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check version & release status
+        id: ver
+        run: |
+          VER=$(python3 -c 'import re; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", open("poster/__init__.py").read()).group(1))')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VER" >> "$GITHUB_OUTPUT"
+          if curl -sf "https://pypi.org/pypi/poster-server/${VER}/json" >/dev/null; then
+            echo "pypi_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pypi_exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          if git rev-parse "refs/tags/v${VER}" >/dev/null 2>&1; then
+            echo "tag_exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install uv
+        if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'
         uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
 
       - name: Run unit tests
+        if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'
         run: |
           uv run --with cryptography --with "httpx[http2]" python -m unittest discover -s tests -p "test_*.py"
 
       - name: Build sdist and wheel
+        if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'
         run: uv build
 
       - name: Publish package distributions to PyPI
+        if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+      - name: Auto-tag and create GitHub Release
+        if: steps.ver.outputs.tag_exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" --title "$TAG" --generate-notes || true
