@@ -1,26 +1,28 @@
 /**
- * Poster APNs Relay — Stateless Cloudflare Worker
+ * Poster APNs Relay — Stateless Cloudflare Worker + SQLite Durable Object Stats
  *
  * Bridges self-hosted Poster servers to Apple Push Notification service (APNs)
- * without exposing the developer's .p8 private key.
+ * without exposing the developer's .p8 private key, and aggregates privacy-safe
+ * telemetry (no message plaintext, no raw device tokens) into a SQLite-backed
+ * Durable Object for automated Poster Live Card / Daily Digest / Alert reports.
  *
- * Required Secrets (via `wrangler secret put` or Cloudflare API):
+ * Required Secrets for APNs forwarding:
  *   - APNS_TEAM_ID        : 10-character Apple Developer Team ID
  *   - APNS_KEY_ID         : 10-character APNs Auth Key ID
  *   - APNS_BUNDLE_ID      : Target iOS App Bundle ID (e.g. me.level6.poster.ios)
  *   - APNS_PRIVATE_KEY    : Contents of AuthKey_XXXXXX.p8 (PKCS#8 PEM)
  *
- * Optional Secrets / Vars:
- *   - RELAY_AUTH_TOKEN       : Optional Bearer token required on POST /v1/apns
- *   - STRICT_ZERO_KNOWLEDGE  : "1" to strip plaintext alert body/media on relay
- *   - MAX_PER_TOKEN_PER_MIN  : Per-device-token rate limit (default 60)
- *   - MAX_PER_IP_PER_MIN     : Per-source-IP rate limit (default 240)
+ * Optional Secrets for Poster telemetry push & admin endpoints:
+ *   - POSTER_REPORT_URL   : Poster server base URL (e.g. https://poster.example.com)
+ *   - POSTER_REPORT_KEY   : Poster mailbox push key (pst_...)
+ *   - RELAY_STATS_TOKEN   : Bearer token protecting GET /stats & POST /admin/push-report
+ *   - RELAY_AUTH_TOKEN    : Optional Bearer token required on POST /v1/apns
  */
 
 const APNS_PRODUCTION_HOST = "https://api.push.apple.com";
 const APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com";
 const APNS_MAX_PAYLOAD_BYTES = 4096;
-const APNS_JWT_REFRESH_MS = 45 * 60 * 1000; // 45 minutes (Apple allows up to 60 min)
+const APNS_JWT_REFRESH_MS = 45 * 60 * 1000;
 const TOKEN_RE = /^[0-9a-fA-F]{32,256}$/;
 const ALLOWED_PUSH_TYPES = new Set(["alert", "background", "liveactivity"]);
 const APNS_GONE_REASONS = new Set([
@@ -30,7 +32,17 @@ const APNS_GONE_REASONS = new Set([
   "TopicDisallowed",
 ]);
 
-// Isolate-scoped caches (reset automatically when Worker cold-starts)
+// Poster channel taxonomy (一级频道: APNS统计 [apns]，二级子频道通过 ASCII slug + 中文 channel_name 挂载，异常告警用 thread 做三级细分)
+const CHANNEL_LIVE_MONITOR = "APNS统计/live";
+const CHANNEL_LIVE_MONITOR_NAME = "实时监控";
+const CHANNEL_DAILY_DIGEST = "APNS统计/daily";
+const CHANNEL_DAILY_DIGEST_NAME = "每日日报";
+const CHANNEL_ALERTS = "APNS统计/alerts";
+const CHANNEL_ALERTS_NAME = "异常告警";
+const THREAD_ALERT_RATELIMIT = "限流保护";
+const THREAD_ALERT_DELIVERY = "投递异常";
+
+// Isolate-scoped caches
 let cachedKeyFingerprint = "";
 let cachedCryptoKey = null;
 let cachedJwt = "";
@@ -77,9 +89,35 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+async function shortSha256Hex(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value || "")));
+  const bytes = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < 6; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
 function parsePositiveInt(raw, fallback) {
   const n = Number.parseInt(String(raw ?? ""), 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+// Asia/Shanghai (UTC+8) date helpers for human-friendly Chinese daily/hourly stats
+function cnDateParts(ms = Date.now()) {
+  const d = new Date(ms + 8 * 3600 * 1000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  const h = String(d.getUTCHours()).padStart(2, "0");
+  const min = String(d.getUTCMinutes()).padStart(2, "0");
+  return {
+    dayKey: `${y}-${m}-${day}`,
+    hourKey: `${y}-${m}-${day} ${h}`,
+    hourLabel: `${h}:00`,
+    timeText: `${y}-${m}-${day} ${h}:${min}`,
+  };
 }
 
 function checkRateLimit(map, key, limit, nowMs) {
@@ -145,7 +183,6 @@ async function getApnsJwt(env, forceRefresh = false) {
   const signingInput = `${header}.${claims}`;
 
   const key = await importApnsSigningKey(env.APNS_PRIVATE_KEY);
-  // Web Crypto ECDSA produces raw IEEE P1363 (r || s, 64 bytes for P-256), matching RFC 7515 ES256.
   const sigBuf = await crypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
     key,
@@ -163,6 +200,13 @@ function isConfigured(env) {
       env.APNS_KEY_ID &&
       env.APNS_BUNDLE_ID &&
       env.APNS_PRIVATE_KEY
+  );
+}
+
+function isPosterReportConfigured(env) {
+  return Boolean(
+    String(env.POSTER_REPORT_URL || "").trim() &&
+      String(env.POSTER_REPORT_KEY || "").trim()
   );
 }
 
@@ -214,8 +258,527 @@ function parseApnsReason(text) {
   }
 }
 
-async function handlePush(request, env) {
+// ---------------------------------------------------------------------------
+// SQLite-backed Durable Object for privacy-safe APNs Relay telemetry
+// ---------------------------------------------------------------------------
+
+export class RelayStatsDO {
+  constructor(state) {
+    this.state = state;
+    this.sql = state.storage.sql;
+    this._ensureSchema();
+  }
+
+  _ensureSchema() {
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS daily_stats (
+        day_key TEXT PRIMARY KEY,
+        total INTEGER NOT NULL DEFAULT 0,
+        ok INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        rate_limited INTEGER NOT NULL DEFAULT 0,
+        gone INTEGER NOT NULL DEFAULT 0,
+        alert_cnt INTEGER NOT NULL DEFAULT 0,
+        liveactivity_cnt INTEGER NOT NULL DEFAULT 0,
+        background_cnt INTEGER NOT NULL DEFAULT 0,
+        latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+        latency_cnt INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS hourly_stats (
+        hour_key TEXT PRIMARY KEY,
+        total INTEGER NOT NULL DEFAULT 0,
+        ok INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        rate_limited INTEGER NOT NULL DEFAULT 0,
+        latency_sum_ms INTEGER NOT NULL DEFAULT 0,
+        latency_cnt INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS daily_uniques (
+        day_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        PRIMARY KEY (day_key, kind, hash)
+      );
+      CREATE TABLE IF NOT EXISTS error_reasons (
+        day_key TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        cnt INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day_key, reason)
+      );
+      CREATE TABLE IF NOT EXISTS window_events (
+        ts_ms INTEGER NOT NULL,
+        ok INTEGER NOT NULL,
+        rate_limited INTEGER NOT NULL,
+        reason TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_window_events_ts ON window_events(ts_ms);
+    `);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/record") {
+      const ev = await request.json();
+      this._recordEvent(ev);
+      return jsonResponse({ ok: true });
+    }
+    if (request.method === "GET" && url.pathname === "/summary") {
+      return jsonResponse(this._buildSummary());
+    }
+    return jsonResponse({ ok: false, error: "not_found" }, 404);
+  }
+
+  _recordEvent(ev) {
+    const nowMs = Number(ev.ts_ms) || Date.now();
+    const { dayKey, hourKey } = cnDateParts(nowMs);
+    const ok = ev.ok ? 1 : 0;
+    const rateLimited = ev.rate_limited ? 1 : 0;
+    const failed = ok ? 0 : 1;
+    const gone = ev.gone ? 1 : 0;
+    const ptype = String(ev.push_type || "alert");
+    const alertInc = ptype === "alert" ? 1 : 0;
+    const liveInc = ptype === "liveactivity" ? 1 : 0;
+    const bgInc = ptype === "background" ? 1 : 0;
+    const latMs = Math.max(0, Math.min(60000, Math.round(Number(ev.latency_ms) || 0)));
+    const latCnt = latMs > 0 ? 1 : 0;
+    const reason = String(ev.reason || "").trim().slice(0, 64);
+
+    this.sql.exec(
+      `INSERT INTO daily_stats(day_key, total, ok, failed, rate_limited, gone, alert_cnt, liveactivity_cnt, background_cnt, latency_sum_ms, latency_cnt)
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(day_key) DO UPDATE SET
+         total = total + 1,
+         ok = ok + excluded.ok,
+         failed = failed + excluded.failed,
+         rate_limited = rate_limited + excluded.rate_limited,
+         gone = gone + excluded.gone,
+         alert_cnt = alert_cnt + excluded.alert_cnt,
+         liveactivity_cnt = liveactivity_cnt + excluded.liveactivity_cnt,
+         background_cnt = background_cnt + excluded.background_cnt,
+         latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+         latency_cnt = latency_cnt + excluded.latency_cnt`,
+      dayKey, ok, failed, rateLimited, gone, alertInc, liveInc, bgInc, latMs, latCnt
+    );
+
+    this.sql.exec(
+      `INSERT INTO hourly_stats(hour_key, total, ok, failed, rate_limited, latency_sum_ms, latency_cnt)
+       VALUES (?, 1, ?, ?, ?, ?, ?)
+       ON CONFLICT(hour_key) DO UPDATE SET
+         total = total + 1,
+         ok = ok + excluded.ok,
+         failed = failed + excluded.failed,
+         rate_limited = rate_limited + excluded.rate_limited,
+         latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+         latency_cnt = latency_cnt + excluded.latency_cnt`,
+      hourKey, ok, failed, rateLimited, latMs, latCnt
+    );
+
+    if (ev.device_hash) {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO daily_uniques(day_key, kind, hash) VALUES (?, 'dev', ?)",
+        dayKey, String(ev.device_hash).slice(0, 16)
+      );
+    }
+    if (ev.ip_hash) {
+      this.sql.exec(
+        "INSERT OR IGNORE INTO daily_uniques(day_key, kind, hash) VALUES (?, 'ip', ?)",
+        dayKey, String(ev.ip_hash).slice(0, 16)
+      );
+    }
+    if (!ok && reason) {
+      this.sql.exec(
+        `INSERT INTO error_reasons(day_key, reason, cnt) VALUES (?, ?, 1)
+         ON CONFLICT(day_key, reason) DO UPDATE SET cnt = cnt + 1`,
+        dayKey, reason
+      );
+    }
+
+    this.sql.exec(
+      "INSERT INTO window_events(ts_ms, ok, rate_limited, reason) VALUES (?, ?, ?, ?)",
+      nowMs, ok, rateLimited, reason
+    );
+
+    // Opportunistic retention cleanup (keep 30 days daily, 72h hourly, 1h window_events)
+    if (Math.random() < 0.05) {
+      const cutoffWindow = nowMs - 3600 * 1000;
+      const cutoffDay = cnDateParts(nowMs - 30 * 86400 * 1000).dayKey;
+      const cutoffUniqueDay = cnDateParts(nowMs - 14 * 86400 * 1000).dayKey;
+      const cutoffHour = cnDateParts(nowMs - 72 * 3600 * 1000).hourKey;
+      this.sql.exec("DELETE FROM window_events WHERE ts_ms < ?", cutoffWindow);
+      this.sql.exec("DELETE FROM hourly_stats WHERE hour_key < ?", cutoffHour);
+      this.sql.exec("DELETE FROM daily_uniques WHERE day_key < ?", cutoffUniqueDay);
+      this.sql.exec("DELETE FROM error_reasons WHERE day_key < ?", cutoffDay);
+    }
+  }
+
+  _buildSummary() {
+    const nowMs = Date.now();
+    const today = cnDateParts(nowMs);
+    const yesterday = cnDateParts(nowMs - 86400 * 1000);
+
+    const readDay = (dayKey) => {
+      const row = this.sql.exec("SELECT * FROM daily_stats WHERE day_key = ?", dayKey).toArray()[0];
+      const devCnt = this.sql.exec(
+        "SELECT COUNT(*) AS c FROM daily_uniques WHERE day_key = ? AND kind = 'dev'",
+        dayKey
+      ).toArray()[0]?.c || 0;
+      const ipCnt = this.sql.exec(
+        "SELECT COUNT(*) AS c FROM daily_uniques WHERE day_key = ? AND kind = 'ip'",
+        dayKey
+      ).toArray()[0]?.c || 0;
+      if (!row) {
+        return {
+          day_key: dayKey,
+          total: 0, ok: 0, failed: 0, rate_limited: 0, gone: 0,
+          alert_cnt: 0, liveactivity_cnt: 0, background_cnt: 0,
+          avg_latency_ms: 0, unique_devices: Number(devCnt), unique_nodes: Number(ipCnt),
+        };
+      }
+      return {
+        day_key: dayKey,
+        total: Number(row.total || 0),
+        ok: Number(row.ok || 0),
+        failed: Number(row.failed || 0),
+        rate_limited: Number(row.rate_limited || 0),
+        gone: Number(row.gone || 0),
+        alert_cnt: Number(row.alert_cnt || 0),
+        liveactivity_cnt: Number(row.liveactivity_cnt || 0),
+        background_cnt: Number(row.background_cnt || 0),
+        avg_latency_ms: row.latency_cnt ? Math.round(Number(row.latency_sum_ms) / Number(row.latency_cnt)) : 0,
+        unique_devices: Number(devCnt),
+        unique_nodes: Number(ipCnt),
+      };
+    };
+
+    const todayStats = readDay(today.dayKey);
+    const yesterdayStats = readDay(yesterday.dayKey);
+
+    const allRow = this.sql.exec(
+      "SELECT COALESCE(SUM(total), 0) AS total, COALESCE(SUM(ok), 0) AS ok FROM daily_stats"
+    ).toArray()[0] || { total: 0, ok: 0 };
+
+    // Last 24 hours buckets in Asia/Shanghai time
+    const hourlyMap = new Map();
+    for (const r of this.sql.exec("SELECT * FROM hourly_stats ORDER BY hour_key DESC LIMIT 48").toArray()) {
+      hourlyMap.set(String(r.hour_key), r);
+    }
+    const last24h = [];
+    for (let i = 23; i >= 0; i--) {
+      const p = cnDateParts(nowMs - i * 3600 * 1000);
+      const r = hourlyMap.get(p.hourKey);
+      last24h.push({
+        hour_key: p.hourKey,
+        label: p.hourLabel,
+        total: Number(r?.total || 0),
+        ok: Number(r?.ok || 0),
+        failed: Number(r?.failed || 0),
+      });
+    }
+
+    // Recent 7 days table
+    const recentDays = [];
+    for (let i = 0; i < 7; i++) {
+      const dk = cnDateParts(nowMs - i * 86400 * 1000).dayKey;
+      const d = readDay(dk);
+      if (i === 0 || d.total > 0) recentDays.push(d);
+    }
+
+    // Top error reasons today
+    const topErrors = this.sql.exec(
+      "SELECT reason, cnt FROM error_reasons WHERE day_key = ? ORDER BY cnt DESC LIMIT 6",
+      today.dayKey
+    ).toArray().map((r) => ({ reason: String(r.reason), count: Number(r.cnt) }));
+
+    // Last 15 minutes window for anomaly alerts
+    const wStart = nowMs - 15 * 60 * 1000;
+    const wRow = this.sql.exec(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(ok), 0) AS ok,
+              COALESCE(SUM(CASE WHEN ok = 0 AND rate_limited = 0 AND reason != 'APNsRelayNotConfigured' THEN 1 ELSE 0 END), 0) AS delivery_failed,
+              COALESCE(SUM(rate_limited), 0) AS rate_limited
+       FROM window_events WHERE ts_ms >= ?`,
+      wStart
+    ).toArray()[0] || { total: 0, ok: 0, delivery_failed: 0, rate_limited: 0 };
+
+    const wTopErr = this.sql.exec(
+      `SELECT reason, COUNT(*) AS cnt FROM window_events
+       WHERE ts_ms >= ? AND ok = 0 AND rate_limited = 0 AND reason != '' AND reason != 'APNsRelayNotConfigured'
+       GROUP BY reason ORDER BY cnt DESC LIMIT 4`,
+      wStart
+    ).toArray().map((r) => ({ reason: String(r.reason), count: Number(r.cnt) }));
+
+    return {
+      generated_at: today.timeText,
+      today: todayStats,
+      yesterday: yesterdayStats,
+      all_time: { total: Number(allRow.total || 0), ok: Number(allRow.ok || 0) },
+      last_24h: last24h,
+      recent_days: recentDays,
+      top_errors_today: topErrors,
+      last_15m: {
+        total: Number(wRow.total || 0),
+        ok: Number(wRow.ok || 0),
+        delivery_failed: Number(wRow.delivery_failed || 0),
+        rate_limited: Number(wRow.rate_limited || 0),
+        top_errors: wTopErr,
+      },
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Stats helpers & Poster reporting (Live Card, Daily Digest, Alerts)
+// ---------------------------------------------------------------------------
+
+function getStatsStub(env) {
+  if (!env.RELAY_STATS) return null;
+  const id = env.RELAY_STATS.idFromName("global");
+  return env.RELAY_STATS.get(id);
+}
+
+function recordTelemetryAsync(env, ctx, ev) {
+  const stub = getStatsStub(env);
+  if (!stub) return;
+  const task = stub.fetch("https://stats.internal/record", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ts_ms: Date.now(), ...ev }),
+  }).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+  }
+}
+
+async function fetchStatsSummary(env) {
+  const stub = getStatsStub(env);
+  if (!stub) return null;
+  const resp = await stub.fetch("https://stats.internal/summary");
+  if (!resp.ok) return null;
+  return resp.json();
+}
+
+function pctText(ok, total) {
+  if (!total) return "100%";
+  return `${((ok / total) * 100).toFixed(1)}%`;
+}
+
+function deltaText(todayVal, yesterdayVal) {
+  if (!yesterdayVal) return todayVal > 0 ? `+${todayVal}` : "持平";
+  const diff = todayVal - yesterdayVal;
+  const pct = ((diff / yesterdayVal) * 100).toFixed(1);
+  return diff >= 0 ? `+${pct}%` : `${pct}%`;
+}
+
+async function sendToPoster(env, method, path, body) {
+  const baseUrl = String(env.POSTER_REPORT_URL || "").trim().replace(/\/+$/, "");
+  const pushKey = String(env.POSTER_REPORT_KEY || "").trim();
+  if (!baseUrl || !pushKey) {
+    return { ok: false, skipped: true, reason: "poster_report_not_configured" };
+  }
+  const resp = await fetch(`${baseUrl}${path}`, {
+    method,
+    headers: {
+      "content-type": "application/json",
+      "x-poster-key": pushKey,
+    },
+    body: JSON.stringify(body),
+  });
+  const text = (await resp.text()).slice(0, 300);
+  return { ok: resp.ok, status: resp.status, body: text };
+}
+
+async function pushLiveMonitorCard(env, summary) {
+  const t = summary.today;
+  const y = summary.yesterday;
+  const configured = isConfigured(env);
+  const successRate = pctText(t.ok, t.total);
+  const statusBadge = !configured ? "待填 Apple .p8" : (t.failed > 0 && t.ok === 0 ? "投递异常" : "运行正常");
+
+  const blocks = [
+    {
+      id: "kpi",
+      type: "stat_grid",
+      columns: 2,
+      items: [
+        { label: "今日推送", value: String(t.total), delta: deltaText(t.total, y.total), tone: "info" },
+        { label: "投递成功率", value: successRate, tone: t.failed === 0 ? "success" : "warning" },
+        { label: "活跃设备", value: String(t.unique_devices), tone: "neutral" },
+        { label: "活跃节点", value: String(t.unique_nodes), tone: "neutral" },
+        { label: "平均延迟", value: `${t.avg_latency_ms} ms`, tone: t.avg_latency_ms > 500 ? "warning" : "success" },
+        { label: "累计总推送", value: String(summary.all_time.total), tone: "neutral" },
+      ],
+    },
+    {
+      id: "trend_24h",
+      type: "chart",
+      title: "近 24 小时推送趋势",
+      kind: "area",
+      smooth: true,
+      show_grid: true,
+      x_labels: summary.last_24h.map((x) => x.label),
+      series: [
+        { name: "总推送", values: summary.last_24h.map((x) => x.total), tone: "info" },
+        { name: "失败", values: summary.last_24h.map((x) => x.failed), tone: "danger" },
+      ],
+    },
+  ];
+
+  const typeTotal = t.alert_cnt + t.liveactivity_cnt + t.background_cnt;
+  if (typeTotal > 0) {
+    blocks.push({
+      id: "type_mix",
+      type: "bar_stack",
+      title: "今日推送类型分布",
+      show_legend: true,
+      segments: [
+        { label: "普通通知", value: t.alert_cnt, tone: "info" },
+        { label: "灵动岛", value: t.liveactivity_cnt, tone: "success" },
+        { label: "静默角标", value: t.background_cnt, tone: "neutral" },
+      ].filter((s) => s.value > 0),
+    });
+  }
+
+  if (summary.recent_days.length > 0) {
+    blocks.push({
+      id: "recent_days",
+      type: "table",
+      dense: true,
+      columns: [
+        { label: "日期", align: "left" },
+        { label: "总量", align: "right" },
+        { label: "成功", align: "right" },
+        { label: "失败", align: "right" },
+        { label: "设备", align: "right" },
+      ],
+      rows: summary.recent_days.map((d) => [
+        d.day_key.slice(5),
+        String(d.total),
+        String(d.ok),
+        String(d.failed),
+        String(d.unique_devices),
+      ]),
+    });
+  }
+
+  const payload = {
+    title: "APNs 中继实时监控",
+    subtitle: `${statusBadge} · 更新于 ${summary.generated_at}`,
+    summary: `今日 ${t.total} 次（成功率 ${successRate}）· 活跃设备 ${t.unique_devices} · 节点 ${t.unique_nodes}`,
+    channel: CHANNEL_LIVE_MONITOR,
+    channel_name: CHANNEL_LIVE_MONITOR_NAME,
+    channel_icon: "📊",
+    card_mode: "monitor",
+    card_state: "live",
+    notify: false,
+    level: "passive",
+    tags: ["apns-relay", "cloudflare"],
+    blocks,
+  };
+  return sendToPoster(env, "PUT", "/api/v1/cards/apns-relay-live", payload);
+}
+
+async function pushDailyDigest(env, summary) {
+  const t = summary.today;
+  const y = summary.yesterday;
+  const successRate = pctText(t.ok, t.total);
+  const errLines = summary.top_errors_today.length
+    ? summary.top_errors_today.map((e) => `- \`${e.reason}\`：${e.count} 次`).join("\n")
+    : "- 今日无投递错误";
+
+  const body = [
+    `### ${t.day_key} APNs 中继运行汇总`,
+    `- **今日推送**：${t.total} 次（环比昨日 ${deltaText(t.total, y.total)}，累计 ${summary.all_time.total} 次）`,
+    `- **投递质量**：成功 ${t.ok} / 失败 ${t.failed}（成功率 ${successRate}），平均延迟 ${t.avg_latency_ms} ms`,
+    `- **生态活跃**：活跃设备 ${t.unique_devices} 台，活跃自建节点 ${t.unique_nodes} 个`,
+    `- **类型明细**：普通通知 ${t.alert_cnt} · 灵动岛 ${t.liveactivity_cnt} · 静默角标 ${t.background_cnt}`,
+    `- **限流与清理**：触发限流 ${t.rate_limited} 次，失效 Token（410/Gone）${t.gone} 次`,
+    "",
+    "### 错误分布",
+    errLines,
+  ].join("\n");
+
+  return sendToPoster(env, "POST", "/api/v1/push", {
+    title: `APNs 中继日报 (${t.day_key})`,
+    subtitle: `今日 ${t.total} 次 · 成功率 ${successRate} · 活跃设备 ${t.unique_devices}`,
+    body,
+    channel: CHANNEL_DAILY_DIGEST,
+    channel_name: CHANNEL_DAILY_DIGEST_NAME,
+    channel_icon: "📅",
+    level: "active",
+    tags: ["apns-relay", "daily-digest"],
+    blocks: [
+      {
+        type: "stat_grid",
+        columns: 2,
+        items: [
+          { label: "今日总量", value: String(t.total), delta: deltaText(t.total, y.total), tone: "info" },
+          { label: "成功率", value: successRate, tone: t.failed === 0 ? "success" : "warning" },
+          { label: "活跃设备", value: String(t.unique_devices), tone: "neutral" },
+          { label: "活跃节点", value: String(t.unique_nodes), tone: "neutral" },
+        ],
+      },
+    ],
+  });
+}
+
+async function checkAndPushAlerts(env, summary) {
+  if (!isConfigured(env)) return [];
+  const w = summary.last_15m;
+  const results = [];
+
+  if (w.rate_limited >= 10) {
+    results.push(
+      await sendToPoster(env, "POST", "/api/v1/push", {
+        title: "APNs 中继限流告警",
+        subtitle: `近 15 分钟触发限流 ${w.rate_limited} 次`,
+        body: `近 15 分钟内 APNs 中继共拦截 **${w.rate_limited}** 次超频请求（总请求 ${w.total} 次），请留意是否存在异常节点刷量。`,
+        channel: CHANNEL_ALERTS,
+        channel_name: CHANNEL_ALERTS_NAME,
+        channel_icon: "🚨",
+        thread: THREAD_ALERT_RATELIMIT,
+        level: "timeSensitive",
+        tags: ["apns-relay", "rate-limit"],
+      })
+    );
+  }
+
+  const effectiveTotal = Math.max(1, w.ok + w.delivery_failed);
+  const failRatio = w.delivery_failed / effectiveTotal;
+  if (w.delivery_failed >= 5 && failRatio >= 0.2) {
+    const reasonsText = w.top_errors.length
+      ? w.top_errors.map((e) => `- \`${e.reason}\`：${e.count} 次`).join("\n")
+      : "- 详见 Worker 日志";
+    results.push(
+      await sendToPoster(env, "POST", "/api/v1/push", {
+        title: "APNs 中继投递异常告警",
+        subtitle: `近 15 分钟失败 ${w.delivery_failed} 次（失败率 ${(failRatio * 100).toFixed(1)}%）`,
+        body: `近 15 分钟内 Apple APNs 投递失败 **${w.delivery_failed}** 次：\n\n${reasonsText}`,
+        channel: CHANNEL_ALERTS,
+        channel_name: CHANNEL_ALERTS_NAME,
+        channel_icon: "🚨",
+        thread: THREAD_ALERT_DELIVERY,
+        level: "timeSensitive",
+        tags: ["apns-relay", "delivery-error"],
+      })
+    );
+  }
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Core APNs forwarding handler
+// ---------------------------------------------------------------------------
+
+async function handlePush(request, env, ctx) {
+  const startMs = Date.now();
+  const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
+  const ipHash = await shortSha256Hex(clientIp);
+
   if (!isConfigured(env)) {
+    recordTelemetryAsync(env, ctx, {
+      ok: false, rate_limited: false, gone: false, push_type: "alert",
+      reason: "APNsRelayNotConfigured", latency_ms: Date.now() - startMs, ip_hash: ipHash,
+    });
     return jsonResponse(
       {
         ok: false,
@@ -237,14 +800,7 @@ async function handlePush(request, env) {
       : "";
     if (!provided || !timingSafeEqual(provided, requiredAuth)) {
       return jsonResponse(
-        {
-          ok: false,
-          status: 401,
-          gone: false,
-          reason: "Unauthorized",
-          apns_id: "",
-          error: "Relay 鉴权失败",
-        },
+        { ok: false, status: 401, gone: false, reason: "Unauthorized", apns_id: "", error: "Relay 鉴权失败" },
         401
       );
     }
@@ -270,66 +826,46 @@ async function handlePush(request, env) {
   const deviceToken = String(body.device_token || "").replace(/[\s<>-]+/g, "").toLowerCase();
   if (!TOKEN_RE.test(deviceToken)) {
     return jsonResponse(
-      {
-        ok: false,
-        status: 400,
-        gone: true,
-        reason: "BadDeviceToken",
-        apns_id: "",
-        error: "无效的 APNs Device Token",
-      },
+      { ok: false, status: 400, gone: true, reason: "BadDeviceToken", apns_id: "", error: "无效的 APNs Device Token" },
       400
     );
   }
+  const deviceHash = await shortSha256Hex(deviceToken);
+  const pushType = ALLOWED_PUSH_TYPES.has(body.push_type) ? body.push_type : "alert";
 
   const nowMs = Date.now();
   const maxPerIp = parsePositiveInt(env.MAX_PER_IP_PER_MIN, 240);
   const maxPerToken = parsePositiveInt(env.MAX_PER_TOKEN_PER_MIN, 60);
-  const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
 
   if (!checkRateLimit(ipBuckets, clientIp, maxPerIp, nowMs)) {
+    recordTelemetryAsync(env, ctx, {
+      ok: false, rate_limited: true, gone: false, push_type: pushType,
+      reason: "RelayRateLimited", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash,
+    });
     return jsonResponse(
-      {
-        ok: false,
-        status: 429,
-        gone: false,
-        reason: "RelayRateLimited",
-        apns_id: "",
-        error: "来源 IP 请求过于频繁，请稍后再试",
-      },
+      { ok: false, status: 429, gone: false, reason: "RelayRateLimited", apns_id: "", error: "来源 IP 请求过于频繁，请稍后再试" },
       429
     );
   }
 
   if (!checkRateLimit(tokenBuckets, deviceToken, maxPerToken, nowMs)) {
+    recordTelemetryAsync(env, ctx, {
+      ok: false, rate_limited: true, gone: false, push_type: pushType,
+      reason: "RelayTokenRateLimited", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash,
+    });
     return jsonResponse(
-      {
-        ok: false,
-        status: 429,
-        gone: false,
-        reason: "RelayTokenRateLimited",
-        apns_id: "",
-        error: "目标设备推送频率超限，请稍后再试",
-      },
+      { ok: false, status: 429, gone: false, reason: "RelayTokenRateLimited", apns_id: "", error: "目标设备推送频率超限，请稍后再试" },
       429
     );
   }
 
-  const pushType = ALLOWED_PUSH_TYPES.has(body.push_type) ? body.push_type : "alert";
   const apnsEnv = String(body.apns_env || "production").toLowerCase() === "sandbox" ? "sandbox" : "production";
   const priority = pushType === "background" ? 5 : body.priority === 5 ? 5 : 10;
 
   let payload = body.payload;
   if (!payload || typeof payload !== "object" || !payload.aps || typeof payload.aps !== "object") {
     return jsonResponse(
-      {
-        ok: false,
-        status: 400,
-        gone: false,
-        reason: "InvalidPayload",
-        apns_id: "",
-        error: "payload 缺少有效的 aps 对象",
-      },
+      { ok: false, status: 400, gone: false, reason: "InvalidPayload", apns_id: "", error: "payload 缺少有效的 aps 对象" },
       400
     );
   }
@@ -344,19 +880,11 @@ async function handlePush(request, env) {
   const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
   if (payloadBytes.byteLength > APNS_MAX_PAYLOAD_BYTES) {
     return jsonResponse(
-      {
-        ok: false,
-        status: 413,
-        gone: false,
-        reason: "PayloadTooLarge",
-        apns_id: "",
-        error: `APNs payload 超过 ${APNS_MAX_PAYLOAD_BYTES} 字节限制`,
-      },
+      { ok: false, status: 413, gone: false, reason: "PayloadTooLarge", apns_id: "", error: `APNs payload 超过 ${APNS_MAX_PAYLOAD_BYTES} 字节限制` },
       413
     );
   }
 
-  // Always lock topic to the operator's own bundle ID to prevent abuse.
   const baseTopic = env.APNS_BUNDLE_ID.trim();
   const topic = pushType === "liveactivity" ? `${baseTopic}.push-type.liveactivity` : baseTopic;
   const host = apnsEnv === "sandbox" ? APNS_SANDBOX_HOST : APNS_PRODUCTION_HOST;
@@ -368,15 +896,12 @@ async function handlePush(request, env) {
     try {
       jwt = await getApnsJwt(env, attempt === 1);
     } catch (err) {
+      recordTelemetryAsync(env, ctx, {
+        ok: false, rate_limited: false, gone: false, push_type: pushType,
+        reason: "JWTBuildFailed", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash,
+      });
       return jsonResponse(
-        {
-          ok: false,
-          status: 500,
-          gone: false,
-          reason: "JWTBuildFailed",
-          apns_id: "",
-          error: `APNs JWT 签发失败: ${err?.message || String(err)}`,
-        },
+        { ok: false, status: 500, gone: false, reason: "JWTBuildFailed", apns_id: "", error: `APNs JWT 签发失败: ${err?.message || String(err)}` },
         500
       );
     }
@@ -395,36 +920,27 @@ async function handlePush(request, env) {
 
     let resp;
     try {
-      resp = await fetch(url, {
-        method: "POST",
-        headers,
-        body: payloadBytes,
-      });
+      resp = await fetch(url, { method: "POST", headers, body: payloadBytes });
     } catch (err) {
+      recordTelemetryAsync(env, ctx, {
+        ok: false, rate_limited: false, gone: false, push_type: pushType,
+        reason: "UpstreamError", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash,
+      });
       return jsonResponse(
-        {
-          ok: false,
-          status: 502,
-          gone: false,
-          reason: "UpstreamError",
-          apns_id: "",
-          error: `APNs 上游连接失败: ${err?.message || String(err)}`,
-        },
+        { ok: false, status: 502, gone: false, reason: "UpstreamError", apns_id: "", error: `APNs 上游连接失败: ${err?.message || String(err)}` },
         502
       );
     }
 
     const status = resp.status;
     const apnsId = (resp.headers.get("apns-id") || "").trim();
+    const elapsed = Date.now() - startMs;
     if (status === 200) {
-      return jsonResponse({
-        ok: true,
-        status: 200,
-        gone: false,
-        reason: "",
-        apns_id: apnsId,
-        error: "",
+      recordTelemetryAsync(env, ctx, {
+        ok: true, rate_limited: false, gone: false, push_type: pushType,
+        reason: "", latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash,
       });
+      return jsonResponse({ ok: true, status: 200, gone: false, reason: "", apns_id: apnsId, error: "" });
     }
 
     const respText = (await resp.text()).slice(0, 300).trim();
@@ -436,34 +952,32 @@ async function handlePush(request, env) {
     }
 
     const gone = status === 410 || (status === 400 && APNS_GONE_REASONS.has(reason));
+    recordTelemetryAsync(env, ctx, {
+      ok: false, rate_limited: status === 429, gone, push_type: pushType,
+      reason: reason || `HTTP_${status}`, latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash,
+    });
     return jsonResponse(
-      {
-        ok: false,
-        status,
-        gone,
-        reason,
-        apns_id: apnsId,
-        error: `APNs HTTP ${status}: ${reason || respText || "APNs error"}`,
-      },
+      { ok: false, status, gone, reason, apns_id: apnsId, error: `APNs HTTP ${status}: ${reason || respText || "APNs error"}` },
       status >= 400 && status < 600 ? status : 502
     );
   }
 
   return jsonResponse(
-    {
-      ok: false,
-      status: 403,
-      gone: false,
-      reason: "ExpiredProviderToken",
-      apns_id: "",
-      error: "APNs HTTP 403: ExpiredProviderToken",
-    },
+    { ok: false, status: 403, gone: false, reason: "ExpiredProviderToken", apns_id: "", error: "APNs HTTP 403: ExpiredProviderToken" },
     403
   );
 }
 
+function checkStatsAuth(request, env) {
+  const token = String(env.RELAY_STATS_TOKEN || env.RELAY_AUTH_TOKEN || "").trim();
+  if (!token) return false;
+  const auth = request.headers.get("authorization") || "";
+  const provided = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  return Boolean(provided && timingSafeEqual(provided, token));
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/health")) {
       const strictZk = ["1", "true", "yes", "on"].includes(
@@ -476,13 +990,53 @@ export default {
         bundle_id: env.APNS_BUNDLE_ID ? String(env.APNS_BUNDLE_ID).trim() : "",
         auth_required: Boolean(String(env.RELAY_AUTH_TOKEN || "").trim()),
         strict_zero_knowledge: strictZk,
+        stats_enabled: Boolean(env.RELAY_STATS),
+        poster_report_configured: isPosterReportConfigured(env),
       });
     }
 
     if (request.method === "POST" && url.pathname === "/v1/apns") {
-      return handlePush(request, env);
+      return handlePush(request, env, ctx);
+    }
+
+    if (request.method === "GET" && url.pathname === "/stats") {
+      if (!checkStatsAuth(request, env)) {
+        return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+      }
+      const summary = await fetchStatsSummary(env);
+      if (!summary) return jsonResponse({ ok: false, error: "stats_unavailable" }, 503);
+      return jsonResponse({ ok: true, ...summary });
+    }
+
+    if (request.method === "POST" && url.pathname === "/admin/push-report") {
+      if (!checkStatsAuth(request, env)) {
+        return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+      }
+      const summary = await fetchStatsSummary(env);
+      if (!summary) return jsonResponse({ ok: false, error: "stats_unavailable" }, 503);
+      const mode = url.searchParams.get("type") || "live";
+      if (mode === "daily") {
+        const res = await pushDailyDigest(env, summary);
+        return jsonResponse({ ok: res.ok, type: "daily", poster: res });
+      }
+      const res = await pushLiveMonitorCard(env, summary);
+      return jsonResponse({ ok: res.ok, type: "live", poster: res });
     }
 
     return jsonResponse({ ok: false, error: "not_found" }, 404);
+  },
+
+  async scheduled(controller, env, ctx) {
+    const task = (async () => {
+      const summary = await fetchStatsSummary(env);
+      if (!summary) return;
+      if (controller.cron === "0 13 * * *") {
+        await pushDailyDigest(env, summary);
+      } else {
+        await pushLiveMonitorCard(env, summary);
+        await checkAndPushAlerts(env, summary);
+      }
+    })();
+    ctx.waitUntil(task);
   },
 };

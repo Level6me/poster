@@ -10,10 +10,26 @@ MAX_PER_IP_PER_MIN = "240"
 routes = [
   { pattern = "apns-relay.example.com", custom_domain = true }
 ]
-#
-# 付费 Apple Developer 账号拿到 .p8 后，通过 Secrets 注入（永不写入源码）：
+
+# SQLite-backed Durable Object for zero-latency, privacy-safe push statistics
+[[durable_objects.bindings]]
+name = "RELAY_STATS"
+class_name = "RelayStatsDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayStatsDO"]
+
+# 每 15 分钟更新「APNS统计/实时监控」卡片 + 异常告警检查；每天北京时间 21:00（UTC 13:00）发「APNS统计/每日日报」
+[triggers]
+crons = ["*/15 * * * *", "0 13 * * *"]
+
+# 密钥全部通过 Cloudflare Secrets 注入（永不写入源码）：
 #   wrangler secret put APNS_TEAM_ID
 #   wrangler secret put APNS_KEY_ID
 #   wrangler secret put APNS_BUNDLE_ID      # e.g. me.level6.poster.ios
 #   wrangler secret put APNS_PRIVATE_KEY    # 粘贴 AuthKey_XXXXXX.p8 全文
-#   wrangler secret put RELAY_AUTH_TOKEN    # 可选：若仅限指定节点访问
+#   wrangler secret put POSTER_REPORT_URL   # e.g. https://poster.example.com
+#   wrangler secret put POSTER_REPORT_KEY   # Poster 推送密钥 pst_...
+#   wrangler secret put RELAY_STATS_TOKEN   # 保护 /stats 与 /admin/push-report
+#   wrangler secret put RELAY_AUTH_TOKEN    # 可选：若仅限指定节点访问 /v1/apns
