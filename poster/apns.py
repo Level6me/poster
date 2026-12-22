@@ -60,10 +60,30 @@ class APNsConfig:
     private_key_pem: str = ""
     default_env: str = "production"
     critical_alerts_enabled: bool = False
+    relay_url: str = ""
+    relay_token: str = ""
+    relay_zero_knowledge: bool = False
+
+    @property
+    def is_direct_configured(self) -> bool:
+        return bool(self.key_id and self.team_id and self.bundle_id and self.private_key_pem)
+
+    @property
+    def is_relay_configured(self) -> bool:
+        url = self.relay_url.strip().lower()
+        return url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.key_id and self.team_id and self.bundle_id and self.private_key_pem)
+        return self.is_direct_configured or self.is_relay_configured
+
+    @property
+    def delivery_mode(self) -> str:
+        if self.is_direct_configured:
+            return "direct"
+        if self.is_relay_configured:
+            return "relay"
+        return "unconfigured"
 
     @classmethod
     def from_env(cls) -> "APNsConfig":
@@ -85,6 +105,9 @@ class APNsConfig:
                         logger.warning("Failed to read APNs key file %s: %s", key_path, exc)
         use_sandbox = os.getenv("POSTER_APNS_USE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
         critical_alerts = os.getenv("POSTER_APNS_CRITICAL_ALERTS", "").strip().lower() in {"1", "true", "yes"}
+        relay_url = os.getenv("POSTER_APNS_RELAY_URL", "").strip()
+        relay_token = os.getenv("POSTER_APNS_RELAY_TOKEN", "").strip()
+        relay_zk = os.getenv("POSTER_APNS_RELAY_ZERO_KNOWLEDGE", "").strip().lower() in {"1", "true", "yes", "on"}
         return cls(
             key_id=key_id,
             team_id=team_id,
@@ -92,6 +115,9 @@ class APNsConfig:
             private_key_pem=private_key_pem,
             default_env="sandbox" if use_sandbox else "production",
             critical_alerts_enabled=critical_alerts,
+            relay_url=relay_url,
+            relay_token=relay_token,
+            relay_zero_knowledge=relay_zk,
         )
 
 
@@ -301,6 +327,144 @@ def _parse_apns_reason(text: str) -> str:
     return ""
 
 
+def _get_relay_httpx_client() -> Any:
+    if _httpx is None:
+        raise RuntimeError("未安装 httpx，无法访问 APNs Relay")
+    with _CLIENT_LOCK:
+        client = _CLIENTS.get("relay")
+        if client is None:
+            client = _httpx.Client(
+                follow_redirects=False,
+                limits=_httpx.Limits(
+                    max_connections=16,
+                    max_keepalive_connections=8,
+                    keepalive_expiry=120.0,
+                ),
+            )
+            _CLIENTS["relay"] = client
+        return client
+
+
+def redact_apns_payload_for_relay(payload: dict[str, Any], *, push_type: str = "alert") -> dict[str, Any]:
+    """Strip plaintext body/media from alert payload when zero-knowledge relay mode is enabled."""
+    if push_type != "alert" or not isinstance(payload, dict):
+        return payload
+    aps = payload.get("aps") if isinstance(payload.get("aps"), dict) else {}
+    next_aps: dict[str, Any] = {
+        "alert": {"title": "Poster", "body": "收到一条新消息"},
+        "mutable-content": 1,
+    }
+    for key in ("badge", "sound", "thread-id", "interruption-level", "relevance-score"):
+        if key in aps:
+            next_aps[key] = aps[key]
+    out: dict[str, Any] = {"aps": next_aps}
+    poster_ext = payload.get("poster")
+    if isinstance(poster_ext, dict):
+        out["poster"] = {
+            k: poster_ext[k]
+            for k in ("v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge")
+            if k in poster_ext
+        }
+    return out
+
+
+def _send_apns_via_relay(
+    clean_token: str,
+    payload: dict[str, Any],
+    *,
+    config: APNsConfig,
+    apns_env: str,
+    push_type: str,
+    priority: int,
+    collapse_id: str,
+    expiration: int | None,
+    timeout: float,
+    client: Any,
+) -> dict[str, Any]:
+    eff_payload = (
+        redact_apns_payload_for_relay(payload, push_type=push_type)
+        if config.relay_zero_knowledge
+        else payload
+    )
+    # Guarantee serialized APNs payload conforms to Apple's 4096-byte limit before forwarding
+    trimmed_payload = json.loads(serialize_apns_payload(eff_payload, max_bytes=APNS_MAX_PAYLOAD_BYTES).decode("utf-8"))
+
+    relay_body: dict[str, Any] = {
+        "device_token": clean_token,
+        "apns_env": apns_env,
+        "push_type": push_type,
+        "priority": priority,
+        "payload": trimmed_payload,
+    }
+    if collapse_id:
+        relay_body["collapse_id"] = collapse_id
+    if expiration is not None:
+        relay_body["expiration"] = max(0, int(expiration))
+
+    headers: dict[str, str] = {"content-type": "application/json"}
+    if config.relay_token:
+        headers["authorization"] = f"Bearer {config.relay_token}"
+
+    try:
+        http_client = client if client is not None else _get_relay_httpx_client()
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "gone": False,
+            "reason": "RelayClientUnavailable",
+            "apns_id": "",
+            "error": str(exc),
+        }
+
+    wire = json.dumps(relay_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        resp = http_client.post(config.relay_url.strip(), content=wire, headers=headers, timeout=timeout)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": 0,
+            "gone": False,
+            "reason": type(exc).__name__,
+            "apns_id": "",
+            "error": f"APNs Relay 请求异常: {type(exc).__name__}: {exc}",
+        }
+
+    status = int(resp.status_code)
+    resp_text = (resp.text or "")[:400].strip()
+    data: dict[str, Any] = {}
+    if resp_text:
+        try:
+            parsed = json.loads(resp_text)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            pass
+
+    if status == 200 and data.get("ok", True):
+        return {
+            "ok": True,
+            "status": int(data.get("status") or 200),
+            "gone": False,
+            "reason": "",
+            "apns_id": str(data.get("apns_id") or "").strip(),
+            "error": "",
+        }
+
+    eff_status = int(data.get("status") or status)
+    reason = str(data.get("reason") or _parse_apns_reason(resp_text) or "").strip()
+    gone = bool(data.get("gone")) or (eff_status == 410) or (eff_status == 400 and reason in APNS_GONE_REASONS)
+    err_detail = str(data.get("error") or reason or resp_text or "APNs Relay error")
+    return {
+        "ok": False,
+        "status": eff_status,
+        "gone": gone,
+        "reason": reason,
+        "apns_id": str(data.get("apns_id") or "").strip(),
+        "error": err_detail,
+    }
+
+
 def send_apns_push(
     device_token: str,
     payload: dict[str, Any],
@@ -315,7 +479,7 @@ def send_apns_push(
     timeout: float = 10.0,
     client: Any = None,
 ) -> dict[str, Any]:
-    """Send a push notification via Apple APNs HTTP/2 API."""
+    """Send a push notification via Apple APNs HTTP/2 API (or configured APNs Relay)."""
     if not config.is_configured:
         return {
             "ok": False,
@@ -323,7 +487,7 @@ def send_apns_push(
             "gone": False,
             "reason": "APNsNotConfigured",
             "apns_id": "",
-            "error": "服务端未配置 APNs 凭据（POSTER_APNS_KEY_ID / TEAM_ID / BUNDLE_ID / KEY_PATH）",
+            "error": "服务端未配置 APNs 凭据（POSTER_APNS_KEY_ID / TEAM_ID / BUNDLE_ID / KEY_PATH 或 POSTER_APNS_RELAY_URL）",
         }
     try:
         clean_token = normalize_apns_token(device_token)
@@ -338,20 +502,35 @@ def send_apns_push(
         }
 
     env = normalize_apns_env(apns_env, default=config.default_env)
-    host = APNS_SANDBOX_HOST if env == "sandbox" else APNS_PRODUCTION_HOST
-    url = f"{host}/3/device/{clean_token}"
-
-    base_topic = (bundle_id or config.bundle_id).strip()
     ptype = push_type if push_type in {"alert", "background", "liveactivity"} else "alert"
-    topic = f"{base_topic}.push-type.liveactivity" if ptype == "liveactivity" else base_topic
-
     if ptype == "background":
         eff_priority = 5
     else:
         eff_priority = 5 if priority == 5 else 10
+    cid = _sanitize_collapse_id(collapse_id)
+
+    # 直连凭据优先；仅在未配置本地 .p8 凭据时走 Relay 转发。
+    if not config.is_direct_configured and config.is_relay_configured:
+        return _send_apns_via_relay(
+            clean_token,
+            payload,
+            config=config,
+            apns_env=env,
+            push_type=ptype,
+            priority=eff_priority,
+            collapse_id=cid,
+            expiration=expiration,
+            timeout=timeout,
+            client=client,
+        )
+
+    host = APNS_SANDBOX_HOST if env == "sandbox" else APNS_PRODUCTION_HOST
+    url = f"{host}/3/device/{clean_token}"
+
+    base_topic = (bundle_id or config.bundle_id).strip()
+    topic = f"{base_topic}.push-type.liveactivity" if ptype == "liveactivity" else base_topic
 
     body = serialize_apns_payload(payload, max_bytes=APNS_MAX_PAYLOAD_BYTES)
-    cid = _sanitize_collapse_id(collapse_id)
 
     try:
         http_client = client if client is not None else _get_apns_httpx_client(env)

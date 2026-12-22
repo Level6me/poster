@@ -713,6 +713,7 @@ class PosterService:
     def apns_status(self) -> dict[str, Any]:
         return {
             "configured": self._apns_config.is_configured,
+            "mode": self._apns_config.delivery_mode,
             "default_env": self._apns_config.default_env,
             "critical_alerts": self._apns_config.critical_alerts_enabled,
         }

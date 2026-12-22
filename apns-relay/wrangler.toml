@@ -1,0 +1,19 @@
+name = "poster-apns-relay"
+main = "worker.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+STRICT_ZERO_KNOWLEDGE = "0"
+MAX_PER_TOKEN_PER_MIN = "60"
+MAX_PER_IP_PER_MIN = "240"
+
+routes = [
+  { pattern = "apns-relay.example.com", custom_domain = true }
+]
+#
+# 付费 Apple Developer 账号拿到 .p8 后，通过 Secrets 注入（永不写入源码）：
+#   wrangler secret put APNS_TEAM_ID
+#   wrangler secret put APNS_KEY_ID
+#   wrangler secret put APNS_BUNDLE_ID      # e.g. me.level6.poster.ios
+#   wrangler secret put APNS_PRIVATE_KEY    # 粘贴 AuthKey_XXXXXX.p8 全文
+#   wrangler secret put RELAY_AUTH_TOKEN    # 可选：若仅限指定节点访问
