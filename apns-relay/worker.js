@@ -265,11 +265,31 @@ function parseApnsReason(text) {
 // SQLite-backed Durable Object for privacy-safe APNs Relay telemetry
 // ---------------------------------------------------------------------------
 
+const STATS_FLUSH_INTERVAL_MS = 10_000;
+const STATS_FLUSH_MAX_EVENTS = 200;
+
 export class RelayStatsDO {
   constructor(state) {
     this.state = state;
     this.sql = state.storage.sql;
     this._ensureSchema();
+    this._pending = this._emptyPending();
+    this._alarmScheduled = false;
+    this._seenUniqueDay = "";
+    this._seenUniques = new Set();
+    this._lastPruneMs = 0;
+  }
+
+  _emptyPending() {
+    return {
+      count: 0,
+      daily: new Map(),
+      hourly: new Map(),
+      uniques: new Set(),
+      errors: new Map(),
+      countries: new Map(),
+      windowBuckets: new Map(),
+    };
   }
 
   _ensureSchema() {
@@ -314,15 +334,17 @@ export class RelayStatsDO {
         cnt INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (day_key, country)
       );
-      CREATE TABLE IF NOT EXISTS window_events (
-        ts_ms INTEGER NOT NULL,
-        ok INTEGER NOT NULL,
-        rate_limited INTEGER NOT NULL,
-        reason TEXT NOT NULL
+      CREATE TABLE IF NOT EXISTS window_buckets (
+        bucket_ts_ms INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0,
+        ok INTEGER NOT NULL DEFAULT 0,
+        delivery_failed INTEGER NOT NULL DEFAULT 0,
+        rate_limited INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (bucket_ts_ms, reason)
       );
-      CREATE INDEX IF NOT EXISTS idx_window_events_ts ON window_events(ts_ms);
+      CREATE INDEX IF NOT EXISTS idx_window_buckets_ts ON window_buckets(bucket_ts_ms);
     `);
-    // Idempotent column migrations on daily_stats (zero extra row writes per push)
     const existingCols = new Set(
       this.sql.exec("PRAGMA table_info(daily_stats)").toArray().map((r) => String(r.name))
     );
@@ -341,16 +363,28 @@ export class RelayStatsDO {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/record") {
       const ev = await request.json();
-      this._recordEvent(ev);
+      this._bufferEvent(ev);
+      if (this._pending.count >= STATS_FLUSH_MAX_EVENTS) {
+        this._flushPending();
+      } else if (!this._alarmScheduled) {
+        this._alarmScheduled = true;
+        await this.state.storage.setAlarm(Date.now() + STATS_FLUSH_INTERVAL_MS);
+      }
       return jsonResponse({ ok: true });
     }
     if (request.method === "GET" && url.pathname === "/summary") {
+      this._flushPending();
       return jsonResponse(this._buildSummary());
     }
     return jsonResponse({ ok: false, error: "not_found" }, 404);
   }
 
-  _recordEvent(ev) {
+  async alarm() {
+    this._alarmScheduled = false;
+    this._flushPending();
+  }
+
+  _bufferEvent(ev) {
     const nowMs = Number(ev.ts_ms) || Date.now();
     const { dayKey, hourKey } = cnDateParts(nowMs);
     const ok = ev.ok ? 1 : 0;
@@ -369,78 +403,183 @@ export class RelayStatsDO {
     const sandboxInc = isSandbox ? 1 : 0;
     const country = String(ev.country || "").trim().toUpperCase().slice(0, 8);
 
-    this.sql.exec(
-      `INSERT INTO daily_stats(day_key, total, ok, failed, rate_limited, gone, alert_cnt, liveactivity_cnt, background_cnt, latency_sum_ms, latency_cnt, max_latency_ms, prod_cnt, sandbox_cnt)
-       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(day_key) DO UPDATE SET
-         total = total + 1,
-         ok = ok + excluded.ok,
-         failed = failed + excluded.failed,
-         rate_limited = rate_limited + excluded.rate_limited,
-         gone = gone + excluded.gone,
-         alert_cnt = alert_cnt + excluded.alert_cnt,
-         liveactivity_cnt = liveactivity_cnt + excluded.liveactivity_cnt,
-         background_cnt = background_cnt + excluded.background_cnt,
-         latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-         latency_cnt = latency_cnt + excluded.latency_cnt,
-         max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
-         prod_cnt = prod_cnt + excluded.prod_cnt,
-         sandbox_cnt = sandbox_cnt + excluded.sandbox_cnt`,
-      dayKey, ok, failed, rateLimited, gone, alertInc, liveInc, bgInc, latMs, latCnt, latMs, prodInc, sandboxInc
-    );
+    const p = this._pending;
+    p.count += 1;
 
-    this.sql.exec(
-      `INSERT INTO hourly_stats(hour_key, total, ok, failed, rate_limited, latency_sum_ms, latency_cnt)
-       VALUES (?, 1, ?, ?, ?, ?, ?)
-       ON CONFLICT(hour_key) DO UPDATE SET
-         total = total + 1,
-         ok = ok + excluded.ok,
-         failed = failed + excluded.failed,
-         rate_limited = rate_limited + excluded.rate_limited,
-         latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-         latency_cnt = latency_cnt + excluded.latency_cnt`,
-      hourKey, ok, failed, rateLimited, latMs, latCnt
-    );
+    let d = p.daily.get(dayKey);
+    if (!d) {
+      d = {
+        total: 0, ok: 0, failed: 0, rate_limited: 0, gone: 0,
+        alert_cnt: 0, liveactivity_cnt: 0, background_cnt: 0,
+        latency_sum_ms: 0, latency_cnt: 0, max_latency_ms: 0,
+        prod_cnt: 0, sandbox_cnt: 0,
+      };
+      p.daily.set(dayKey, d);
+    }
+    d.total += 1;
+    d.ok += ok;
+    d.failed += failed;
+    d.rate_limited += rateLimited;
+    d.gone += gone;
+    d.alert_cnt += alertInc;
+    d.liveactivity_cnt += liveInc;
+    d.background_cnt += bgInc;
+    d.latency_sum_ms += latMs;
+    d.latency_cnt += latCnt;
+    if (latMs > d.max_latency_ms) d.max_latency_ms = latMs;
+    d.prod_cnt += prodInc;
+    d.sandbox_cnt += sandboxInc;
 
+    let h = p.hourly.get(hourKey);
+    if (!h) {
+      h = { total: 0, ok: 0, failed: 0, rate_limited: 0, latency_sum_ms: 0, latency_cnt: 0 };
+      p.hourly.set(hourKey, h);
+    }
+    h.total += 1;
+    h.ok += ok;
+    h.failed += failed;
+    h.rate_limited += rateLimited;
+    h.latency_sum_ms += latMs;
+    h.latency_cnt += latCnt;
+
+    if (this._seenUniqueDay !== dayKey) {
+      this._seenUniqueDay = dayKey;
+      this._seenUniques.clear();
+    }
     if (ev.device_hash) {
-      this.sql.exec(
-        "INSERT OR IGNORE INTO daily_uniques(day_key, kind, hash) VALUES (?, 'dev', ?)",
-        dayKey, String(ev.device_hash).slice(0, 16)
-      );
+      const uk = `${dayKey}|dev|${String(ev.device_hash).slice(0, 16)}`;
+      if (!this._seenUniques.has(uk)) {
+        p.uniques.add(uk);
+      }
     }
     if (ev.ip_hash) {
-      this.sql.exec(
-        "INSERT OR IGNORE INTO daily_uniques(day_key, kind, hash) VALUES (?, 'ip', ?)",
-        dayKey, String(ev.ip_hash).slice(0, 16)
-      );
+      const uk = `${dayKey}|ip|${String(ev.ip_hash).slice(0, 16)}`;
+      if (!this._seenUniques.has(uk)) {
+        p.uniques.add(uk);
+      }
     }
     if (!ok && reason) {
-      this.sql.exec(
-        `INSERT INTO error_reasons(day_key, reason, cnt) VALUES (?, ?, 1)
-         ON CONFLICT(day_key, reason) DO UPDATE SET cnt = cnt + 1`,
-        dayKey, reason
-      );
+      const ek = `${dayKey}|${reason}`;
+      p.errors.set(ek, (p.errors.get(ek) || 0) + 1);
     }
     if (country) {
+      const ck = `${dayKey}|${country}`;
+      p.countries.set(ck, (p.countries.get(ck) || 0) + 1);
+    }
+
+    const bucketTs = Math.floor(nowMs / STATS_FLUSH_INTERVAL_MS) * STATS_FLUSH_INTERVAL_MS;
+    const deliveryFailed = (!ok && !rateLimited && reason !== "APNsRelayNotConfigured") ? 1 : 0;
+    const wbReason = deliveryFailed ? (reason || "UNKNOWN") : "";
+    const wk = `${bucketTs}|${wbReason}`;
+    let wb = p.windowBuckets.get(wk);
+    if (!wb) {
+      wb = { bucketTs, reason: wbReason, total: 0, ok: 0, delivery_failed: 0, rate_limited: 0 };
+      p.windowBuckets.set(wk, wb);
+    }
+    wb.total += 1;
+    wb.ok += ok;
+    wb.delivery_failed += deliveryFailed;
+    wb.rate_limited += rateLimited;
+  }
+
+  _flushPending() {
+    const p = this._pending;
+    if (p.count === 0) return;
+    this._pending = this._emptyPending();
+
+    for (const [dayKey, d] of p.daily.entries()) {
       this.sql.exec(
-        `INSERT INTO country_stats(day_key, country, cnt) VALUES (?, ?, 1)
-         ON CONFLICT(day_key, country) DO UPDATE SET cnt = cnt + 1`,
-        dayKey, country
+        `INSERT INTO daily_stats(day_key, total, ok, failed, rate_limited, gone, alert_cnt, liveactivity_cnt, background_cnt, latency_sum_ms, latency_cnt, max_latency_ms, prod_cnt, sandbox_cnt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(day_key) DO UPDATE SET
+           total = total + excluded.total,
+           ok = ok + excluded.ok,
+           failed = failed + excluded.failed,
+           rate_limited = rate_limited + excluded.rate_limited,
+           gone = gone + excluded.gone,
+           alert_cnt = alert_cnt + excluded.alert_cnt,
+           liveactivity_cnt = liveactivity_cnt + excluded.liveactivity_cnt,
+           background_cnt = background_cnt + excluded.background_cnt,
+           latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+           latency_cnt = latency_cnt + excluded.latency_cnt,
+           max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+           prod_cnt = prod_cnt + excluded.prod_cnt,
+           sandbox_cnt = sandbox_cnt + excluded.sandbox_cnt`,
+        dayKey, d.total, d.ok, d.failed, d.rate_limited, d.gone,
+        d.alert_cnt, d.liveactivity_cnt, d.background_cnt,
+        d.latency_sum_ms, d.latency_cnt, d.max_latency_ms, d.prod_cnt, d.sandbox_cnt
       );
     }
 
-    this.sql.exec(
-      "INSERT INTO window_events(ts_ms, ok, rate_limited, reason) VALUES (?, ?, ?, ?)",
-      nowMs, ok, rateLimited, reason
-    );
+    for (const [hourKey, h] of p.hourly.entries()) {
+      this.sql.exec(
+        `INSERT INTO hourly_stats(hour_key, total, ok, failed, rate_limited, latency_sum_ms, latency_cnt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(hour_key) DO UPDATE SET
+           total = total + excluded.total,
+           ok = ok + excluded.ok,
+           failed = failed + excluded.failed,
+           rate_limited = rate_limited + excluded.rate_limited,
+           latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
+           latency_cnt = latency_cnt + excluded.latency_cnt`,
+        hourKey, h.total, h.ok, h.failed, h.rate_limited, h.latency_sum_ms, h.latency_cnt
+      );
+    }
 
-    // Opportunistic retention cleanup (keep 30 days daily, 72h hourly, 1h window_events)
-    if (Math.random() < 0.05) {
+    for (const uk of p.uniques) {
+      const [dayKey, kind, hash] = uk.split("|");
+      this.sql.exec(
+        "INSERT OR IGNORE INTO daily_uniques(day_key, kind, hash) VALUES (?, ?, ?)",
+        dayKey, kind, hash
+      );
+      if (dayKey === this._seenUniqueDay && this._seenUniques.size < 20000) {
+        this._seenUniques.add(uk);
+      }
+    }
+
+    for (const [ek, cnt] of p.errors.entries()) {
+      const sep = ek.indexOf("|");
+      const dayKey = ek.slice(0, sep);
+      const reason = ek.slice(sep + 1);
+      this.sql.exec(
+        `INSERT INTO error_reasons(day_key, reason, cnt) VALUES (?, ?, ?)
+         ON CONFLICT(day_key, reason) DO UPDATE SET cnt = cnt + excluded.cnt`,
+        dayKey, reason, cnt
+      );
+    }
+
+    for (const [ck, cnt] of p.countries.entries()) {
+      const sep = ck.indexOf("|");
+      const dayKey = ck.slice(0, sep);
+      const country = ck.slice(sep + 1);
+      this.sql.exec(
+        `INSERT INTO country_stats(day_key, country, cnt) VALUES (?, ?, ?)
+         ON CONFLICT(day_key, country) DO UPDATE SET cnt = cnt + excluded.cnt`,
+        dayKey, country, cnt
+      );
+    }
+
+    for (const wb of p.windowBuckets.values()) {
+      this.sql.exec(
+        `INSERT INTO window_buckets(bucket_ts_ms, reason, total, ok, delivery_failed, rate_limited)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(bucket_ts_ms, reason) DO UPDATE SET
+           total = total + excluded.total,
+           ok = ok + excluded.ok,
+           delivery_failed = delivery_failed + excluded.delivery_failed,
+           rate_limited = rate_limited + excluded.rate_limited`,
+        wb.bucketTs, wb.reason, wb.total, wb.ok, wb.delivery_failed, wb.rate_limited
+      );
+    }
+
+    const nowMs = Date.now();
+    if (nowMs - this._lastPruneMs > 10 * 60 * 1000) {
+      this._lastPruneMs = nowMs;
       const cutoffWindow = nowMs - 3600 * 1000;
       const cutoffDay = cnDateParts(nowMs - 30 * 86400 * 1000).dayKey;
       const cutoffUniqueDay = cnDateParts(nowMs - 14 * 86400 * 1000).dayKey;
       const cutoffHour = cnDateParts(nowMs - 72 * 3600 * 1000).hourKey;
-      this.sql.exec("DELETE FROM window_events WHERE ts_ms < ?", cutoffWindow);
+      this.sql.exec("DELETE FROM window_buckets WHERE bucket_ts_ms < ?", cutoffWindow);
       this.sql.exec("DELETE FROM hourly_stats WHERE hour_key < ?", cutoffHour);
       this.sql.exec("DELETE FROM daily_uniques WHERE day_key < ?", cutoffUniqueDay);
       this.sql.exec("DELETE FROM error_reasons WHERE day_key < ?", cutoffDay);
@@ -536,20 +675,20 @@ export class RelayStatsDO {
       today.dayKey
     ).toArray().map((r) => ({ country: String(r.country), count: Number(r.cnt) }));
 
-    // Last 15 minutes window for anomaly alerts
+    // Last 15 minutes window for anomaly alerts (read from 10s aggregated window_buckets)
     const wStart = nowMs - 15 * 60 * 1000;
     const wRow = this.sql.exec(
-      `SELECT COUNT(*) AS total,
+      `SELECT COALESCE(SUM(total), 0) AS total,
               COALESCE(SUM(ok), 0) AS ok,
-              COALESCE(SUM(CASE WHEN ok = 0 AND rate_limited = 0 AND reason != 'APNsRelayNotConfigured' THEN 1 ELSE 0 END), 0) AS delivery_failed,
+              COALESCE(SUM(delivery_failed), 0) AS delivery_failed,
               COALESCE(SUM(rate_limited), 0) AS rate_limited
-       FROM window_events WHERE ts_ms >= ?`,
+       FROM window_buckets WHERE bucket_ts_ms >= ?`,
       wStart
     ).toArray()[0] || { total: 0, ok: 0, delivery_failed: 0, rate_limited: 0 };
 
     const wTopErr = this.sql.exec(
-      `SELECT reason, COUNT(*) AS cnt FROM window_events
-       WHERE ts_ms >= ? AND ok = 0 AND rate_limited = 0 AND reason != '' AND reason != 'APNsRelayNotConfigured'
+      `SELECT reason, SUM(delivery_failed) AS cnt FROM window_buckets
+       WHERE bucket_ts_ms >= ? AND delivery_failed > 0 AND reason != ''
        GROUP BY reason ORDER BY cnt DESC LIMIT 4`,
       wStart
     ).toArray().map((r) => ({ reason: String(r.reason), count: Number(r.cnt) }));
@@ -648,7 +787,7 @@ function formatCountryLabel(code) {
   return zh ? `${c} ${zh}` : (c || "未知");
 }
 
-const FREE_TIER_DAILY_ESTIMATE = 20000;
+const FREE_TIER_DAILY_ESTIMATE = 100000;
 
 async function pushLiveMonitorCard(env, summary) {
   const t = summary.today;
@@ -865,6 +1004,7 @@ async function pushLiveMonitorCard(env, summary) {
       `网关：apns-relay.example.com`,
       `凭据：${configured ? `已激活 (${String(env.APNS_BUNDLE_ID || "").trim()})` : "待写入 Apple .p8 Secrets"}`,
       `限流：单设备 ${maxPerTok}/min · 单节点 ${maxPerIp}/min · 严格脱敏 ${strictZk ? "开启" : "关闭"}`,
+      `存储：10s 内存聚合批量落盘（免费上限 100,000/天）`,
     ].join("\n"),
     tone: configured ? "info" : "warning",
     icon: "server.rack",
