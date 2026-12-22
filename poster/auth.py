@@ -135,6 +135,100 @@ class AuthManager:
         self.db.set_setting("allow_public_registration", "1" if flag else "0")
         return flag
 
+    def allow_password_login(self) -> bool:
+        val = str(self.db.get_setting("allow_password_login", "0") or "").strip().lower()
+        return val in ("1", "true", "yes", "on")
+
+    def set_allow_password_login(self, enabled: bool) -> bool:
+        flag = bool(enabled)
+        self.db.set_setting("allow_password_login", "1" if flag else "0")
+        return flag
+
+    @staticmethod
+    def _hash_password(password: str) -> str:
+        raw = str(password or "")
+        if len(raw) < 8 or len(raw) > 128:
+            raise ValueError("密码长度须为 8 到 128 位")
+        salt = secrets.token_bytes(16)
+        dk = hashlib.scrypt(raw.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=32)
+        return f"scrypt${b64url_encode(salt)}${b64url_encode(dk)}"
+
+    @staticmethod
+    def _verify_password(password: str, stored_hash: str) -> bool:
+        raw = str(password or "")
+        stored = str(stored_hash or "").strip()
+        if not raw or not stored:
+            return False
+        parts = stored.split("$")
+        if len(parts) != 3 or parts[0] != "scrypt":
+            return False
+        try:
+            salt = b64url_decode(parts[1])
+            expected = b64url_decode(parts[2])
+            actual = hashlib.scrypt(raw.encode("utf-8"), salt=salt, n=16384, r=8, p=1, dklen=len(expected))
+            return hmac.compare_digest(actual, expected)
+        except Exception:
+            return False
+
+    def set_user_password(self, user_id: int, new_password: str) -> None:
+        hashed = self._hash_password(new_password)
+        with self.db.tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE users SET password_hash=?, updated_at=? WHERE id=?",
+                (hashed, time.time(), int(user_id)),
+            )
+            if cur.rowcount == 0:
+                raise ValueError("用户不存在")
+        self.invalidate_user_cache(int(user_id))
+
+    def clear_user_password(self, user_id: int) -> None:
+        with self.db.tx(write=True) as conn:
+            pk_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (int(user_id),)).fetchone()[0]
+            )
+            if pk_cnt <= 0:
+                raise ValueError("请先绑定至少一把通行密钥后再移除登录密码")
+            conn.execute(
+                "UPDATE users SET password_hash='', updated_at=? WHERE id=?",
+                (time.time(), int(user_id)),
+            )
+        self.invalidate_user_cache(int(user_id))
+
+    def login_with_password(
+        self,
+        *,
+        username: str,
+        password: str,
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        if not self.allow_password_login():
+            raise PermissionError("当前服务端未开启用户名密码登录")
+        uname = _normalize_username(username)
+        pwd = str(password or "")
+        if not uname or not pwd:
+            raise ValueError("请输入用户名和密码")
+        with self.db.tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone()
+        if not row:
+            raise ValueError("用户名或密码错误")
+        if str(row["status"] or "active") != "active":
+            raise ValueError("账号已停用")
+        stored_hash = str(row["password_hash"] or "")
+        if not stored_hash or not self._verify_password(pwd, stored_hash):
+            raise ValueError("用户名或密码错误")
+        user = self._user_row_to_dict(row)
+        return self.issue_session(
+            user,
+            auth_method="password",
+            device_name=device_name or "Poster 客户端",
+            device_id=device_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+
     def get_user(self, user_id: int) -> dict[str, Any] | None:
         with self.db.tx(write=False) as conn:
             row = conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
@@ -225,6 +319,8 @@ class AuthManager:
 
     @staticmethod
     def _user_row_to_dict(row) -> dict[str, Any]:
+        keys = row.keys() if hasattr(row, "keys") else ()
+        has_pwd = bool(row["password_hash"]) if "password_hash" in keys else False
         return {
             "id": int(row["id"]),
             "username": str(row["username"]),
@@ -232,6 +328,7 @@ class AuthManager:
             "role": str(row["role"] or "member"),
             "status": str(row["status"] or "active"),
             "webauthn_user_handle": str(row["webauthn_user_handle"]),
+            "has_password": has_pwd,
             "token_version": int(row["token_version"] or 1),
             "created_at": float(row["created_at"] or 0),
             "updated_at": float(row["updated_at"] or 0),
@@ -245,6 +342,7 @@ class AuthManager:
             "display_name": user["display_name"],
             "role": user["role"],
             "status": user["status"],
+            "has_password": bool(user.get("has_password", False)),
             "created_at": user["created_at"],
         }
 

@@ -1712,6 +1712,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 version=__version__,
                 has_users=self.svc.auth.user_count() > 0,
                 allow_public_registration=self.svc.auth.allow_public_registration(),
+                allow_password_login=self.svc.auth.allow_password_login(),
             )
             admin_csp = (
                 "default-src 'self'; "
@@ -1741,6 +1742,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                         "version": __version__,
                         "auth_mode": "passkey_only" if passkey_only else "legacy",
                         "allow_public_registration": self.svc.auth.allow_public_registration(),
+                        "allow_password_login": self.svc.auth.allow_password_login(),
                         "rp_id": self._effective_rp_id(),
                         "apple_app_ids": list(getattr(self.server, "apple_app_ids", [])),
                         "apns": apns_st,
@@ -1755,6 +1757,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "allow_public_registration": self.svc.auth.allow_public_registration(),
+                        "allow_password_login": self.svc.auth.allow_password_login(),
                         "auth_mode": "passkey_only" if passkey_only else "legacy",
                     },
                 )
@@ -1847,6 +1850,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "auth_mode": "passkey_only" if passkey_only else "legacy",
                     "has_users": has_users,
                     "allow_public_registration": allow_reg,
+                    "allow_password_login": self.svc.auth.allow_password_login(),
                     "can_register_without_invite": (not has_users) or allow_reg,
                     "passkey": {
                         "enabled": True,
@@ -1882,6 +1886,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 {
                     "user": self.svc.auth.public_user(user),
                     "session_id": principal.session_id,
+                    "allow_password_login": self.svc.auth.allow_password_login(),
                     "passkeys": self.svc.auth.list_passkeys(principal.user_id),
                     "sessions": self.svc.auth.list_sessions(principal.user_id, current_session_id=principal.session_id),
                     "keys": self._visible_push_keys(principal.primary_key_id, principal.is_admin),
@@ -2215,6 +2220,45 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, out)
                 return
             self._respond_json(404, {"error": "not_found"})
+            return
+
+        if path == "/api/app/auth/password/login":
+            limiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "登录尝试过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            try:
+                bundle = self.svc.auth.login_with_password(
+                    username=str(body.get("username") or ""),
+                    password=str(body.get("password") or ""),
+                    device_name=str(body.get("device_name") or ""),
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    ip=ip,
+                    user_agent=self.headers.get("User-Agent", ""),
+                )
+                limiter.clear(ip)
+                self._sync_app_session_device_from_bundle(
+                    bundle,
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    device_name=str(body.get("device_name") or ""),
+                )
+                extra_hdrs = (
+                    self._passkey_session_cookie_header(bundle["access_token"])
+                    if bool(body.get("set_cookie"))
+                    else None
+                )
+                self._respond_json(200, bundle, extra_headers=extra_hdrs)
+            except PermissionError as exc:
+                self._respond_json(403, {"error": "password_login_disabled", "message": str(exc)})
+            except ValueError as exc:
+                limiter.record(ip)
+                self._respond_json(401, {"error": "invalid_credentials", "message": str(exc)})
             return
 
         if path == "/api/app/auth/passkey/bind-ticket":
@@ -2786,6 +2830,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
+        if path == "/api/app/auth/password":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                body = self._read_json_body()
+                self.svc.auth.set_user_password(principal.user_id, str(body.get("password") or ""))
+                self._respond_json(200, {"ok": True, "has_password": True})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
         if path.startswith("/api/app/"):
             scope = self._mailbox_scope()
             if scope is None:
@@ -2871,10 +2927,21 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/admin/settings":
                 if "allow_public_registration" in body:
-                    val = self.svc.auth.set_allow_public_registration(bool(body["allow_public_registration"]))
+                    val_reg = self.svc.auth.set_allow_public_registration(bool(body["allow_public_registration"]))
                 else:
-                    val = self.svc.auth.allow_public_registration()
-                self._respond_json(200, {"ok": True, "allow_public_registration": val})
+                    val_reg = self.svc.auth.allow_public_registration()
+                if "allow_password_login" in body:
+                    val_pwd = self.svc.auth.set_allow_password_login(bool(body["allow_password_login"]))
+                else:
+                    val_pwd = self.svc.auth.allow_password_login()
+                self._respond_json(
+                    200,
+                    {
+                        "ok": True,
+                        "allow_public_registration": val_reg,
+                        "allow_password_login": val_pwd,
+                    },
+                )
                 return
             m_u = re.fullmatch(r"/api/admin/users/([0-9]+)", path)
             if m_u:
@@ -3008,6 +3075,17 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             self._respond_json(404, {"error": "not_found"})
+            return
+
+        if path == "/api/app/auth/password":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                self.svc.auth.clear_user_password(principal.user_id)
+                self._respond_json(200, {"ok": True, "has_password": False})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
             return
 
         m_pk_del = re.fullmatch(r"/api/app/auth/passkeys/([^/]+)", path)
