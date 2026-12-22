@@ -32,12 +32,13 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 ### 使用 `uv` / `uvx` 一行安装与运行（推荐）
 
-已发布至 PyPI（[`poster-server`](https://pypi.org/project/poster-server/)），支持通过 `uv` / `uvx`（以及 `pipx` / `pip`）自动管理隔离环境与 Python 3.11+ 版本，安装后同时提供 `poster` 与 `poster-server` 两个命令：
+已发布至 PyPI（[`poster-server`](https://pypi.org/project/poster-server/)），部署时**仅需填入服务端域名 `POSTER_DOMAIN`**，Passkey 无密码认证、反代信任网段、Web Push VAPID 与官方 APNs 中继均自动启用，无需再填任何额外配置：
 
 ```bash
 # 从 PyPI 永久安装为全局命令（推荐）
 uv tool install poster-server
-poster                    # 启动服务端（默认监听 0.0.0.0:8095，数据存 ./data/poster.db）
+POSTER_DOMAIN=poster.example.com poster   # 只需传入你的域名即可启动
+
 poster --version          # 查看当前版本
 poster invite             # 生成一次性 Passkey 邀请码
 
@@ -45,26 +46,24 @@ poster invite             # 生成一次性 Passkey 邀请码
 uv tool upgrade poster-server
 
 # 免安装直接运行（类似 npx）
-uvx poster-server
+POSTER_DOMAIN=poster.example.com uvx poster-server
 
 # 或直接从 GitHub 安装最新主分支
 uv tool install git+https://github.com/Level6me/poster
 ```
 
-> 如需指定监听端口、数据路径或管理密码，直接传入环境变量即可（例如 `POSTER_PORT=8095 POSTER_DB_PATH=./data/poster.db POSTER_ADMIN_PASSWORD=your_password poster`）。
-
 ### 一键部署 / 更新 / 卸载脚本（服务器常驻托管）
 
-基于 [deploy.sh](deploy.sh) 的全流程脚本，安装时可交互选择（或通过 `--mode` 指定）4 种部署方式：**Docker Compose（`docker`）**、**Python venv + systemd（`systemd`）**、**uv + systemd（`uv`，自动管理 Python 3.13）**、**PM2 进程托管（`pm2`）**；自动处理 `.env` 初始化与随机密码生成、更新前 SQLite 热备、健康探针与全局快捷命令 `poster`：
+基于 [deploy.sh](deploy.sh) 的全流程脚本，安装时**仅需填入你的域名**（可交互选择或通过 `--mode` 指定 `docker` / `systemd` / `uv` / `pm2`），其余全部采用内置最优默认值：
 
 ```bash
-# 远端服务器一行全新安装（运行时自选 Docker / systemd / uv / PM2）
-curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install
+# 远端服务器一行全新安装（只需传入你的域名）
+curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install --domain poster.example.com
 
 # 也可以直接指定无 Docker 部署方式（--mode 可选 docker | systemd | uv | pm2）
-./deploy.sh install --mode systemd
-./deploy.sh install --mode uv -y
-./deploy.sh install --mode pm2 -y
+./deploy.sh install --mode systemd --domain poster.example.com
+./deploy.sh install --mode uv --domain poster.example.com -y
+./deploy.sh install --mode pm2 --domain poster.example.com -y
 
 # 已安装后一键更新（自动识别当前部署方式：热备数据库 + 拉取代码 + 重建/重启 + 健康校验）
 poster update    # 或在项目目录执行 ./deploy.sh update
@@ -80,10 +79,11 @@ poster uninstall
 
 ```bash
 cd /home/ubuntu/poster
+echo "POSTER_DOMAIN=poster.example.com" > .env
 docker compose up -d --build
 ```
 
-默认仅在本机 `127.0.0.1:8095` 发布端口，数据持久化至 `./data/poster.db`。启动前需在 `.env` 设置 `POSTER_ADMIN_PASSWORD`；需要从局域网直接访问时，可将 `POSTER_BIND_HOST` 设为对应地址，并务必保留管理密码。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`（否则容器启动时的 `/data` 可写性检查会直接报错并给出修复命令，避免 SQLite 静默失败）；APNs `.p8` 私钥建议 `chmod 400` 后放入该目录。经反向代理对外服务时，**必须**设置 `POSTER_TRUSTED_PROXIES`（见下表）。
+默认仅在本机 `127.0.0.1:8095` 发布端口（数据持久化至 `./data/poster.db`），挂好 Nginx / Caddy HTTPS 反向代理到 `127.0.0.1:8095` 即可开箱使用（自动启用 Passkey 无密码认证、反代信任与官方 APNs 中继）。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`。
 
 ### 本地源码运行
 
@@ -92,10 +92,12 @@ pip install -r requirements.txt
 python3 -m poster
 ```
 
-### 可选环境变量
+### 环境变量
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
+| `POSTER_DOMAIN` | 空 | **唯一推荐配置项**：服务端访问域名（如 `poster.example.com`）。填写后自动推导 `POSTER_PASSKEY_RP_ID`、默认启用 `passkey_only` 无密码模式、自动启用常见反代网段信任、并将 Web Push VAPID 设为 `https://<domain>` |
+| `POSTER_APNS_RELAY_URL` | `https://poster-apns.012343210.xyz/v1/apns` | 默认内置官方零知识 APNs 中继，无需任何苹果开发者配置即可推送至官方 iOS App；设为 `off` 可禁用，配置本地 `.p8` 时自动直连 Apple |
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
 | `POSTER_PORT` | `8095` | 监听端口 |
 | `POSTER_DB_PATH` | `./data/poster.db` | SQLite 数据库路径 |

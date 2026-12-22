@@ -942,15 +942,18 @@ class PosterDB:
                     ("默认密钥", token, "", now),
                 )
             # Sync optional env settings if not yet persisted
-            for env_name, key_name in (
-                ("POSTER_VAPID_SUBJECT", "vapid_subject"),
-            ):
-                val = os.getenv(env_name, "").strip()
-                if val:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
-                        (key_name, val, now),
-                    )
+            vapid_subject = os.getenv("POSTER_VAPID_SUBJECT", "").strip()
+            if not vapid_subject:
+                raw_domain = os.getenv("POSTER_DOMAIN", "").strip()
+                if raw_domain:
+                    clean_dom = raw_domain.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0].strip().lower().rstrip(".")
+                    if clean_dom:
+                        vapid_subject = f"https://{clean_dom}"
+            if vapid_subject:
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES (?,?,?)",
+                    ("vapid_subject", vapid_subject, now),
+                )
 
     def get_setting(self, key: str, default: str = "") -> str:
         with self.tx(write=False) as conn:

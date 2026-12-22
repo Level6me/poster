@@ -9,35 +9,38 @@ services:
     # address/CIDR (e.g. 127.0.0.1,10.0.0.0/8), otherwise X-Forwarded-* headers
     # are ignored: cookies lose Secure and rate limits key on the proxy IP.
     environment:
+      # 极简部署：仅需在 .env 填入 POSTER_DOMAIN（例如 poster.example.com），
+      # 其余 Passkey 无密码模式、可信反代网段、Web Push VAPID 与官方 APNs 中继均自动启用。
+      POSTER_DOMAIN: "${POSTER_DOMAIN:-}"
       POSTER_HOST: "0.0.0.0"
       POSTER_PORT: "8095"
       POSTER_DB_PATH: "/data/poster.db"
-      POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-mailto:noreply@poster.app}"
+      POSTER_VAPID_SUBJECT: "${POSTER_VAPID_SUBJECT:-}"
       POSTER_ADMIN_PASSWORD: "${POSTER_ADMIN_PASSWORD:-}"
       POSTER_ALLOW_PUBLIC: "${POSTER_ALLOW_PUBLIC:-}"
-      # 认证模式：留空为兼容模式；设为 passkey_only 启用纯无密码 Passkey 认证。
+      # 认证模式：配置 POSTER_DOMAIN 且未填管理密码时默认自动启用 passkey_only。
       POSTER_AUTH_MODE: "${POSTER_AUTH_MODE:-}"
-      # WebAuthn / Passkey Relying Party 配置（留空时从 Host / X-Forwarded-Host 自动推导）。
+      # WebAuthn / Passkey Relying Party（默认自动取 POSTER_DOMAIN 或请求 Host）。
       POSTER_PASSKEY_RP_ID: "${POSTER_PASSKEY_RP_ID:-}"
       POSTER_PASSKEY_RP_NAME: "${POSTER_PASSKEY_RP_NAME:-Poster}"
-      # Apple Associated Domains (AASA) 应用标识列表，逗号分隔，例如 TEAMID.com.example.poster。
+      # Apple Associated Domains (AASA) 应用标识列表（可选，逗号分隔）。
       POSTER_APPLE_APP_IDS: "${POSTER_APPLE_APP_IDS:-}"
       # 开启后，已设置 POSTER_ADMIN_PASSWORD 时全新 /api/v1/register 需携带管理密码。
       POSTER_REQUIRE_PASSWORD_FOR_REGISTER: "${POSTER_REQUIRE_PASSWORD_FOR_REGISTER:-0}"
       # 单个有效密钥的推送频控上限（次/60s，默认 240）。
       POSTER_PUSH_RATE_LIMIT: "${POSTER_PUSH_RATE_LIMIT:-240}"
       # 公开模式默认只读：匿名写操作需显式开启 POSTER_ALLOW_PUBLIC_WRITES=1
-      # (1/true/yes/on) 才放行；留空时仅持有设备密钥/管理会话的调用方可写。
       POSTER_ALLOW_PUBLIC_WRITES: "${POSTER_ALLOW_PUBLIC_WRITES:-}"
       POSTER_TRUSTED_PROXIES: "${POSTER_TRUSTED_PROXIES:-}"
-      # 危险开关，默认勿开：跳过 Webhook 代理的 DNS/私网拦截，仅隔离网络调试用。
-      # 即使开启，/api/app/actions/webhook 仍强制拒绝私网字面量 URL。
       POSTER_ALLOW_PRIVATE_WEBHOOKS: "${POSTER_ALLOW_PRIVATE_WEBHOOKS:-}"
-      # 兼容旧版两段式会话令牌，默认一律拒绝；仅在 session_epoch=1 时可临时开启。
       POSTER_ALLOW_LEGACY_SESSION_TOKENS: "${POSTER_ALLOW_LEGACY_SESSION_TOKENS:-}"
       POSTER_MEDIA_TTL_SECONDS: "${POSTER_MEDIA_TTL_SECONDS:-0}"
       POSTER_MEDIA_BURN_AFTER_READ_SECONDS: "${POSTER_MEDIA_BURN_AFTER_READ_SECONDS:-0}"
       POSTER_MEDIA_MAX_MB: "${POSTER_MEDIA_MAX_MB:-1024}"
+      # APNs：默认内置官方零知识中继（开箱可用，无需填写）；设为 off 可关闭，或填本地 .p8 凭据直连 Apple。
+      POSTER_APNS_RELAY_URL: "${POSTER_APNS_RELAY_URL:-}"
+      POSTER_APNS_RELAY_TOKEN: "${POSTER_APNS_RELAY_TOKEN:-}"
+      POSTER_APNS_RELAY_ZERO_KNOWLEDGE: "${POSTER_APNS_RELAY_ZERO_KNOWLEDGE:-0}"
       POSTER_APNS_KEY_PATH: "${POSTER_APNS_KEY_PATH:-/data/apns_auth_key.p8}"
       POSTER_APNS_KEY_ID: "${POSTER_APNS_KEY_ID:-}"
       POSTER_APNS_TEAM_ID: "${POSTER_APNS_TEAM_ID:-}"

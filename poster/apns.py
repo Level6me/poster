@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 APNS_PRODUCTION_HOST = "https://api.push.apple.com"
 APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com"
+DEFAULT_APNS_RELAY_URL = "https://poster-apns.012343210.xyz/v1/apns"
+APNS_RELAY_DISABLE_VALUES = {"off", "none", "false", "0", "disabled"}
 APNS_MAX_PAYLOAD_BYTES = 4096
 APNS_JWT_REFRESH_SECONDS = 2700  # 45 minutes (Apple allows up to 60 minutes)
 APNS_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,256}$")
@@ -105,7 +107,17 @@ class APNsConfig:
                         logger.warning("Failed to read APNs key file %s: %s", key_path, exc)
         use_sandbox = os.getenv("POSTER_APNS_USE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
         critical_alerts = os.getenv("POSTER_APNS_CRITICAL_ALERTS", "").strip().lower() in {"1", "true", "yes"}
-        relay_url = os.getenv("POSTER_APNS_RELAY_URL", "").strip()
+        raw_relay_env = os.getenv("POSTER_APNS_RELAY_URL")
+        if raw_relay_env is None:
+            relay_url = DEFAULT_APNS_RELAY_URL
+        else:
+            cleaned_relay = raw_relay_env.strip()
+            if not cleaned_relay:
+                relay_url = DEFAULT_APNS_RELAY_URL
+            elif cleaned_relay.lower() in APNS_RELAY_DISABLE_VALUES:
+                relay_url = ""
+            else:
+                relay_url = cleaned_relay
         relay_token = os.getenv("POSTER_APNS_RELAY_TOKEN", "").strip()
         relay_zk = os.getenv("POSTER_APNS_RELAY_ZERO_KNOWLEDGE", "").strip().lower() in {"1", "true", "yes", "on"}
         return cls(

@@ -2,13 +2,24 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 from poster.apns import (
+    DEFAULT_APNS_RELAY_URL,
     APNsConfig,
     redact_apns_payload_for_relay,
     send_apns_push,
+)
+from poster.db import PosterDB
+from poster.server import (
+    DEFAULT_TRUSTED_PROXIES_FOR_DOMAIN,
+    _resolve_auth_mode_env,
+    _resolve_trusted_proxies_env,
+    normalize_poster_domain,
 )
 
 
@@ -142,6 +153,42 @@ class TestAPNsRelayMode(unittest.TestCase):
         sent_body = json.dumps(fake.calls[0]["body"])
         self.assertNotIn("123456", sent_body)
         self.assertNotIn("千万不要泄露", sent_body)
+
+    def test_from_env_uses_builtin_relay_by_default_and_can_disable(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg = APNsConfig.from_env()
+            self.assertEqual(cfg.relay_url, DEFAULT_APNS_RELAY_URL)
+            self.assertEqual(cfg.delivery_mode, "relay")
+            self.assertTrue(cfg.is_configured)
+
+        with mock.patch.dict(os.environ, {"POSTER_APNS_RELAY_URL": "off"}, clear=True):
+            cfg_off = APNsConfig.from_env()
+            self.assertEqual(cfg_off.relay_url, "")
+            self.assertEqual(cfg_off.delivery_mode, "unconfigured")
+            self.assertFalse(cfg_off.is_configured)
+
+    def test_single_domain_zero_config_derivation(self) -> None:
+        self.assertEqual(normalize_poster_domain("https://Poster.Example.COM:8443/path/"), "poster.example.com")
+        self.assertEqual(normalize_poster_domain("poster.example.com."), "poster.example.com")
+        self.assertEqual(normalize_poster_domain(""), "")
+
+        with mock.patch.dict(os.environ, {"POSTER_DOMAIN": "https://push.myhost.org"}, clear=True):
+            dom = normalize_poster_domain(os.environ["POSTER_DOMAIN"])
+            self.assertEqual(_resolve_auth_mode_env(dom, ""), "passkey_only")
+            self.assertEqual(_resolve_trusted_proxies_env(dom), DEFAULT_TRUSTED_PROXIES_FOR_DOMAIN)
+
+            with tempfile.TemporaryDirectory() as td:
+                db = PosterDB(os.path.join(td, "poster.db"))
+                self.assertEqual(db.get_setting("vapid_subject"), "https://push.myhost.org")
+
+        # Explicit overrides still take precedence
+        with mock.patch.dict(
+            os.environ,
+            {"POSTER_DOMAIN": "push.myhost.org", "POSTER_TRUSTED_PROXIES": "none", "POSTER_AUTH_MODE": "legacy"},
+            clear=True,
+        ):
+            self.assertEqual(_resolve_auth_mode_env("push.myhost.org", ""), "legacy")
+            self.assertEqual(_resolve_trusted_proxies_env("push.myhost.org"), "")
 
 
 if __name__ == "__main__":
