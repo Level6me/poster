@@ -4,6 +4,7 @@ compatibility_date = "2025-12-01"
 
 [vars]
 STRICT_ZERO_KNOWLEDGE = "0"
+ENFORCE_DEVICE_QUOTA = "0"
 MAX_PER_TOKEN_PER_MIN = "60"
 MAX_PER_IP_PER_MIN = "240"
 

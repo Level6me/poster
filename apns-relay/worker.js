@@ -344,6 +344,18 @@ export class RelayStatsDO {
         PRIMARY KEY (bucket_ts_ms, reason)
       );
       CREATE INDEX IF NOT EXISTS idx_window_buckets_ts ON window_buckets(bucket_ts_ms);
+      CREATE TABLE IF NOT EXISTS device_daily_quota (
+        day_key TEXT NOT NULL,
+        device_hash TEXT NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day_key, device_hash)
+      );
+      CREATE TABLE IF NOT EXISTS device_entitlements (
+        device_hash TEXT PRIMARY KEY,
+        tier TEXT NOT NULL DEFAULT 'free',
+        expires_at_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL DEFAULT 0
+      );
     `);
     const existingCols = new Set(
       this.sql.exec("PRAGMA table_info(daily_stats)").toArray().map((r) => String(r.name))
@@ -372,11 +384,48 @@ export class RelayStatsDO {
       }
       return jsonResponse({ ok: true });
     }
+    if (request.method === "POST" && url.pathname === "/quota/check") {
+      const { device_hash, push_type } = await request.json();
+      return jsonResponse(this._checkAndConsumeDeviceQuota(String(device_hash || ""), String(push_type || "alert")));
+    }
     if (request.method === "GET" && url.pathname === "/summary") {
       this._flushPending();
       return jsonResponse(this._buildSummary());
     }
     return jsonResponse({ ok: false, error: "not_found" }, 404);
+  }
+
+  _checkAndConsumeDeviceQuota(deviceHash, pushType) {
+    // background 静默角标/撤回不扣减用户的每日弹窗额度
+    if (!deviceHash || pushType === "background") {
+      return { allowed: true, tier: "free", used: 0, limit: FREE_DAILY_DEVICE_QUOTA };
+    }
+    const nowMs = Date.now();
+    const { dayKey } = cnDateParts(nowMs);
+    const ent = this.sql.exec(
+      "SELECT tier, expires_at_ms FROM device_entitlements WHERE device_hash = ?",
+      deviceHash
+    ).toArray()[0];
+    const isPro = Boolean(
+      ent &&
+        String(ent.tier) === "pro" &&
+        (Number(ent.expires_at_ms) === 0 || Number(ent.expires_at_ms) > nowMs)
+    );
+    const limit = isPro ? PRO_DAILY_DEVICE_QUOTA : FREE_DAILY_DEVICE_QUOTA;
+    const row = this.sql.exec(
+      "SELECT used FROM device_daily_quota WHERE day_key = ? AND device_hash = ?",
+      dayKey, deviceHash
+    ).toArray()[0];
+    const currentUsed = Number(row?.used || 0);
+    if (currentUsed >= limit) {
+      return { allowed: false, tier: isPro ? "pro" : "free", used: currentUsed, limit };
+    }
+    this.sql.exec(
+      `INSERT INTO device_daily_quota(day_key, device_hash, used) VALUES (?, ?, 1)
+       ON CONFLICT(day_key, device_hash) DO UPDATE SET used = used + 1`,
+      dayKey, deviceHash
+    );
+    return { allowed: true, tier: isPro ? "pro" : "free", used: currentUsed + 1, limit };
   }
 
   async alarm() {
@@ -584,6 +633,7 @@ export class RelayStatsDO {
       this.sql.exec("DELETE FROM daily_uniques WHERE day_key < ?", cutoffUniqueDay);
       this.sql.exec("DELETE FROM error_reasons WHERE day_key < ?", cutoffDay);
       this.sql.exec("DELETE FROM country_stats WHERE day_key < ?", cutoffDay);
+      this.sql.exec("DELETE FROM device_daily_quota WHERE day_key < ?", cutoffUniqueDay);
     }
   }
 
@@ -788,6 +838,8 @@ function formatCountryLabel(code) {
 }
 
 const FREE_TIER_DAILY_ESTIMATE = 100000;
+const FREE_DAILY_DEVICE_QUOTA = 20;
+const PRO_DAILY_DEVICE_QUOTA = 1000;
 
 async function pushLiveMonitorCard(env, summary) {
   const t = summary.today;
@@ -1226,6 +1278,41 @@ async function handlePush(request, env, ctx) {
       { ok: false, status: 429, gone: false, reason: "RelayTokenRateLimited", apns_id: "", error: "目标设备推送频率超限，请稍后再试" },
       429
     );
+  }
+
+  // 单设备日配额门禁（免费 20 次/天 vs Pro 1,000 次/天，background 静默角标不扣额度；默认 ENFORCE_DEVICE_QUOTA=0 仅预埋不拦截）
+  const enforceQuota = ["1", "true", "yes", "on"].includes(
+    String(env.ENFORCE_DEVICE_QUOTA || "").trim().toLowerCase()
+  );
+  if (enforceQuota && pushType !== "background") {
+    const stub = getStatsStub(env);
+    if (stub) {
+      const qResp = await stub.fetch("https://stats.internal/quota/check", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ device_hash: deviceHash, push_type: pushType }),
+      });
+      if (qResp.ok) {
+        const qData = await qResp.json();
+        if (!qData.allowed) {
+          recordTelemetryAsync(env, ctx, {
+            ok: false, rate_limited: true, gone: false, push_type: pushType,
+            reason: "DailyDeviceQuotaExceeded", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash, country,
+          });
+          return jsonResponse(
+            {
+              ok: false,
+              status: 429,
+              gone: false,
+              reason: "DailyDeviceQuotaExceeded",
+              apns_id: "",
+              error: `今日 APNs 推送额度已达上限（${qData.used}/${qData.limit}），消息仍正常保存在收件箱`,
+            },
+            429
+          );
+        }
+      }
+    }
   }
 
   const apnsEnv = String(body.apns_env || "production").toLowerCase() === "sandbox" ? "sandbox" : "production";
