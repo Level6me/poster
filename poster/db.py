@@ -735,12 +735,16 @@ class PosterDB:
                     role TEXT NOT NULL DEFAULT 'member',
                     status TEXT NOT NULL DEFAULT 'active',
                     webauthn_user_handle TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL DEFAULT '',
                     token_version INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 )
                 """
             )
+            user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "password_hash" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS passkeys (

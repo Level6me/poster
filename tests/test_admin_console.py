@@ -317,6 +317,88 @@ class TestAdminConsole(unittest.TestCase):
         st, _, _ = self._req("DELETE", f"/api/admin/users/{member_id}", headers=adm_hdr)
         self.assertEqual(st, 200)
 
+    def test_optional_password_login_toggle_and_user_password_management(self) -> None:
+        admin = self._register_user("boss_pwd", "admin")
+        member = self._register_user("alice_pwd", "member")
+        adm_hdr = {"Authorization": f"Bearer {admin['access_token']}"}
+        mem_hdr = {"Authorization": f"Bearer {member['access_token']}"}
+
+        # 1. Password login is OFF by default and new Passkey users have no password
+        st, status, _ = self._req("GET", "/api/app/auth/status")
+        self.assertEqual(st, 200)
+        self.assertFalse(status["allow_password_login"])
+
+        st, me_res, _ = self._req("GET", "/api/app/auth/me", headers=mem_hdr)
+        self.assertEqual(st, 200)
+        self.assertFalse(me_res["user"]["has_password"])
+        self.assertFalse(me_res["allow_password_login"])
+
+        # Attempting password login while OFF returns 403
+        st_off, _, _ = self._req(
+            "POST",
+            "/api/app/auth/password/login",
+            {"username": "alice_pwd", "password": "StrongPassword123"},
+        )
+        self.assertEqual(st_off, 403)
+
+        # 2. Admin enables allow_password_login independently (without turning on open registration)
+        st_on, set_res, _ = self._req(
+            "PATCH",
+            "/api/admin/settings",
+            {"allow_password_login": True},
+            headers=adm_hdr,
+        )
+        self.assertEqual(st_on, 200, set_res)
+        self.assertTrue(set_res["allow_password_login"])
+        self.assertFalse(set_res["allow_public_registration"])
+
+        # Member has no password yet -> login rejected with 401
+        st_nopwd, _, _ = self._req(
+            "POST",
+            "/api/app/auth/password/login",
+            {"username": "alice_pwd", "password": "StrongPassword123"},
+        )
+        self.assertEqual(st_nopwd, 401)
+
+        # 3. Member sets password (short password rejected with 400; valid >=8 accepted)
+        st_short, _, _ = self._req("PUT", "/api/app/auth/password", {"password": "123"}, headers=mem_hdr)
+        self.assertEqual(st_short, 400)
+        st_set, set_pwd_res, _ = self._req(
+            "PUT",
+            "/api/app/auth/password",
+            {"password": "StrongPassword123"},
+            headers=mem_hdr,
+        )
+        self.assertEqual(st_set, 200, set_pwd_res)
+        self.assertTrue(set_pwd_res["has_password"])
+
+        # Wrong password -> 401; correct password -> 200 standard v2 bundle
+        st_wrong, _, _ = self._req(
+            "POST",
+            "/api/app/auth/password/login",
+            {"username": "alice_pwd", "password": "WrongPassword999"},
+        )
+        self.assertEqual(st_wrong, 401)
+        st_ok, bundle, _ = self._req(
+            "POST",
+            "/api/app/auth/password/login",
+            {"username": "alice_pwd", "password": "StrongPassword123", "device_name": "Review iPhone"},
+        )
+        self.assertEqual(st_ok, 200, bundle)
+        self.assertTrue(bundle["access_token"].startswith("v2."))
+        self.assertEqual(bundle["user"]["username"], "alice_pwd")
+
+        # 4. Clearing password disables password login for that user
+        st_clr, clr_res, _ = self._req("DELETE", "/api/app/auth/password", headers=mem_hdr)
+        self.assertEqual(st_clr, 200, clr_res)
+        self.assertFalse(clr_res["has_password"])
+        st_after, _, _ = self._req(
+            "POST",
+            "/api/app/auth/password/login",
+            {"username": "alice_pwd", "password": "StrongPassword123"},
+        )
+        self.assertEqual(st_after, 401)
+
     def test_first_user_auto_admin_and_open_registration_toggle(self) -> None:
         # 1. Fresh server allows first user to register without an invite code
         st, auth_st, _ = self._req("GET", "/api/app/auth/status")

@@ -11,6 +11,7 @@ def render_admin_console(
     version: str = "1.2.0",
     has_users: bool = True,
     allow_public_registration: bool = False,
+    allow_password_login: bool = False,
 ) -> str:
     safe_title = html.escape(rp_name or "Poster")
     cfg = (
@@ -20,6 +21,7 @@ def render_admin_console(
                 "version": version,
                 "hasUsers": bool(has_users),
                 "allowPublicRegistration": bool(allow_public_registration),
+                "allowPasswordLogin": bool(allow_password_login),
             },
             ensure_ascii=False,
         )
@@ -394,7 +396,13 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
     </div>
     <div id="apane-login">
       <button class="pill-btn accent auth-submit" id="btn-pk-login" type="button">使用面容 / 触控 ID 登录</button>
+      <div id="admin-pwd-box" style="display:none;margin-top:14px;padding-top:14px;border-top:1px solid var(--hairline, rgba(128,128,128,0.18));">
+        <div class="form-group"><label class="form-label">用户名</label><input class="form-control" id="adm-pwd-user" placeholder="管理员用户名" autocomplete="username"></div>
+        <div class="form-group"><label class="form-label">密码</label><input class="form-control" id="adm-pwd-pass" type="password" placeholder="输入登录密码" autocomplete="current-password"></div>
+        <button class="pill-btn accent auth-submit" id="btn-pwd-login" type="button">使用密码登录</button>
+      </div>
       <div class="auth-link-row">
+        <button class="auth-link" id="btn-toggle-admin-pwd" style="display:none;" type="button">使用用户名密码登录</button>
         <button class="auth-link" id="btn-go-admin-open-reg" style="display:none;" type="button">新用户？创建通行密钥</button>
         <button class="auth-link sec" id="btn-go-admin-invite" type="button">使用邀请码注册</button>
       </div>
@@ -593,10 +601,16 @@ async function api(method, path, body, retry = true) {{
 }}
 
 let adminAutoLoginTried = false;
+let allowPasswordLogin = !!CFG.allowPasswordLogin;
+let showAdminPwdForm = false;
 function syncAuthModalState() {{
   const isBootstrap = !CFG.hasUsers;
   const canDirectReg = isBootstrap || !!CFG.allowPublicRegistration;
   const showInvite = !canDirectReg || showOptionalAdminInvite;
+  const canPwdLogin = !isBootstrap && !!CFG.allowPasswordLogin;
+  $('btn-toggle-admin-pwd').style.display = canPwdLogin ? '' : 'none';
+  $('btn-toggle-admin-pwd').textContent = showAdminPwdForm ? '收起密码登录' : '使用用户名密码登录';
+  $('admin-pwd-box').style.display = (canPwdLogin && showAdminPwdForm) ? '' : 'none';
   $('btn-go-admin-open-reg').style.display = (!isBootstrap && CFG.allowPublicRegistration) ? '' : 'none';
   $('btn-go-admin-invite').textContent = CFG.allowPublicRegistration ? '邀请码 / 恢复码' : '使用邀请码注册';
   $('reg-invite-group').style.display = showInvite ? '' : 'none';
@@ -710,6 +724,40 @@ async function runAdminPasskeyLogin(isAuto) {{
   }}
 }}
 $('btn-pk-login').onclick = () => runAdminPasskeyLogin(false);
+$('btn-toggle-admin-pwd').onclick = () => {{
+  showAdminPwdForm = !showAdminPwdForm;
+  syncAuthModalState();
+  setAuthErr('');
+  if (showAdminPwdForm) $('adm-pwd-user').focus();
+}};
+$('btn-pwd-login').onclick = async () => {{
+  const username = $('adm-pwd-user').value.trim();
+  const password = $('adm-pwd-pass').value;
+  if (!username || !password) return setAuthErr('请输入用户名和密码');
+  $('btn-pwd-login').disabled = true; setAuthErr('');
+  try {{
+    const bundle = await api('POST', '/api/app/auth/password/login', {{
+      username,
+      password,
+      device_name: 'Web 管理后台',
+      set_cookie: true,
+    }}, false);
+    if (bundle.user && bundle.user.role !== 'admin') throw new Error('仅管理员账号可进入后台');
+    accessToken = bundle.access_token || '';
+    refreshToken = bundle.refresh_token || '';
+    currentSessionId = bundle.session_id || (bundle.user && bundle.user.session_id) || '';
+    sessionStorage.setItem('poster_admin_at', accessToken);
+    sessionStorage.setItem('poster_admin_rt', refreshToken);
+    currentUser = bundle.user;
+    $('adm-pwd-pass').value = '';
+    enterConsole();
+    showToast('已通过密码登录', {{type: 'success'}});
+  }} catch (e) {{
+    setAuthErr(e.message || '登录失败');
+  }} finally {{
+    $('btn-pwd-login').disabled = false;
+  }}
+}};
 
 $('btn-pk-reg').onclick = async () => {{
   if (!window.PublicKeyCredential) return setAuthErr('当前浏览器不支持通行密钥');
@@ -832,10 +880,34 @@ async function togglePublicRegistration(enabled) {{
   }}
 }}
 
+function syncPasswordLoginSwitches(val) {{
+  allowPasswordLogin = !!val;
+  CFG.allowPasswordLogin = allowPasswordLogin;
+  const swP = $('sw-pwd-login-ov');
+  if (swP) swP.checked = allowPasswordLogin;
+  const tagP = $('tag-pwd-login-ov');
+  if (tagP) {{
+    tagP.className = 'tag ' + (allowPasswordLogin ? 'success' : 'neutral');
+    tagP.textContent = allowPasswordLogin ? '已开启' : '已关闭';
+  }}
+}}
+
+async function togglePasswordLogin(enabled) {{
+  try {{
+    const res = await api('PATCH', '/api/admin/settings', {{ allow_password_login: !!enabled }});
+    syncPasswordLoginSwitches(!!res.allow_password_login);
+    showToast(allowPasswordLogin ? '已开启用户名密码登录' : '已关闭用户名密码登录（仅限通行密钥）', {{type: 'success'}});
+  }} catch (e) {{
+    syncPasswordLoginSwitches(allowPasswordLogin);
+    showToast(e.message, {{type: 'danger'}});
+  }}
+}}
+
 async function loadOverview() {{
   const data = await api('GET', '/api/admin/overview');
   const s = data.stats;
   openRegistration = !!data.allow_public_registration;
+  allowPasswordLogin = !!data.allow_password_login;
   $('ov-stats-top').innerHTML = `
     <div class="card interactive" role="button" tabindex="0" onclick="navTo('p-users','用户与权限')" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();navTo('p-users','用户与权限');}}">
       <div class="val-sub" style="color:var(--accent);">● 活跃用户</div>
@@ -875,9 +947,20 @@ async function loadOverview() {{
         <span class="slider"></span>
       </label>
     </div>
+    <div class="switch-row">
+      <div class="switch-row-title">
+        <span>用户名密码登录</span>
+        <span id="tag-pwd-login-ov" class="tag ${{allowPasswordLogin ? 'success' : 'neutral'}}">${{allowPasswordLogin ? '已开启' : '已关闭'}}</span>
+      </div>
+      <label class="switch" aria-label="用户名密码登录">
+        <input type="checkbox" id="sw-pwd-login-ov" ${{allowPasswordLogin ? 'checked' : ''}} onchange="togglePasswordLogin(this.checked)">
+        <span class="slider"></span>
+      </label>
+    </div>
     <div class="kv-panel"><div class="kv-label">Passkey RP ID</div><div class="kv-value mono">${{escapeHtml(data.rp_id)}}</div></div>
     <div class="kv-panel"><div class="kv-label">AASA App IDs</div><div class="kv-value mono">${{data.apple_app_ids.length ? escapeHtml(data.apple_app_ids.join(', ')) : '未配置'}}</div></div>`;
   syncOpenRegSwitches(openRegistration);
+  syncPasswordLoginSwitches(allowPasswordLogin);
 }}
 
 // --- Users ---
@@ -885,6 +968,7 @@ async function loadUsers() {{
   const [data, st] = await Promise.all([api('GET', '/api/admin/users'), api('GET', '/api/admin/settings')]);
   usersCache = data.items || [];
   syncOpenRegSwitches(!!st.allow_public_registration);
+  syncPasswordLoginSwitches(!!st.allow_password_login);
   renderUsersTable();
 }}
 function setUserFilter(f, btn) {{
@@ -1146,6 +1230,10 @@ async function removeKey(id) {{
   catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
 
+['adm-pwd-user', 'adm-pwd-pass'].forEach(id => {{
+  const el = $(id);
+  if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') $('btn-pwd-login').click(); }});
+}});
 ['reg-invite', 'reg-user', 'reg-name'].forEach(id => {{
   const el = $(id);
   if (el) el.addEventListener('keydown', e => {{ if (e.key === 'Enter') $('btn-pk-reg').click(); }});
@@ -1158,6 +1246,7 @@ if ($('m-inv-note')) $('m-inv-note').addEventListener('keydown', e => {{ if (e.k
 
 AUI.registerCommands([
   {{ group: '权限与注册', title: '切换开放自主注册', subtitle: '允许或禁止免邀请码注册新账号', action: () => togglePublicRegistration(!openRegistration) }},
+  {{ group: '权限与注册', title: '切换用户名密码登录', subtitle: '允许或禁止已设密码的用户使用用户名密码登录', action: () => togglePasswordLogin(!allowPasswordLogin) }},
   {{ group: '快捷操作', title: '生成邀请码', subtitle: '创建一次性成员或管理员邀请码', action: () => openInviteModal() }},
   {{ group: '快捷操作', title: '新建推送密钥', subtitle: '签发新的发件 Push Key', action: () => openKeyModal() }},
   {{ group: '视图', title: '刷新当前页面', subtitle: '重新拉取服务端最新数据', action: () => refreshActivePage() }},
@@ -1175,6 +1264,10 @@ AUI.registerCommands([
     if (typeof st.allow_public_registration === 'boolean') {{
       CFG.allowPublicRegistration = st.allow_public_registration;
       openRegistration = st.allow_public_registration;
+    }}
+    if (typeof st.allow_password_login === 'boolean') {{
+      CFG.allowPasswordLogin = st.allow_password_login;
+      allowPasswordLogin = st.allow_password_login;
     }}
     if (st.authenticated && st.user && st.user.role === 'admin') {{
       currentUser = st.user;
