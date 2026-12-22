@@ -5,7 +5,7 @@
 
 Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 **Poster 开源服务端引擎**（采用 [Apache License 2.0](LICENSE) 协议开源），旨在全面突破传统推送工具的 4KB 字符与纯文本限制，提供 `poster.push.v1` 结构化协议、原生 APNs / SSE / Web Push 实时触达，以及极简 `/p/<key>/...` URL 推送体验。
 
-> 在线官网与完整接入文档：<https://level6me.github.io/poster-docs/>
+> 在线官网与完整接入文档：<https://poster.level6.me>
 
 ## 核心特性
 

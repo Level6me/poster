@@ -34,7 +34,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/Level6me/poster"
-Documentation = "https://level6me.github.io/poster-docs/"
+Documentation = "https://poster.level6.me"
 Repository = "https://github.com/Level6me/poster"
 Issues = "https://github.com/Level6me/poster/issues"
 
