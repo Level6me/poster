@@ -408,13 +408,20 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
 
-    def _respond_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+    def _respond_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: dict[str, str] | None = None,
+        *,
+        cache_control: str = "no-store",
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         use_gz = len(raw) >= 1024 and self._accepts_gzip()
         wire = gzip.compress(raw, compresslevel=5) if use_gz else raw
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -1790,9 +1797,32 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_json(404, {"error": "not_found"})
             return
 
-        if path == "/.well-known/apple-app-site-association":
+        if path in ("/.well-known/apple-app-site-association", "/apple-app-site-association"):
             apps = list(getattr(self.server, "apple_app_ids", []))
-            self._respond_json(200, {"webcredentials": {"apps": apps}})
+            applinks_details = (
+                [
+                    {
+                        "appIDs": apps,
+                        "components": [
+                            {"/": "/m/*"},
+                            {"/": "/message/*"},
+                            {"/": "/card/*"},
+                            {"/": "/channels"},
+                            {"/": "/live"},
+                        ],
+                    }
+                ]
+                if apps
+                else []
+            )
+            self._respond_json(
+                200,
+                {
+                    "webcredentials": {"apps": apps},
+                    "applinks": {"details": applinks_details},
+                },
+                cache_control="public, max-age=300",
+            )
             return
 
         if path == "/auth/passkey":

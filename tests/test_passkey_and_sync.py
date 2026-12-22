@@ -208,13 +208,118 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         return bundle, priv, cred_id
 
     def test_aasa_and_auth_page(self) -> None:
-        st, aasa = self._req("GET", "/.well-known/apple-app-site-association")
-        self.assertEqual(st, 200)
-        self.assertEqual(aasa["webcredentials"]["apps"], ["TEAM123456.me.level6.poster.ios"])
+        for aasa_path in ("/.well-known/apple-app-site-association", "/apple-app-site-association"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("GET", aasa_path, headers={"Host": "poster.example.com", "X-Forwarded-Proto": "https"})
+            resp = conn.getresponse()
+            aasa = json.loads(resp.read().decode("utf-8"))
+            cache_hdr = resp.getheader("Cache-Control")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(cache_hdr, "public, max-age=300")
+            self.assertEqual(aasa["webcredentials"]["apps"], ["TEAM123456.me.level6.poster.ios"])
+            self.assertEqual(aasa["applinks"]["details"][0]["appIDs"], ["TEAM123456.me.level6.poster.ios"])
+            paths = [c["/"] for c in aasa["applinks"]["details"][0]["components"]]
+            self.assertIn("/m/*", paths)
+            self.assertIn("/card/*", paths)
 
         st_html, page = self._req("GET", "/auth/passkey?mode=login&state=xyz")
         self.assertEqual(st_html, 200)
         self.assertIn("navigator.credentials", page["_raw"])
+
+    def test_native_ios_passkey_direct_bundle_and_bind_ticket(self) -> None:
+        # Native iOS ASAuthorization flow: no Cookie, no Origin, no PKCE -> direct PosterAuthBundle
+        st_opt, opt = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"username": "nativeadmin", "display_name": "Native Admin", "flow": "signup"},
+        )
+        self.assertEqual(st_opt, 200, opt)
+        priv1, cose_key1 = _make_es256_keypair()
+        cid1 = secrets.token_bytes(32)
+        cred1 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt["publicKey"]["challenge"],
+            cred_id=cid1,
+            cose_key=cose_key1,
+        )
+        st_ver, bundle1 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {
+                "challenge_id": opt["challenge_id"],
+                "credential": cred1,
+                "name": "iPhone 原生通行密钥",
+                "device_name": "iPhone 16 Pro",
+                "device_id": "ios-native-1",
+            },
+        )
+        self.assertEqual(st_ver, 200, bundle1)
+        self.assertTrue(bundle1["access_token"].startswith("v2."))
+        self.assertTrue(bundle1["refresh_token"].startswith("prt_"))
+        self.assertEqual(bundle1["user"]["username"], "nativeadmin")
+        self.assertTrue(bundle1.get("push_key"))
+
+        # Native bind additional passkey via bind_ticket (without browser session cookie)
+        hdr = {"Authorization": f"Bearer {bundle1['access_token']}"}
+        st_tk, tk = self._req("POST", "/api/app/auth/passkey/bind-ticket", {}, headers=hdr)
+        self.assertEqual(st_tk, 200, tk)
+        st_opt2, opt2 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/options",
+            {"bind_ticket": tk["ticket"], "flow": "add"},
+        )
+        self.assertEqual(st_opt2, 200, opt2)
+        self.assertEqual(opt2["publicKey"]["user"]["name"], "nativeadmin")
+        priv2, cose_key2 = _make_es256_keypair()
+        cid2 = secrets.token_bytes(32)
+        cred2 = _build_registration_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=opt2["publicKey"]["challenge"],
+            cred_id=cid2,
+            cose_key=cose_key2,
+        )
+        st_ver2, bundle2 = self._req(
+            "POST",
+            "/api/app/auth/passkey/register/verify",
+            {
+                "challenge_id": opt2["challenge_id"],
+                "credential": cred2,
+                "name": "iPad 原生通行密钥",
+                "device_name": "iPad Pro",
+                "device_id": "ios-native-2",
+            },
+        )
+        self.assertEqual(st_ver2, 200, bundle2)
+        self.assertEqual(bundle2["user"]["username"], "nativeadmin")
+
+        # Native login using second passkey returns direct PosterAuthBundle
+        st_lo, lopt = self._req("POST", "/api/app/auth/passkey/login/options", {})
+        self.assertEqual(st_lo, 200, lopt)
+        assertion = _build_assertion_credential(
+            rp_id="poster.example.com",
+            origin="https://poster.example.com",
+            challenge=lopt["publicKey"]["challenge"],
+            cred_id=cid2,
+            priv_key=priv2,
+            sign_count=0,
+        )
+        st_lv, login_bundle = self._req(
+            "POST",
+            "/api/app/auth/passkey/login/verify",
+            {
+                "challenge_id": lopt["challenge_id"],
+                "credential": assertion,
+                "device_name": "iPad Pro",
+                "device_id": "ios-native-2",
+            },
+        )
+        self.assertEqual(st_lv, 200, login_bundle)
+        self.assertTrue(login_bundle["access_token"].startswith("v2."))
+        self.assertEqual(login_bundle["user"]["username"], "nativeadmin")
+        _ = (priv1, cid1)
 
     def test_passkey_full_lifecycle_sessions_and_replay_protection(self) -> None:
         bundle, priv, cred_id = self._register_admin_with_passkey("alice")
