@@ -308,6 +308,12 @@ export class RelayStatsDO {
         cnt INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (day_key, reason)
       );
+      CREATE TABLE IF NOT EXISTS country_stats (
+        day_key TEXT NOT NULL,
+        country TEXT NOT NULL,
+        cnt INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (day_key, country)
+      );
       CREATE TABLE IF NOT EXISTS window_events (
         ts_ms INTEGER NOT NULL,
         ok INTEGER NOT NULL,
@@ -316,6 +322,19 @@ export class RelayStatsDO {
       );
       CREATE INDEX IF NOT EXISTS idx_window_events_ts ON window_events(ts_ms);
     `);
+    // Idempotent column migrations on daily_stats (zero extra row writes per push)
+    const existingCols = new Set(
+      this.sql.exec("PRAGMA table_info(daily_stats)").toArray().map((r) => String(r.name))
+    );
+    for (const [col, ddl] of [
+      ["max_latency_ms", "INTEGER NOT NULL DEFAULT 0"],
+      ["prod_cnt", "INTEGER NOT NULL DEFAULT 0"],
+      ["sandbox_cnt", "INTEGER NOT NULL DEFAULT 0"],
+    ]) {
+      if (!existingCols.has(col)) {
+        this.sql.exec(`ALTER TABLE daily_stats ADD COLUMN ${col} ${ddl}`);
+      }
+    }
   }
 
   async fetch(request) {
@@ -345,10 +364,14 @@ export class RelayStatsDO {
     const latMs = Math.max(0, Math.min(60000, Math.round(Number(ev.latency_ms) || 0)));
     const latCnt = latMs > 0 ? 1 : 0;
     const reason = String(ev.reason || "").trim().slice(0, 64);
+    const isSandbox = String(ev.apns_env || "production").toLowerCase() === "sandbox";
+    const prodInc = isSandbox ? 0 : 1;
+    const sandboxInc = isSandbox ? 1 : 0;
+    const country = String(ev.country || "").trim().toUpperCase().slice(0, 8);
 
     this.sql.exec(
-      `INSERT INTO daily_stats(day_key, total, ok, failed, rate_limited, gone, alert_cnt, liveactivity_cnt, background_cnt, latency_sum_ms, latency_cnt)
-       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO daily_stats(day_key, total, ok, failed, rate_limited, gone, alert_cnt, liveactivity_cnt, background_cnt, latency_sum_ms, latency_cnt, max_latency_ms, prod_cnt, sandbox_cnt)
+       VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(day_key) DO UPDATE SET
          total = total + 1,
          ok = ok + excluded.ok,
@@ -359,8 +382,11 @@ export class RelayStatsDO {
          liveactivity_cnt = liveactivity_cnt + excluded.liveactivity_cnt,
          background_cnt = background_cnt + excluded.background_cnt,
          latency_sum_ms = latency_sum_ms + excluded.latency_sum_ms,
-         latency_cnt = latency_cnt + excluded.latency_cnt`,
-      dayKey, ok, failed, rateLimited, gone, alertInc, liveInc, bgInc, latMs, latCnt
+         latency_cnt = latency_cnt + excluded.latency_cnt,
+         max_latency_ms = MAX(max_latency_ms, excluded.max_latency_ms),
+         prod_cnt = prod_cnt + excluded.prod_cnt,
+         sandbox_cnt = sandbox_cnt + excluded.sandbox_cnt`,
+      dayKey, ok, failed, rateLimited, gone, alertInc, liveInc, bgInc, latMs, latCnt, latMs, prodInc, sandboxInc
     );
 
     this.sql.exec(
@@ -395,6 +421,13 @@ export class RelayStatsDO {
         dayKey, reason
       );
     }
+    if (country) {
+      this.sql.exec(
+        `INSERT INTO country_stats(day_key, country, cnt) VALUES (?, ?, 1)
+         ON CONFLICT(day_key, country) DO UPDATE SET cnt = cnt + 1`,
+        dayKey, country
+      );
+    }
 
     this.sql.exec(
       "INSERT INTO window_events(ts_ms, ok, rate_limited, reason) VALUES (?, ?, ?, ?)",
@@ -411,6 +444,7 @@ export class RelayStatsDO {
       this.sql.exec("DELETE FROM hourly_stats WHERE hour_key < ?", cutoffHour);
       this.sql.exec("DELETE FROM daily_uniques WHERE day_key < ?", cutoffUniqueDay);
       this.sql.exec("DELETE FROM error_reasons WHERE day_key < ?", cutoffDay);
+      this.sql.exec("DELETE FROM country_stats WHERE day_key < ?", cutoffDay);
     }
   }
 
@@ -434,7 +468,9 @@ export class RelayStatsDO {
           day_key: dayKey,
           total: 0, ok: 0, failed: 0, rate_limited: 0, gone: 0,
           alert_cnt: 0, liveactivity_cnt: 0, background_cnt: 0,
-          avg_latency_ms: 0, unique_devices: Number(devCnt), unique_nodes: Number(ipCnt),
+          prod_cnt: 0, sandbox_cnt: 0,
+          avg_latency_ms: 0, max_latency_ms: 0,
+          unique_devices: Number(devCnt), unique_nodes: Number(ipCnt),
         };
       }
       return {
@@ -447,7 +483,10 @@ export class RelayStatsDO {
         alert_cnt: Number(row.alert_cnt || 0),
         liveactivity_cnt: Number(row.liveactivity_cnt || 0),
         background_cnt: Number(row.background_cnt || 0),
+        prod_cnt: Number(row.prod_cnt || 0),
+        sandbox_cnt: Number(row.sandbox_cnt || 0),
         avg_latency_ms: row.latency_cnt ? Math.round(Number(row.latency_sum_ms) / Number(row.latency_cnt)) : 0,
+        max_latency_ms: Number(row.max_latency_ms || 0),
         unique_devices: Number(devCnt),
         unique_nodes: Number(ipCnt),
       };
@@ -486,11 +525,16 @@ export class RelayStatsDO {
       if (i === 0 || d.total > 0) recentDays.push(d);
     }
 
-    // Top error reasons today
+    // Top error reasons & source countries today
     const topErrors = this.sql.exec(
       "SELECT reason, cnt FROM error_reasons WHERE day_key = ? ORDER BY cnt DESC LIMIT 6",
       today.dayKey
     ).toArray().map((r) => ({ reason: String(r.reason), count: Number(r.cnt) }));
+
+    const topCountries = this.sql.exec(
+      "SELECT country, cnt FROM country_stats WHERE day_key = ? ORDER BY cnt DESC LIMIT 8",
+      today.dayKey
+    ).toArray().map((r) => ({ country: String(r.country), count: Number(r.cnt) }));
 
     // Last 15 minutes window for anomaly alerts
     const wStart = nowMs - 15 * 60 * 1000;
@@ -518,6 +562,7 @@ export class RelayStatsDO {
       last_24h: last24h,
       recent_days: recentDays,
       top_errors_today: topErrors,
+      top_countries_today: topCountries,
       last_15m: {
         total: Number(wRow.total || 0),
         ok: Number(wRow.ok || 0),
@@ -590,14 +635,43 @@ async function sendToPoster(env, method, path, body) {
   return { ok: resp.ok, status: resp.status, body: text };
 }
 
+const COUNTRY_LABELS = {
+  CN: "中国", HK: "中国香港", TW: "中国台湾", MO: "中国澳门",
+  JP: "日本", KR: "韩国", SG: "新加坡", US: "美国",
+  GB: "英国", DE: "德国", FR: "法国", CA: "加拿大",
+  AU: "澳大利亚", NL: "荷兰", IN: "印度", RU: "俄罗斯",
+};
+
+function formatCountryLabel(code) {
+  const c = String(code || "").toUpperCase();
+  const zh = COUNTRY_LABELS[c];
+  return zh ? `${c} ${zh}` : (c || "未知");
+}
+
+const FREE_TIER_DAILY_ESTIMATE = 20000;
+
 async function pushLiveMonitorCard(env, summary) {
   const t = summary.today;
   const y = summary.yesterday;
   const configured = isConfigured(env);
-  const successRate = pctText(t.ok, t.total);
+  const successRateNum = t.total > 0 ? Number(((t.ok / t.total) * 100).toFixed(1)) : 100.0;
+  const successRate = `${successRateNum.toFixed(1)}%`;
+  const quotaPct = Math.min(100, Number(((t.total / FREE_TIER_DAILY_ESTIMATE) * 100).toFixed(2)));
   const statusBadge = !configured ? "待填 Apple .p8" : (t.failed > 0 && t.ok === 0 ? "投递异常" : "运行正常");
 
+  const statusPoints24h = summary.last_24h.map((h) => {
+    if (h.total === 0) return "empty";
+    const failRatio = h.failed / h.total;
+    if (failRatio === 0) return "ok";
+    if (failRatio < 0.2) return "warn";
+    return "down";
+  });
+  const sum24Total = summary.last_24h.reduce((acc, h) => acc + h.total, 0);
+  const sum24Ok = summary.last_24h.reduce((acc, h) => acc + h.ok, 0);
+  const uptime24h = pctText(sum24Ok, sum24Total);
+
   const blocks = [
+    // 列表态展示前 4 项（2×2），详情页展开全部 8 项核心指标
     {
       id: "kpi",
       type: "stat_grid",
@@ -608,7 +682,9 @@ async function pushLiveMonitorCard(env, summary) {
         { label: "活跃设备", value: String(t.unique_devices), tone: "neutral" },
         { label: "活跃节点", value: String(t.unique_nodes), tone: "neutral" },
         { label: "平均延迟", value: `${t.avg_latency_ms} ms`, tone: t.avg_latency_ms > 500 ? "warning" : "success" },
-        { label: "累计总推送", value: String(summary.all_time.total), tone: "neutral" },
+        { label: "峰值延迟", value: `${t.max_latency_ms || 0} ms`, tone: (t.max_latency_ms || 0) > 1500 ? "warning" : "neutral" },
+        { label: "免费额度占用", value: `${quotaPct}%`, sub: `${t.total}/${FREE_TIER_DAILY_ESTIMATE}`, tone: quotaPct >= 80 ? "danger" : (quotaPct >= 50 ? "warning" : "success") },
+        { label: "累计总推送", value: String(summary.all_time.total), sub: `累计成功 ${summary.all_time.ok}`, tone: "neutral" },
       ],
     },
     {
@@ -624,15 +700,56 @@ async function pushLiveMonitorCard(env, summary) {
         { name: "失败", values: summary.last_24h.map((x) => x.failed), tone: "danger" },
       ],
     },
+    // 以下全部为详情页完整运维大屏（display: "detail"）
+    {
+      id: "health_24h",
+      type: "status_strip",
+      display: "detail",
+      title: "近 24 小时通道健康",
+      uptime: uptime24h,
+      latency: `${t.avg_latency_ms} ms`,
+      tone: t.failed === 0 ? "success" : "warning",
+      start_label: summary.last_24h[0]?.label || "24h前",
+      end_label: "现在",
+      points: statusPoints24h,
+    },
+    {
+      id: "quota_rings",
+      type: "rings",
+      display: "detail",
+      style: "concentric",
+      header: "服务质量与额度水位",
+      rings: [
+        { label: "投递成功率", value: successRateNum, max: 100, tone: t.failed === 0 ? "success" : "warning" },
+        { label: "日免费额度", value: quotaPct, max: 100, tone: quotaPct >= 80 ? "danger" : "info" },
+      ],
+      stats: [
+        { label: "今日成功", value: String(t.ok), tone: "success" },
+        { label: "今日失败", value: String(t.failed), tone: t.failed > 0 ? "danger" : "neutral" },
+        { label: "触发限流", value: String(t.rate_limited), tone: t.rate_limited > 0 ? "warning" : "neutral" },
+        { label: "失效清理", value: String(t.gone), tone: "neutral" },
+      ],
+    },
   ];
 
   const typeTotal = t.alert_cnt + t.liveactivity_cnt + t.background_cnt;
+  const envTotal = (t.prod_cnt || 0) + (t.sandbox_cnt || 0);
+  if (typeTotal > 0 || envTotal > 0) {
+    blocks.push({
+      id: "sec_mix",
+      type: "section",
+      display: "detail",
+      title: "推送类型与环境分布",
+      icon: "chart.pie.fill",
+      tone: "info",
+    });
+  }
   if (typeTotal > 0) {
     blocks.push({
       id: "type_mix",
       type: "bar_stack",
       display: "detail",
-      title: "今日推送类型分布",
+      title: "推送类型占比",
       show_legend: true,
       segments: [
         { label: "普通通知", value: t.alert_cnt, tone: "info" },
@@ -641,8 +758,75 @@ async function pushLiveMonitorCard(env, summary) {
       ].filter((s) => s.value > 0),
     });
   }
+  if (envTotal > 0) {
+    blocks.push({
+      id: "env_mix",
+      type: "bar_stack",
+      display: "detail",
+      title: "APNs 环境占比",
+      show_legend: true,
+      segments: [
+        { label: "Production", value: t.prod_cnt || 0, tone: "success" },
+        { label: "Sandbox", value: t.sandbox_cnt || 0, tone: "warning" },
+      ].filter((s) => s.value > 0),
+    });
+  }
+
+  const countries = summary.top_countries_today || [];
+  if (countries.length > 0) {
+    const maxCountry = Math.max(1, countries[0].count);
+    blocks.push({
+      id: "country_rank",
+      type: "rank_bars",
+      display: "detail",
+      title: "今日来源地区分布",
+      items: countries.map((c) => ({
+        label: formatCountryLabel(c.country),
+        value: c.count,
+        max: maxCountry,
+        display: `${c.count} 次`,
+        tone: "info",
+      })),
+    });
+  }
+
+  const errors = summary.top_errors_today || [];
+  if (errors.length > 0) {
+    const maxErr = Math.max(1, errors[0].count);
+    blocks.push({
+      id: "error_rank",
+      type: "rank_bars",
+      display: "detail",
+      title: "今日错误原因排行",
+      items: errors.map((e) => ({
+        label: e.reason,
+        value: e.count,
+        max: maxErr,
+        display: `${e.count} 次`,
+        tone: e.reason.includes("RateLimit") ? "warning" : "danger",
+      })),
+    });
+  } else {
+    blocks.push({
+      id: "error_ok",
+      type: "callout",
+      display: "detail",
+      title: "投递健康诊断",
+      text: "今日暂未记录到投递失败或限流异常。",
+      tone: "success",
+      icon: "checkmark.shield.fill",
+    });
+  }
 
   if (summary.recent_days.length > 0) {
+    blocks.push({
+      id: "sec_history",
+      type: "section",
+      display: "detail",
+      title: "近 7 日运行台账",
+      icon: "calendar",
+      tone: "neutral",
+    });
     blocks.push({
       id: "recent_days",
       type: "table",
@@ -654,6 +838,7 @@ async function pushLiveMonitorCard(env, summary) {
         { label: "成功", align: "right" },
         { label: "失败", align: "right" },
         { label: "设备", align: "right" },
+        { label: "均延", align: "right" },
       ],
       rows: summary.recent_days.map((d) => [
         d.day_key.slice(5),
@@ -661,9 +846,29 @@ async function pushLiveMonitorCard(env, summary) {
         String(d.ok),
         String(d.failed),
         String(d.unique_devices),
+        `${d.avg_latency_ms}ms`,
       ]),
     });
   }
+
+  const maxPerTok = parsePositiveInt(env.MAX_PER_TOKEN_PER_MIN, 60);
+  const maxPerIp = parsePositiveInt(env.MAX_PER_IP_PER_MIN, 240);
+  const strictZk = ["1", "true", "yes", "on"].includes(
+    String(env.STRICT_ZERO_KNOWLEDGE || "").trim().toLowerCase()
+  );
+  blocks.push({
+    id: "runtime_info",
+    type: "callout",
+    display: "detail",
+    title: "中继节点配置",
+    text: [
+      `网关：apns-relay.example.com`,
+      `凭据：${configured ? `已激活 (${String(env.APNS_BUNDLE_ID || "").trim()})` : "待写入 Apple .p8 Secrets"}`,
+      `限流：单设备 ${maxPerTok}/min · 单节点 ${maxPerIp}/min · 严格脱敏 ${strictZk ? "开启" : "关闭"}`,
+    ].join("\n"),
+    tone: configured ? "info" : "warning",
+    icon: "server.rack",
+  });
 
   const payload = {
     title: "APNs 中继实时监控",
@@ -692,13 +897,19 @@ async function pushDailyDigest(env, summary) {
   const errLines = summary.top_errors_today.length
     ? summary.top_errors_today.map((e) => `- \`${e.reason}\`：${e.count} 次`).join("\n")
     : "- 今日无投递错误";
+  const geoLines = (summary.top_countries_today || []).length
+    ? summary.top_countries_today.map((c) => `${formatCountryLabel(c.country)} ${c.count}`).join(" · ")
+    : "暂无";
+  const quotaPct = Math.min(100, Number(((t.total / FREE_TIER_DAILY_ESTIMATE) * 100).toFixed(2)));
 
   const body = [
     `### ${t.day_key} APNs 中继运行汇总`,
     `- **今日推送**：${t.total} 次（环比昨日 ${deltaText(t.total, y.total)}，累计 ${summary.all_time.total} 次）`,
-    `- **投递质量**：成功 ${t.ok} / 失败 ${t.failed}（成功率 ${successRate}），平均延迟 ${t.avg_latency_ms} ms`,
+    `- **投递质量**：成功 ${t.ok} / 失败 ${t.failed}（成功率 ${successRate}），均延 ${t.avg_latency_ms} ms / 峰值 ${t.max_latency_ms || 0} ms`,
+    `- **免费额度**：今日估算占用 ${quotaPct}%（${t.total}/${FREE_TIER_DAILY_ESTIMATE}）`,
     `- **生态活跃**：活跃设备 ${t.unique_devices} 台，活跃自建节点 ${t.unique_nodes} 个`,
-    `- **类型明细**：普通通知 ${t.alert_cnt} · 灵动岛 ${t.liveactivity_cnt} · 静默角标 ${t.background_cnt}`,
+    `- **类型与环境**：普通通知 ${t.alert_cnt} · 灵动岛 ${t.liveactivity_cnt} · 静默角标 ${t.background_cnt}（Prod ${t.prod_cnt || 0} / Sandbox ${t.sandbox_cnt || 0}）`,
+    `- **来源地区**：${geoLines}`,
     `- **限流与清理**：触发限流 ${t.rate_limited} 次，失效 Token（410/Gone）${t.gone} 次`,
     "",
     "### 错误分布",
@@ -789,12 +1000,13 @@ async function checkAndPushAlerts(env, summary) {
 async function handlePush(request, env, ctx) {
   const startMs = Date.now();
   const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
+  const country = String(request.cf?.country || "").trim().toUpperCase();
   const ipHash = await shortSha256Hex(clientIp);
 
   if (!isConfigured(env)) {
     recordTelemetryAsync(env, ctx, {
       ok: false, rate_limited: false, gone: false, push_type: "alert",
-      reason: "APNsRelayNotConfigured", latency_ms: Date.now() - startMs, ip_hash: ipHash,
+      reason: "APNsRelayNotConfigured", latency_ms: Date.now() - startMs, ip_hash: ipHash, country,
     });
     return jsonResponse(
       {
@@ -954,8 +1166,8 @@ async function handlePush(request, env, ctx) {
     const elapsed = Date.now() - startMs;
     if (status === 200) {
       recordTelemetryAsync(env, ctx, {
-        ok: true, rate_limited: false, gone: false, push_type: pushType,
-        reason: "", latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash,
+        ok: true, rate_limited: false, gone: false, push_type: pushType, apns_env: apnsEnv,
+        reason: "", latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash, country,
       });
       return jsonResponse({ ok: true, status: 200, gone: false, reason: "", apns_id: apnsId, error: "" });
     }
@@ -970,8 +1182,8 @@ async function handlePush(request, env, ctx) {
 
     const gone = status === 410 || (status === 400 && APNS_GONE_REASONS.has(reason));
     recordTelemetryAsync(env, ctx, {
-      ok: false, rate_limited: status === 429, gone, push_type: pushType,
-      reason: reason || `HTTP_${status}`, latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash,
+      ok: false, rate_limited: status === 429, gone, push_type: pushType, apns_env: apnsEnv,
+      reason: reason || `HTTP_${status}`, latency_ms: elapsed, device_hash: deviceHash, ip_hash: ipHash, country,
     });
     return jsonResponse(
       { ok: false, status, gone, reason, apns_id: apnsId, error: `APNs HTTP ${status}: ${reason || respText || "APNs error"}` },
