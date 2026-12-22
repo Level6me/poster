@@ -211,7 +211,7 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
               <th>用户</th>
               <th>角色</th>
               <th>状态</th>
-              <th class="col-right">密钥 / 会话 / 设备</th>
+              <th class="col-right">密钥 / 通行证 / 会话 / 设备</th>
               <th>最近活跃</th>
               <th class="col-right">操作</th>
             </tr>
@@ -327,7 +327,7 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
     <div id="key-new-banner"></div>
     <div class="card card-flush">
       <div class="table-toolbar">
-        <div class="table-toolbar-summary" id="keys-summary">推送密钥</div>
+        <div class="table-toolbar-summary" id="keys-summary">我的推送密钥</div>
         <button class="pill-btn accent" onclick="openKeyModal()">
           <svg class="aui-icon sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           <span class="pill-text">新建密钥</span>
@@ -339,7 +339,6 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
             <tr>
               <th>名称</th>
               <th>密钥</th>
-              <th>归属用户</th>
               <th>频道范围</th>
               <th>最近使用</th>
               <th class="col-right">操作</th>
@@ -466,10 +465,6 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
       <div class="form-group">
         <label class="form-label">限定频道</label>
         <input class="form-control mono" id="m-key-scope" placeholder="留空表示全部频道">
-      </div>
-      <div class="form-group">
-        <label class="form-label">归属用户</label>
-        <select class="form-control" id="m-key-uid"></select>
       </div>
     </div>
     <div class="modal-footer">
@@ -916,7 +911,7 @@ function renderUsersTable() {{
       </td>
       <td><span class="tag ${{u.role==='admin'?'accent':'neutral'}}">${{u.role==='admin'?'管理员':'成员'}}</span></td>
       <td><span class="tag ${{u.status==='active'?'success':'danger'}}">${{u.status==='active'?'● 正常':'已停用'}}</span></td>
-      <td class="col-right mono tabular">${{u.passkey_count}} / ${{u.active_session_count}} / ${{u.device_count}}</td>
+      <td class="col-right mono tabular">${{u.key_count}} / ${{u.passkey_count}} / ${{u.active_session_count}} / ${{u.device_count}}</td>
       <td>${{timeCell(u.last_active_at)}}</td>
       <td class="col-right">
         <div class="cell-actions" style="justify-content:flex-end;">
@@ -1108,11 +1103,9 @@ async function revokeInv(encId) {{
 
 // --- Push Keys ---
 async function loadKeys() {{
-  const [kData, uData] = await Promise.all([api('GET', '/api/admin/keys'), api('GET', '/api/admin/users')]);
-  usersCache = uData.items || [];
+  const kData = await api('GET', '/api/admin/keys');
   const items = kData.items || [];
-  const uMap = Object.fromEntries(usersCache.map(u => [u.id, '@' + u.username]));
-  $('keys-summary').textContent = `${{items.length}} 把推送密钥`;
+  $('keys-summary').textContent = `我的推送密钥 · ${{items.length}} 把`;
   $('keys-table-wrap').style.display = items.length ? '' : 'none';
   $('keys-empty').style.display = items.length ? 'none' : 'flex';
   $('keys-tbody').innerHTML = items.map(k => {{
@@ -1121,7 +1114,6 @@ async function loadKeys() {{
     return `<tr>
       <td style="font-weight:600;">${{escapeHtml(k.name)}}</td>
       <td><span class="copy-chip mono" data-aui-copy="${{escapeHtml(tok)}}">${{escapeHtml(mask)}}</span></td>
-      <td class="mono">${{escapeHtml(uMap[k.user_id] || '—')}}</td>
       <td class="mono">${{escapeHtml(k.channel_scope || '全部频道')}}</td>
       <td>${{timeCell(k.last_used_at)}}</td>
       <td class="col-right"><button class="action-btn danger" onclick="removeKey(${{k.id}})">删除</button></td>
@@ -1129,12 +1121,8 @@ async function loadKeys() {{
   }}).join('');
 }}
 async function openKeyModal() {{
-  if (!usersCache.length) {{
-    try {{ usersCache = (await api('GET', '/api/admin/users')).items || []; }} catch (_) {{}}
-  }}
   $('m-key-name').value = '';
   $('m-key-scope').value = '';
-  $('m-key-uid').innerHTML = '<option value="0">未绑定用户</option>' + usersCache.map(u => `<option value="${{u.id}}">${{escapeHtml(u.display_name)}} (@${{escapeHtml(u.username)}})</option>`).join('');
   openModal('modal-key');
 }}
 async function submitCreateKey() {{
@@ -1142,7 +1130,6 @@ async function submitCreateKey() {{
     const res = await api('POST', '/api/admin/keys', {{
       name: $('m-key-name').value.trim() || '新密钥',
       channel_scope: $('m-key-scope').value.trim(),
-      user_id: parseInt($('m-key-uid').value, 10) || 0,
     }});
     closeModal('modal-key');
     await loadKeys();
