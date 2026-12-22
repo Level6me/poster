@@ -32,12 +32,15 @@ const APNS_GONE_REASONS = new Set([
   "TopicDisallowed",
 ]);
 
-// Poster channel taxonomy (一级频道: APNS统计 [apns]，二级子频道通过 ASCII slug + 中文 channel_name 挂载，异常告警用 thread 做三级细分)
-const CHANNEL_LIVE_MONITOR = "APNS统计/live";
+// Poster channel taxonomy (一级频道: APNS统计 [apns-stats] 📡，二级子频道使用 ASCII slug + 中文 channel_name，异常告警用 thread 做三级细分)
+const PARENT_CHANNEL_NAME = "APNS统计";
+const PARENT_CHANNEL_ICON = "📡";
+const PARENT_CHANNEL_COLOR = "info";
+const CHANNEL_LIVE_MONITOR = "apns-stats/live";
 const CHANNEL_LIVE_MONITOR_NAME = "实时监控";
-const CHANNEL_DAILY_DIGEST = "APNS统计/daily";
+const CHANNEL_DAILY_DIGEST = "apns-stats/daily";
 const CHANNEL_DAILY_DIGEST_NAME = "每日日报";
-const CHANNEL_ALERTS = "APNS统计/alerts";
+const CHANNEL_ALERTS = "apns-stats/alerts";
 const CHANNEL_ALERTS_NAME = "异常告警";
 const THREAD_ALERT_RATELIMIT = "限流保护";
 const THREAD_ALERT_DELIVERY = "投递异常";
@@ -667,6 +670,9 @@ async function pushLiveMonitorCard(env, summary) {
     channel: CHANNEL_LIVE_MONITOR,
     channel_name: CHANNEL_LIVE_MONITOR_NAME,
     channel_icon: "📊",
+    parent_channel_name: PARENT_CHANNEL_NAME,
+    parent_channel_icon: PARENT_CHANNEL_ICON,
+    parent_channel_color: PARENT_CHANNEL_COLOR,
     card_mode: "monitor",
     card_state: "live",
     notify: false,
@@ -704,6 +710,9 @@ async function pushDailyDigest(env, summary) {
     channel: CHANNEL_DAILY_DIGEST,
     channel_name: CHANNEL_DAILY_DIGEST_NAME,
     channel_icon: "📅",
+    parent_channel_name: PARENT_CHANNEL_NAME,
+    parent_channel_icon: PARENT_CHANNEL_ICON,
+    parent_channel_color: PARENT_CHANNEL_COLOR,
     level: "active",
     tags: ["apns-relay", "daily-digest"],
     blocks: [
@@ -735,6 +744,9 @@ async function checkAndPushAlerts(env, summary) {
         channel: CHANNEL_ALERTS,
         channel_name: CHANNEL_ALERTS_NAME,
         channel_icon: "🚨",
+        parent_channel_name: PARENT_CHANNEL_NAME,
+        parent_channel_icon: PARENT_CHANNEL_ICON,
+        parent_channel_color: PARENT_CHANNEL_COLOR,
         thread: THREAD_ALERT_RATELIMIT,
         level: "timeSensitive",
         tags: ["apns-relay", "rate-limit"],
@@ -756,6 +768,9 @@ async function checkAndPushAlerts(env, summary) {
         channel: CHANNEL_ALERTS,
         channel_name: CHANNEL_ALERTS_NAME,
         channel_icon: "🚨",
+        parent_channel_name: PARENT_CHANNEL_NAME,
+        parent_channel_icon: PARENT_CHANNEL_ICON,
+        parent_channel_color: PARENT_CHANNEL_COLOR,
         thread: THREAD_ALERT_DELIVERY,
         level: "timeSensitive",
         tags: ["apns-relay", "delivery-error"],
