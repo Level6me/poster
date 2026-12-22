@@ -388,6 +388,23 @@ export class RelayStatsDO {
       const { device_hash, push_type } = await request.json();
       return jsonResponse(this._checkAndConsumeDeviceQuota(String(device_hash || ""), String(push_type || "alert")));
     }
+    if (request.method === "POST" && url.pathname === "/entitlement/set") {
+      const { device_hash, tier, expires_at_ms } = await request.json();
+      const dh = String(device_hash || "").slice(0, 16);
+      const cleanTier = tier === "pro" ? "pro" : "free";
+      const exp = Math.max(0, Math.trunc(Number(expires_at_ms) || 0));
+      if (!dh) return jsonResponse({ ok: false, error: "missing_device_hash" }, 400);
+      this.sql.exec(
+        `INSERT INTO device_entitlements(device_hash, tier, expires_at_ms, updated_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(device_hash) DO UPDATE SET
+           tier = excluded.tier,
+           expires_at_ms = excluded.expires_at_ms,
+           updated_at_ms = excluded.updated_at_ms`,
+        dh, cleanTier, exp, Date.now()
+      );
+      return jsonResponse({ ok: true, tier: cleanTier, expires_at_ms: exp });
+    }
     if (request.method === "GET" && url.pathname === "/summary") {
       this._flushPending();
       return jsonResponse(this._buildSummary());
@@ -1284,6 +1301,7 @@ async function handlePush(request, env, ctx) {
   const enforceQuota = ["1", "true", "yes", "on"].includes(
     String(env.ENFORCE_DEVICE_QUOTA || "").trim().toLowerCase()
   );
+  let quotaHitLastFree = false;
   if (enforceQuota && pushType !== "background") {
     const stub = getStatsStub(env);
     if (stub) {
@@ -1311,6 +1329,9 @@ async function handlePush(request, env, ctx) {
             429
           );
         }
+        if (qData.tier === "free" && qData.used === qData.limit) {
+          quotaHitLastFree = true;
+        }
       }
     }
   }
@@ -1331,6 +1352,16 @@ async function handlePush(request, env, ctx) {
   );
   if (strictZk) {
     payload = redactPayloadZeroKnowledge(payload, pushType);
+  }
+
+  // 当免费用户触达当日第 20 条上限时，在通知正文末尾温和附注提示（不超 4KB 预算时才追加）
+  if (quotaHitLastFree && pushType === "alert" && payload?.aps?.alert && typeof payload.aps.alert === "object") {
+    const note = "\n（今日 20 条免费推送额度已用完，后续消息仍正常保存在收件箱）";
+    const candidate = structuredClone(payload);
+    candidate.aps.alert.body = String(candidate.aps.alert.body || "") + note;
+    if (new TextEncoder().encode(JSON.stringify(candidate)).byteLength <= APNS_MAX_PAYLOAD_BYTES) {
+      payload = candidate;
+    }
   }
 
   const payloadBytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -1424,6 +1455,251 @@ async function handlePush(request, env, ctx) {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Apple StoreKit 2 JWS Verification & Entitlement Binding (/v1/entitlement/bind)
+// ---------------------------------------------------------------------------
+
+// Apple Root CA - G3 SHA-256 fingerprint (used by Apple App Store / StoreKit 2 JWS x5c chains)
+const APPLE_ROOT_CA_G3_SHA256 = "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179";
+const ALLOWED_PRO_PRODUCT_IDS = new Set([
+  "me.level6.poster.pro.monthly",
+  "me.level6.poster.pro.yearly",
+  "me.level6.poster.pro.lifetime",
+]);
+
+function b64urlDecodeBytes(str) {
+  let b64 = String(str || "").replace(/-/g, "+").replace(/_/g, "/");
+  const pad = b64.length % 4;
+  if (pad) b64 += "=".repeat(4 - pad);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function b64DecodeBytes(str) {
+  const bin = atob(String(str || "").replace(/\s+/g, ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Minimal DER TLV reader & X.509 certificate chain verifier (P-256 / P-384)
+function readDerElement(bytes, offset) {
+  if (offset >= bytes.length) throw new Error("DER EOF");
+  const tag = bytes[offset++];
+  let len = bytes[offset++];
+  if (len & 0x80) {
+    const count = len & 0x7f;
+    if (count === 0 || count > 4 || offset + count > bytes.length) throw new Error("DER invalid length");
+    len = 0;
+    for (let i = 0; i < count; i++) len = (len << 8) | bytes[offset++];
+  }
+  const end = offset + len;
+  if (end > bytes.length) throw new Error("DER truncated");
+  return { tag, start: offset, end, next: end };
+}
+
+function bytesContainSubarray(haystack, needle) {
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+const OID_P256 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]);
+const OID_P384 = new Uint8Array([0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]);
+const OID_ECDSA_SHA256 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
+const OID_ECDSA_SHA384 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+
+function parseX509CertParts(certBytes) {
+  const cert = readDerElement(certBytes, 0);
+  if (cert.tag !== 0x30) throw new Error("Not X.509 SEQUENCE");
+  const tbs = readDerElement(certBytes, cert.start);
+  if (tbs.tag !== 0x30) throw new Error("Not tbsCertificate SEQUENCE");
+  const tbsRaw = certBytes.slice(cert.start, tbs.end);
+
+  const sigAlg = readDerElement(certBytes, tbs.next);
+  const sigAlgRaw = certBytes.slice(tbs.next, sigAlg.end);
+  const sigBitStr = readDerElement(certBytes, sigAlg.next);
+  if (sigBitStr.tag !== 0x03 || sigBitStr.start >= sigBitStr.end) throw new Error("Invalid X.509 signatureValue");
+  // Skip unused-bits leading byte (0x00)
+  const sigDer = certBytes.slice(sigBitStr.start + 1, sigBitStr.end);
+
+  let pos = tbs.start;
+  let el = readDerElement(certBytes, pos);
+  if (el.tag === 0xa0) {
+    pos = el.next;
+    el = readDerElement(certBytes, pos);
+  }
+  for (let i = 0; i < 5; i++) {
+    pos = el.next;
+    el = readDerElement(certBytes, pos);
+  }
+  if (el.tag !== 0x30) throw new Error("Missing SubjectPublicKeyInfo");
+  const spki = certBytes.slice(pos, el.end);
+  return { tbsRaw, sigAlgRaw, sigDer, spki };
+}
+
+function derEcdsaSigToP1363(derSig, coordLen) {
+  const seq = readDerElement(derSig, 0);
+  if (seq.tag !== 0x30) throw new Error("Invalid ECDSA DER signature");
+  const rEl = readDerElement(derSig, seq.start);
+  const sEl = readDerElement(derSig, rEl.next);
+  if (rEl.tag !== 0x02 || sEl.tag !== 0x02) throw new Error("Invalid ECDSA DER r/s");
+  const out = new Uint8Array(coordLen * 2);
+  const copyInt = (start, end, targetOffset) => {
+    let slice = derSig.slice(start, end);
+    while (slice.length > 0 && slice[0] === 0x00) slice = slice.slice(1);
+    if (slice.length > coordLen) throw new Error("ECDSA integer overflow");
+    out.set(slice, targetOffset + (coordLen - slice.length));
+  };
+  copyInt(rEl.start, rEl.end, 0);
+  copyInt(sEl.start, sEl.end, coordLen);
+  return out;
+}
+
+async function importEcPublicKeyFromSpki(spki) {
+  const isP384 = bytesContainSubarray(spki, OID_P384);
+  const isP256 = bytesContainSubarray(spki, OID_P256);
+  if (!isP256 && !isP384) throw new Error("不支持的证书公钥曲线");
+  const namedCurve = isP384 ? "P-384" : "P-256";
+  const coordLen = isP384 ? 48 : 32;
+  const key = await crypto.subtle.importKey(
+    "spki",
+    spki.buffer.slice(spki.byteOffset, spki.byteOffset + spki.byteLength),
+    { name: "ECDSA", namedCurve },
+    false,
+    ["verify"]
+  );
+  return { key, namedCurve, coordLen };
+}
+
+async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId) {
+  const parts = String(jwsToken || "").trim().split(".");
+  if (parts.length !== 3) throw new Error("无效的 StoreKit JWS 格式");
+  const [hB64, pB64, sB64] = parts;
+  const header = JSON.parse(new TextDecoder().decode(b64urlDecodeBytes(hB64)));
+  if (header.alg !== "ES256") throw new Error("仅支持 ES256 签名的 Apple JWS");
+  if (!Array.isArray(header.x5c) || header.x5c.length < 2 || header.x5c.length > 5) {
+    throw new Error("JWS 缺少有效的 Apple x5c 证书链");
+  }
+
+  const certs = header.x5c.map((b64) => {
+    const raw = b64DecodeBytes(b64);
+    return { raw, ...parseX509CertParts(raw) };
+  });
+
+  // 1) Pin root certificate to official Apple Root CA - G3
+  const rootFp = await sha256Hex(certs[certs.length - 1].raw);
+  if (rootFp !== APPLE_ROOT_CA_G3_SHA256) {
+    throw new Error("JWS 根证书非官方 Apple Root CA - G3");
+  }
+
+  // 2) Cryptographically verify every link in the X.509 chain (cert[i] signed by cert[i+1])
+  for (let i = 0; i < certs.length - 1; i++) {
+    const child = certs[i];
+    const issuer = certs[i + 1];
+    const { key: issuerKey, coordLen } = await importEcPublicKeyFromSpki(issuer.spki);
+    const hashName = bytesContainSubarray(child.sigAlgRaw, OID_ECDSA_SHA384)
+      ? "SHA-384"
+      : bytesContainSubarray(child.sigAlgRaw, OID_ECDSA_SHA256)
+      ? "SHA-256"
+      : "";
+    if (!hashName) throw new Error("不支持的证书链签名算法");
+    const sigP1363 = derEcdsaSigToP1363(child.sigDer, coordLen);
+    const linkOk = await crypto.subtle.verify(
+      { name: "ECDSA", hash: hashName },
+      issuerKey,
+      sigP1363,
+      child.tbsRaw
+    );
+    if (!linkOk) throw new Error(`Apple 证书链第 ${i} 级签名校验失败`);
+  }
+
+  // 3) Verify JWS payload signature using verified leaf certificate public key
+  const { key: leafKey } = await importEcPublicKeyFromSpki(certs[0].spki);
+  const sigBytes = b64urlDecodeBytes(sB64);
+  const signingInput = new TextEncoder().encode(`${hB64}.${pB64}`);
+  const validSig = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    leafKey,
+    sigBytes,
+    signingInput
+  );
+  if (!validSig) throw new Error("StoreKit JWS 签名校验失败");
+
+  const payload = JSON.parse(new TextDecoder().decode(b64urlDecodeBytes(pB64)));
+  if (expectedBundleId && String(payload.bundleId || "") !== expectedBundleId) {
+    throw new Error("JWS bundleId 不匹配");
+  }
+  const productId = String(payload.productId || "");
+  if (!ALLOWED_PRO_PRODUCT_IDS.has(productId)) {
+    throw new Error("不支持的 Pro 产品 ID");
+  }
+  if (payload.revocationDate) {
+    throw new Error("该交易已被 Apple 撤销或退款");
+  }
+  const expiresAtMs = productId === "me.level6.poster.pro.lifetime"
+    ? 0
+    : Math.max(0, Math.trunc(Number(payload.expiresDate || 0)));
+  if (expiresAtMs > 0 && expiresAtMs <= Date.now()) {
+    throw new Error("订阅已过期");
+  }
+  return { productId, expiresAtMs };
+}
+
+async function handleEntitlementBind(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ ok: false, error: "invalid_json" }, 400);
+  }
+  const deviceToken = String(body?.device_token || "").replace(/[\s<>-]+/g, "").toLowerCase();
+  const jws = String(body?.jws_transaction || "").trim();
+  if (!TOKEN_RE.test(deviceToken) || !jws) {
+    return jsonResponse({ ok: false, error: "missing_token_or_jws" }, 400);
+  }
+
+  const expectedBundle = String(env.APNS_BUNDLE_ID || "me.level6.poster.ios").trim();
+  let verified;
+  try {
+    verified = await verifyAppleStoreKitJWS(jws, expectedBundle);
+  } catch (err) {
+    return jsonResponse({ ok: false, error: "invalid_jws", message: err?.message || String(err) }, 403);
+  }
+
+  const stub = getStatsStub(env);
+  if (!stub) return jsonResponse({ ok: false, error: "stats_unavailable" }, 503);
+  const deviceHash = await shortSha256Hex(deviceToken);
+  const res = await stub.fetch("https://stats.internal/entitlement/set", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      device_hash: deviceHash,
+      tier: "pro",
+      expires_at_ms: verified.expiresAtMs,
+    }),
+  });
+  if (!res.ok) return jsonResponse({ ok: false, error: "persist_failed" }, 500);
+  return jsonResponse({
+    ok: true,
+    tier: "pro",
+    daily_limit: PRO_DAILY_DEVICE_QUOTA,
+    product_id: verified.productId,
+    expires_at_ms: verified.expiresAtMs,
+  });
+}
+
 function checkStatsAuth(request, env) {
   const token = String(env.RELAY_STATS_TOKEN || env.RELAY_AUTH_TOKEN || "").trim();
   if (!token) return false;
@@ -1453,6 +1729,10 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/v1/apns") {
       return handlePush(request, env, ctx);
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/entitlement/bind") {
+      return handleEntitlementBind(request, env);
     }
 
     if (request.method === "GET" && url.pathname === "/stats") {
