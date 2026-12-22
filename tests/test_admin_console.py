@@ -282,6 +282,37 @@ class TestAdminConsole(unittest.TestCase):
         st, _, _ = self._req("DELETE", f"/api/admin/keys/{new_key['id']}", headers=adm_hdr)
         self.assertEqual(st, 200)
 
+        # Admin panel strictly isolates other users' keys & devices while still exposing aggregate counts on /api/admin/users
+        member_owner_id = self.svc.verify_push_key(member["push_key"])["id"]
+        member_dev = self.svc.register_device(
+            {"channel_type": "apns", "apns_token": "f" * 64, "name": "Member iPhone", "device_id": "mem-iphone"},
+            owner_key_id=member_owner_id,
+        )
+        st_k, adm_keys, _ = self._req("GET", "/api/admin/keys", headers=adm_hdr)
+        self.assertEqual(st_k, 200)
+        self.assertNotIn(member["push_key"], {k["token"] for k in adm_keys["items"]})
+        st_k_forb, _, _ = self._req("POST", "/api/admin/keys", {"name": "越权创建", "user_id": member_id}, headers=adm_hdr)
+        self.assertEqual(st_k_forb, 403)
+        st_k_del, _, _ = self._req("DELETE", f"/api/admin/keys/{member_owner_id}", headers=adm_hdr)
+        self.assertEqual(st_k_del, 403)
+
+        st_d, adm_devs, _ = self._req("GET", "/api/admin/devices", headers=adm_hdr)
+        self.assertEqual(st_d, 200)
+        self.assertNotIn(member_dev["id"], {d["id"] for d in adm_devs["items"]})
+        st_d_patch, _, _ = self._req("PATCH", f"/api/admin/devices/{member_dev['id']}", {"muted": True}, headers=adm_hdr)
+        self.assertEqual(st_d_patch, 404)
+        st_d_test, _, _ = self._req("POST", f"/api/admin/devices/{member_dev['id']}/test", {}, headers=adm_hdr)
+        self.assertEqual(st_d_test, 404)
+        st_d_del, _, _ = self._req("DELETE", f"/api/admin/devices/{member_dev['id']}", headers=adm_hdr)
+        self.assertEqual(st_d_del, 404)
+
+        st_u, users_res, _ = self._req("GET", "/api/admin/users", headers=adm_hdr)
+        self.assertEqual(st_u, 200)
+        mem_row = next(u for u in users_res["items"] if u["id"] == member_id)
+        self.assertGreaterEqual(mem_row["key_count"], 1)
+        self.assertGreaterEqual(mem_row["passkey_count"], 1)
+        self.assertEqual(mem_row["device_count"], 1)
+
         # Delete member cleanly
         st, _, _ = self._req("DELETE", f"/api/admin/users/{member_id}", headers=adm_hdr)
         self.assertEqual(st, 200)

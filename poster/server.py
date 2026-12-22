@@ -1763,7 +1763,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, {"items": self.svc.auth.list_users_with_stats()})
                 return
             if path == "/api/admin/devices":
-                self._respond_json(200, {"items": self.svc.list_devices()})
+                principal = self._session_principal()
+                if principal is not None:
+                    own_id = principal.primary_key_id if principal.primary_key_id > 0 else -1
+                    self._respond_json(200, {"items": self.svc.list_devices(owner_key_id=own_id)})
+                else:
+                    self._respond_json(200, {"items": self.svc.list_devices()})
                 return
             if path == "/api/admin/sessions":
                 self._respond_json(200, {"items": self.svc.auth.list_all_sessions()})
@@ -1772,7 +1777,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                 self._respond_json(200, {"items": self.svc.auth.list_active_invites()})
                 return
             if path == "/api/admin/keys":
+                principal = self._session_principal()
                 keys = [self._public_push_key(k) for k in self.svc.list_push_keys()]
+                if principal is not None:
+                    allowed = set(principal.owned_key_ids)
+                    keys = [k for k in keys if int(k.get("id") or 0) in allowed]
                 self._respond_json(200, {"items": keys})
                 return
             self._respond_json(404, {"error": "not_found"})
@@ -2164,8 +2173,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dtest = re.fullmatch(r"/api/admin/devices/([^/]+)/test", path)
             if m_dtest:
+                principal = self._session_principal()
+                own_id = (principal.primary_key_id if principal.primary_key_id > 0 else -1) if principal is not None else None
                 try:
-                    self._respond_json(200, self.svc.send_device_test(unquote(m_dtest.group(1)), owner_key_id=None))
+                    self._respond_json(200, self.svc.send_device_test(unquote(m_dtest.group(1)), owner_key_id=own_id))
                 except KeyError as exc:
                     self._respond_json(404, {"error": "not_found", "message": str(exc)})
                 except ValueError as exc:
@@ -2185,13 +2196,20 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
             if path == "/api/admin/keys":
+                principal = self._session_principal()
+                target_uid = int(body.get("user_id") or 0)
+                if principal is not None:
+                    if target_uid > 0 and target_uid != principal.user_id:
+                        self._respond_json(403, {"error": "forbidden", "message": "不能为其他用户创建推送密钥"})
+                        return
+                    target_uid = principal.user_id
                 rec = self.svc.create_push_key(
                     str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
                 )
-                target_uid = int(body.get("user_id") or 0)
                 if target_uid > 0:
                     self.svc.auth.assign_push_key_to_user(int(rec["id"]), target_uid)
                     self.svc._invalidate_keys_cache()
+                    rec["user_id"] = target_uid
                 out = self._public_push_key(rec)
                 out["device_secret"] = self._generate_device_secret(int(rec["id"]))
                 self._respond_json(200, out)
@@ -2877,8 +2895,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dev = re.fullmatch(r"/api/admin/devices/([^/]+)", path)
             if m_dev:
+                principal = self._session_principal()
+                own_id = (principal.primary_key_id if principal.primary_key_id > 0 else -1) if principal is not None else None
                 try:
-                    self._respond_json(200, self.svc.update_device(unquote(m_dev.group(1)), body, owner_key_id=None))
+                    self._respond_json(200, self.svc.update_device(unquote(m_dev.group(1)), body, owner_key_id=own_id))
                 except KeyError as exc:
                     self._respond_json(404, {"error": "not_found", "message": str(exc)})
                 return
@@ -2963,7 +2983,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_dev = re.fullmatch(r"/api/admin/devices/([^/]+)", path)
             if m_dev:
-                deleted = self.svc.delete_device(unquote(m_dev.group(1)), owner_key_id=None)
+                principal = self._session_principal()
+                own_id = (principal.primary_key_id if principal.primary_key_id > 0 else -1) if principal is not None else None
+                deleted = self.svc.delete_device(unquote(m_dev.group(1)), owner_key_id=own_id)
                 self._respond_json(200 if deleted else 404, {"ok": deleted})
                 return
             m_inv = re.fullmatch(r"/api/admin/invites/([^/]+)", path)
@@ -2973,9 +2995,15 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             m_key = re.fullmatch(r"/api/admin/keys/([0-9]+)", path)
             if m_key:
+                principal = self._session_principal()
                 try:
-                    deleted = self.svc.delete_push_key(int(m_key.group(1)))
+                    if principal is not None:
+                        deleted = self.svc.delete_push_key(int(m_key.group(1)), user_id=principal.user_id)
+                    else:
+                        deleted = self.svc.delete_push_key(int(m_key.group(1)))
                     self._respond_json(200 if deleted else 404, {"ok": deleted})
+                except PermissionError as exc:
+                    self._respond_json(403, {"error": "forbidden", "message": str(exc)})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
