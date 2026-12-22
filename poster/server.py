@@ -164,6 +164,43 @@ def _sanitize_log_text(text: str) -> str:
     return text
 
 
+DEFAULT_TRUSTED_PROXIES_FOR_DOMAIN = "127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8"
+
+
+def normalize_poster_domain(raw: str) -> str:
+    """Normalize POSTER_DOMAIN input (e.g. 'https://poster.example.com:443/') into a bare lowercase hostname."""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    candidate = val if "://" in val else f"https://{val}"
+    try:
+        host = (urlsplit(candidate).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return ""
+    return host
+
+
+def _resolve_trusted_proxies_env(domain: str) -> str:
+    raw = os.getenv("POSTER_TRUSTED_PROXIES")
+    if raw is not None:
+        cleaned = raw.strip()
+        if cleaned.lower() in ("none", "off", "false", "0"):
+            return ""
+        if cleaned:
+            return cleaned
+    return DEFAULT_TRUSTED_PROXIES_FOR_DOMAIN if domain else ""
+
+
+def _resolve_auth_mode_env(domain: str, admin_pwd: str) -> str:
+    explicit = os.getenv("POSTER_AUTH_MODE", "").strip().lower()
+    if explicit:
+        return explicit
+    # 只配置了 POSTER_DOMAIN（未填管理密码）时，默认进入零配置安全的 passkey_only 无密码模式。
+    if domain and not admin_pwd.strip():
+        return "passkey_only"
+    return ""
+
+
 class PosterHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -193,12 +230,16 @@ class PosterHTTPServer(ThreadingHTTPServer):
         self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
         # Keep AuthManager signing secret synchronized with PosterHTTPServer
         service.auth.session_secret = self.session_secret
-        self.passkey_rp_id = os.getenv("POSTER_PASSKEY_RP_ID", "").strip()
+        self.poster_domain = normalize_poster_domain(os.getenv("POSTER_DOMAIN", ""))
+        self.passkey_rp_id = (
+            normalize_poster_domain(os.getenv("POSTER_PASSKEY_RP_ID", ""))
+            or self.poster_domain
+        )
         self.passkey_rp_name = os.getenv("POSTER_PASSKEY_RP_NAME", "Poster").strip() or "Poster"
         self.apple_app_ids = [
             x.strip() for x in os.getenv("POSTER_APPLE_APP_IDS", "").split(",") if x.strip()
         ]
-        self.auth_mode = os.getenv("POSTER_AUTH_MODE", "").strip().lower()
+        self.auth_mode = _resolve_auth_mode_env(self.poster_domain, self.admin_password)
         # 公开模式默认是只读的：写操作必须显式开启 POSTER_ALLOW_PUBLIC_WRITES，
         # 或由持有有效设备密钥 / 管理会话的调用方发起。None 表示读取环境变量。
         if public_writes_enabled is None:
@@ -3221,8 +3262,10 @@ def run_server() -> None:
     )
     host = os.getenv("POSTER_HOST", "0.0.0.0")
     port = int(os.getenv("POSTER_PORT", "8095"))
+    domain = normalize_poster_domain(os.getenv("POSTER_DOMAIN", ""))
     admin_pwd = os.getenv("POSTER_ADMIN_PASSWORD", "")
-    auth_mode = os.getenv("POSTER_AUTH_MODE", "").strip().lower()
+    auth_mode = _resolve_auth_mode_env(domain, admin_pwd)
+    trusted_proxies = _resolve_trusted_proxies_env(domain)
 
     db = PosterDB()
     service = PosterService(db, start_background=True)
@@ -3237,13 +3280,13 @@ def run_server() -> None:
                 bind_ips = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
             except (OSError, ValueError) as exc:
                 service.shutdown()
-                raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_AUTH_MODE=passkey_only 或 POSTER_ADMIN_PASSWORD") from exc
+                raise RuntimeError("无法确认监听地址安全性，请配置 POSTER_DOMAIN、POSTER_AUTH_MODE=passkey_only 或 POSTER_ADMIN_PASSWORD") from exc
             if not bind_ips or any(not ip.is_loopback for ip in bind_ips):
                 service.shutdown()
-                raise RuntimeError("对非本机地址监听时必须设置 POSTER_AUTH_MODE=passkey_only、POSTER_ADMIN_PASSWORD 或 POSTER_ALLOW_PUBLIC=1")
+                raise RuntimeError("对非本机地址监听时必须设置 POSTER_DOMAIN、POSTER_AUTH_MODE=passkey_only、POSTER_ADMIN_PASSWORD 或 POSTER_ALLOW_PUBLIC=1")
     server = PosterHTTPServer(
         (host, port), service, admin_password=admin_pwd,
-        trusted_proxies=os.getenv("POSTER_TRUSTED_PROXIES", ""),
+        trusted_proxies=trusted_proxies,
     )
 
     def _stop(_sig, _frame):
@@ -3252,7 +3295,15 @@ def run_server() -> None:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
 
-    logger.info("Poster server listening on http://%s:%d (db=%s)", host, port, db.path)
+    logger.info(
+        "Poster server listening on http://%s:%d (domain=%s, auth=%s, apns=%s, db=%s)",
+        host,
+        port,
+        domain or "auto",
+        auth_mode or "default",
+        service.apns_status().get("mode", "unconfigured"),
+        db.path,
+    )
     try:
         server.serve_forever()
     finally:

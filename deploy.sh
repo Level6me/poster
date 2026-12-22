@@ -366,82 +366,58 @@ backup_data() {
   fi
 }
 
+normalize_domain_input() {
+  local raw="${1:-}"
+  raw="${raw#https://}"
+  raw="${raw#http://}"
+  raw="${raw%%/*}"
+  raw="${raw%%:*}"
+  printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//'
+}
+
 setup_env_file() {
   local dir="$1" mode="${2:-docker}"
   local env_file="$dir/.env"
   if [[ -f "$env_file" ]]; then
     info "检测到已有配置文件：$env_file（保留现有配置）"
     write_env_val "$env_file" "POSTER_DEPLOY_MODE" "$mode"
+    if [[ -n "${SERVER_DOMAIN:-}" ]]; then
+      local norm_domain
+      norm_domain="$(normalize_domain_input "$SERVER_DOMAIN")"
+      [[ -n "$norm_domain" ]] && write_env_val "$env_file" "POSTER_DOMAIN" "$norm_domain"
+    fi
     chmod 600 "$env_file" 2>/dev/null || true
     return 0
   fi
 
+  local server_domain
+  server_domain="$(normalize_domain_input "${SERVER_DOMAIN:-${POSTER_DOMAIN:-}}")"
   local bind_host="${POSTER_BIND_HOST:-127.0.0.1}"
   local bind_port="${POSTER_BIND_PORT:-8095}"
-  local admin_pass="${POSTER_ADMIN_PASSWORD:-}"
-  local trusted_proxies="${POSTER_TRUSTED_PROXIES:-127.0.0.1,172.16.0.0/12}"
-  local vapid_subject="${POSTER_VAPID_SUBJECT:-mailto:ops@poster.app}"
+  local auth_mode="${POSTER_AUTH_MODE:-passkey_only}"
 
-  if [[ "$AUTO_YES" != "true" ]] && is_tty; then
+  if [[ -z "$server_domain" && "$AUTO_YES" != "true" ]] && is_tty; then
     echo ""
-    printf "%b=== 初始化 Poster 服务端配置（直接回车采用默认值） ===%b\n" "$C_BOLD" "$C_RESET"
+    printf "%b=== Poster 极简初始化（仅需填入服务端域名） ===%b\n" "$C_BOLD" "$C_RESET"
     local input=""
-    read -r -p "宿主机监听地址 [默认 ${bind_host}，反代部署建议保持 127.0.0.1]: " input || true
-    [[ -n "$input" ]] && bind_host="$input"
-
-    input=""
-    read -r -p "宿主机监听端口 [默认 ${bind_port}]: " input || true
-    [[ -n "$input" ]] && bind_port="$input"
-
-    input=""
-    read -r -p "管理员密码 [留空自动生成 24 位高强度随机密码]: " input || true
-    [[ -n "$input" ]] && admin_pass="$input"
-
-    input=""
-    read -r -p "可信反向代理网段 [默认 ${trusted_proxies}]: " input || true
-    [[ -n "$input" ]] && trusted_proxies="$input"
-
-    input=""
-    read -r -p "Web Push VAPID 联系邮箱 [默认 ${vapid_subject}]: " input || true
-    [[ -n "$input" ]] && vapid_subject="$input"
-  fi
-
-  local generated_pass="false"
-  if [[ -z "$admin_pass" ]]; then
-    admin_pass="$(gen_password)"
-    generated_pass="true"
+    read -r -p "服务端访问域名（如 poster.example.com）: " input || true
+    server_domain="$(normalize_domain_input "$input")"
   fi
 
   cat >"$env_file" <<EOF
-# Poster 服务端生产配置（由 deploy.sh 自动生成）
+# Poster 服务端配置（极简模式：仅需填入 POSTER_DOMAIN，其余均已内置最优默认）
+POSTER_DOMAIN=${server_domain}
 POSTER_DEPLOY_MODE=${mode}
 POSTER_BIND_HOST=${bind_host}
 POSTER_BIND_PORT=${bind_port}
-POSTER_ADMIN_PASSWORD=${admin_pass}
-POSTER_TRUSTED_PROXIES=${trusted_proxies}
-POSTER_VAPID_SUBJECT=${vapid_subject}
-
-# 公开访问控制（生产默认留空，仅凭管理密码或设备 Push Key 访问）
-POSTER_ALLOW_PUBLIC=
-POSTER_ALLOW_PUBLIC_WRITES=
-
-# 可选：iOS 原生 APNs 推送配置（将 .p8 私钥放入 ./data/apns_auth_key.p8）
-POSTER_APNS_KEY_PATH=/data/apns_auth_key.p8
-POSTER_APNS_KEY_ID=
-POSTER_APNS_TEAM_ID=
-POSTER_APNS_BUNDLE_ID=me.level6.poster.ios
-POSTER_APNS_USE_SANDBOX=0
-POSTER_APNS_CRITICAL_ALERTS=0
-
-# 可选：媒体存储与过期策略
-POSTER_MEDIA_MAX_MB=1024
-POSTER_MEDIA_TTL_SECONDS=0
-POSTER_MEDIA_BURN_AFTER_READ_SECONDS=0
+POSTER_AUTH_MODE=${auth_mode}
 EOF
   chmod 600 "$env_file"
   ok "已生成配置文件：$env_file（权限已收敛为 600）"
-  if [[ "$generated_pass" == "true" ]]; then
-    warn "已自动生成随机管理员密码，请查看 $env_file 中的 POSTER_ADMIN_PASSWORD 并妥善保存。"
+  if [[ -n "$server_domain" ]]; then
+    ok "访问域名：https://${server_domain}（已自动启用 Passkey 无密码认证、反代信任与官方 APNs 中继）"
+  else
+    warn "暂未填写 POSTER_DOMAIN，可稍后在 $env_file 中补充 POSTER_DOMAIN=你的域名 并执行 poster restart。"
   fi
 }
 
@@ -886,6 +862,7 @@ Poster 服务端一键部署 / 更新 / 卸载脚本（支持 Docker / systemd /
   help        显示本帮助信息
 
 通用选项：
+  --domain <域名>        指定服务端访问域名（唯一推荐配置项，如 poster.example.com）
   -m, --mode <模式>      指定部署方式：docker | systemd | uv | pm2
   -d, --dir <路径>       指定安装目录（默认自动识别当前目录，否则 /opt/poster）
   -b, --branch <分支>    指定 Git 分支（默认 main）
@@ -897,11 +874,11 @@ Poster 服务端一键部署 / 更新 / 卸载脚本（支持 Docker / systemd /
   --keep-image           docker 模式 uninstall 时保留本地构建的 Docker 镜像
 
 示例：
-  # 交互式安装（运行时自选 Docker / systemd / uv / PM2）
-  curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install
+  # 极简一行安装（仅需填入你的域名，其余全自动配置）
+  curl -fsSL https://raw.githubusercontent.com/Level6me/poster/main/deploy.sh | bash -s -- install --domain poster.example.com
 
   # 直接指定无 Docker 的 systemd 裸机部署
-  ./deploy.sh install --mode systemd
+  ./deploy.sh install --mode systemd --domain poster.example.com
 
   # 使用 uv 自动拉取 Python 3.13 + systemd 部署
   ./deploy.sh install --mode uv -y
@@ -950,6 +927,7 @@ interactive_menu() {
 ACTION=""
 EXPLICIT_DIR=""
 DEPLOY_MODE="${POSTER_DEPLOY_MODE:-}"
+SERVER_DOMAIN="${POSTER_DOMAIN:-}"
 BRANCH="$DEFAULT_BRANCH"
 REPO_URL="$DEFAULT_REPO_URL"
 AUTO_YES="false"
@@ -967,6 +945,11 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       ACTION="help"
       shift
+      ;;
+    --domain)
+      [[ $# -ge 2 ]] || die "--domain 需要提供服务端域名（例如 poster.example.com）"
+      SERVER_DOMAIN="$2"
+      shift 2
       ;;
     -m|--mode)
       [[ $# -ge 2 ]] || die "--mode 需要提供模式名（docker | systemd | uv | pm2）"
