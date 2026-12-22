@@ -627,6 +627,7 @@ async function pushLiveMonitorCard(env, summary) {
     blocks.push({
       id: "type_mix",
       type: "bar_stack",
+      display: "detail",
       title: "今日推送类型分布",
       show_legend: true,
       segments: [
@@ -641,6 +642,7 @@ async function pushLiveMonitorCard(env, summary) {
     blocks.push({
       id: "recent_days",
       type: "table",
+      display: "detail",
       dense: true,
       columns: [
         { label: "日期", align: "left" },
