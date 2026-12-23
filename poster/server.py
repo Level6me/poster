@@ -262,6 +262,7 @@ class PosterHTTPServer(ThreadingHTTPServer):
         self.valid_push_limiter = _RateLimiter(max_attempts=push_rate_limit, window_seconds=60.0)
         self.media_limiter = _RateLimiter(max_attempts=20, window_seconds=60.0)
         self.webhook_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        self.test_push_limiter = _RateLimiter(max_attempts=5, window_seconds=30.0)
         self.require_password_for_register = os.getenv(
             "POSTER_REQUIRE_PASSWORD_FOR_REGISTER", ""
         ).strip().lower() in ("1", "true", "yes", "on")
@@ -791,6 +792,25 @@ class PosterHandler(BaseHTTPRequestHandler):
             return (self.svc.default_owner_key_id(), False)
         self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
         return None
+
+    @staticmethod
+    def _parse_key_expires_at(body: dict[str, Any]) -> float:
+        raw_exp = body.get("expires_at")
+        if raw_exp is not None and str(raw_exp).strip() != "":
+            try:
+                val = float(raw_exp)
+                return max(0.0, val)
+            except (TypeError, ValueError):
+                return 0.0
+        raw_days = body.get("expires_in_days")
+        if raw_days is not None and str(raw_days).strip() != "":
+            try:
+                days = float(raw_days)
+                if days > 0:
+                    return time.time() + min(3650.0, days) * 86400.0
+            except (TypeError, ValueError):
+                return 0.0
+        return 0.0
 
     @staticmethod
     def _public_push_key(rec: dict[str, Any]) -> dict[str, Any]:
@@ -1692,8 +1712,6 @@ class PosterHandler(BaseHTTPRequestHandler):
             payload.setdefault("body", "/".join(segments[2:]))
 
         scope = key_rec.get("channel_scope") or ""
-        if scope:
-            payload["channel"] = scope
         src = "shorthand"
 
         try:
@@ -2222,8 +2240,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                 payload = self._query_dict(parsed.query)
                 payload.update(self._read_json_body())
                 scope = key_rec.get("channel_scope") or ""
-                if scope:
-                    payload["channel"] = scope
                 owner = self.svc.resolve_mailbox_owner_id(key_rec)
                 # H1: an Idempotency-Key turns a retry into a natural upsert.
                 # Only the SHA-256 digest of the header reaches the business
@@ -2334,7 +2350,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                         return
                     target_uid = principal.user_id
                 rec = self.svc.create_push_key(
-                    str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
+                    str(body.get("name") or "新密钥"),
+                    str(body.get("channel_scope") or ""),
+                    expires_at=self._parse_key_expires_at(body),
                 )
                 if target_uid > 0:
                     self.svc.auth.assign_push_key_to_user(int(rec["id"]), target_uid)
@@ -2739,6 +2757,12 @@ class PosterHandler(BaseHTTPRequestHandler):
             if path == "/api/app/push-test":
                 if not self._require_mailbox_write(owner, is_admin):
                     return
+                limiter: _RateLimiter = self.server.test_push_limiter  # type: ignore[attr-defined]
+                rate_key = f"push-test:{owner or 0}:{self._client_ip()}"
+                if limiter.is_limited(rate_key):
+                    self._respond_json(429, {"error": "rate_limited", "message": "测试推送过于频繁，请 30 秒后再试"})
+                    return
+                limiter.record(rate_key)
                 try:
                     res = self.svc.push(body, source="webui", owner_key_id=owner)
                     self._respond_json(200, res)
@@ -2885,6 +2909,12 @@ class PosterHandler(BaseHTTPRequestHandler):
             if m_dev_test:
                 if self._session_principal() is None and not self._require_admin(is_admin):
                     return
+                limiter: _RateLimiter = self.server.test_push_limiter  # type: ignore[attr-defined]
+                rate_key = f"dev-test:{owner or 0}:{self._client_ip()}"
+                if limiter.is_limited(rate_key):
+                    self._respond_json(429, {"error": "rate_limited", "message": "测试推送过于频繁，请 30 秒后再试"})
+                    return
+                limiter.record(rate_key)
                 self._respond_json(
                     200, self.svc.send_device_test(unquote(m_dev_test.group(1)), owner_key_id=owner)
                 )
@@ -2909,7 +2939,9 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self._respond_json(429, {"error": "rate_limited", "message": "推送密钥数量已达上限"})
                     return
                 rec = self.svc.create_push_key(
-                    str(body.get("name") or "新密钥"), str(body.get("channel_scope") or "")
+                    str(body.get("name") or "新密钥"),
+                    str(body.get("channel_scope") or ""),
+                    expires_at=self._parse_key_expires_at(body),
                 )
                 principal = self._session_principal()
                 if principal is not None:
@@ -2952,8 +2984,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                 payload["mode"] = "upsert"
                 payload["kind"] = "live_card"
                 scope = key_rec.get("channel_scope") or ""
-                if scope:
-                    payload["channel"] = scope
                 self._respond_json(
                     200,
                     self.svc.push(
@@ -3245,6 +3275,16 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             revoked = self.svc.auth.revoke_session(principal.user_id, unquote(m_sess_del.group(1)))
             self._respond_json(200 if revoked else 404, {"ok": revoked})
+            return
+
+        m_app_inv = re.fullmatch(r"/api/app/auth/invites/([^/]+)", path)
+        if m_app_inv:
+            principal = self._session_principal()
+            if not ((principal and principal.is_admin) or self._admin_identity()):
+                self._respond_json(403, {"error": "forbidden", "message": "该操作需要管理员权限"})
+                return
+            ok = self.svc.auth.revoke_invite(unquote(m_app_inv.group(1)))
+            self._respond_json(200 if ok else 404, {"ok": ok})
             return
 
         if path == "/api/app/history":

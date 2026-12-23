@@ -876,6 +876,9 @@ class PosterService:
         if not rec:
             return None
         now = time.time()
+        exp = float(rec.get("expires_at") or 0)
+        if exp > 0 and now > exp:
+            return None
         key_id = int(rec["id"])
         should_flush = False
         with self._keys_lock:
@@ -955,15 +958,61 @@ class PosterService:
             rows = conn.execute("SELECT * FROM push_keys ORDER BY id ASC").fetchall()
             return [dict(r) for r in rows]
 
-    def create_push_key(self, name: str, channel_scope: str = "") -> dict[str, Any]:
+    @staticmethod
+    def normalize_channel_scope(raw_scope: str) -> str:
+        raw = str(raw_scope or "").strip()
+        if not raw:
+            return ""
+        seen: set[str] = set()
+        parts: list[str] = []
+        for piece in raw.split(","):
+            slug = _SAFE_SLUG_RE.sub("-", piece.strip()).strip("-").lower()[:48]
+            if slug and slug not in seen:
+                seen.add(slug)
+                parts.append(slug)
+            if len(parts) >= 20:
+                break
+        return ",".join(parts)[:240]
+
+    @classmethod
+    def parse_channel_scopes(cls, raw_scope: str) -> list[str]:
+        norm = cls.normalize_channel_scope(raw_scope)
+        return [p for p in norm.split(",") if p] if norm else []
+
+    @classmethod
+    def scope_allows_channel(cls, channel_scope: str, channel: str, parent_channel: str = "") -> bool:
+        scopes = cls.parse_channel_scopes(channel_scope)
+        if not scopes:
+            return True
+        ch = (channel or "").strip().lower()
+        pch = (parent_channel or "").strip().lower()
+        return (ch in scopes) or (bool(pch) and pch in scopes)
+
+    @classmethod
+    def scope_allows_channel_tx(cls, conn, channel_scope: str, channel_id: str) -> bool:
+        scopes = cls.parse_channel_scopes(channel_scope)
+        if not scopes:
+            return True
+        cur_id = (channel_id or "").strip().lower()
+        visited: set[str] = set()
+        while cur_id and cur_id not in visited:
+            visited.add(cur_id)
+            if cur_id in scopes:
+                return True
+            row = conn.execute("SELECT parent_id FROM channels WHERE id=?", (cur_id,)).fetchone()
+            cur_id = str(row["parent_id"] or "").strip().lower() if row else ""
+        return False
+
+    def create_push_key(self, name: str, channel_scope: str = "", expires_at: float = 0.0) -> dict[str, Any]:
         token = "pst_" + secrets.token_urlsafe(18)
         init_secret_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         now = time.time()
-        clean_scope = _SAFE_SLUG_RE.sub("-", channel_scope.strip()).strip("-").lower()[:48] if channel_scope.strip() else ""
+        clean_scope = self.normalize_channel_scope(channel_scope)
+        exp_val = max(0.0, float(expires_at or 0.0))
         with self.db.tx(write=True) as conn:
             cur = conn.execute(
-                "INSERT INTO push_keys(name, token, channel_scope, device_secret_hash, created_at) VALUES (?,?,?,?,?)",
-                ((name or "新密钥").strip()[:60] or "新密钥", token, clean_scope, init_secret_hash, now),
+                "INSERT INTO push_keys(name, token, channel_scope, device_secret_hash, created_at, expires_at) VALUES (?,?,?,?,?,?)",
+                ((name or "新密钥").strip()[:60] or "新密钥", token, clean_scope, init_secret_hash, now, exp_val),
             )
             row = dict(conn.execute("SELECT * FROM push_keys WHERE id=?", (cur.lastrowid,)).fetchone())
         self._invalidate_keys_cache()
@@ -2624,9 +2673,10 @@ class PosterService:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         p = normalize_push_payload(raw_payload, default_source=source)
         if channel_scope:
-            # 密钥限定到父分类时，允许推送至该父分类及其任意子分类；否则回退到限定频道本身。
-            if p["channel"] != channel_scope and p.get("parent_channel") != channel_scope:
-                p["channel"] = channel_scope
+            scopes = self.parse_channel_scopes(channel_scope)
+            # 密钥限定到单/多频道（或父分类）时，目标频道或其父分类命中允许列表即放行，否则回退到首个限定频道。
+            if scopes and not self.scope_allows_channel(channel_scope, p["channel"], p.get("parent_channel") or ""):
+                p["channel"] = scopes[0]
                 p["parent_channel"] = ""
         now = time.time()
 
@@ -2658,7 +2708,9 @@ class PosterService:
             sched_payload.pop("schedule_at", None)
             sched_payload.pop("scheduleAt", None)
             if channel_scope:
-                sched_payload["channel"] = channel_scope
+                scopes = self.parse_channel_scopes(channel_scope)
+                if scopes and not self.scope_allows_channel(channel_scope, str(sched_payload.get("channel") or ""), str(sched_payload.get("parent_channel") or "")):
+                    sched_payload["channel"] = scopes[0]
             envelope = {
                 "__poster_meta__": {"channel_scope": channel_scope, "source": source, "owner_key_id": owner},
                 "payload": sched_payload,
@@ -2767,7 +2819,7 @@ class PosterService:
                     "SELECT * FROM messages WHERE card_key=? AND owner_key_id=?",
                     (p["card_key"], owner),
                 ).fetchone()
-                if existing and channel_scope and existing["channel_id"] != channel_scope:
+                if existing and channel_scope and not self.scope_allows_channel_tx(conn, channel_scope, str(existing["channel_id"] or "")):
                     raise PermissionError("密钥无权修改其他频道的卡片或消息")
 
             if existing:
@@ -2982,14 +3034,14 @@ class PosterService:
                 "SELECT * FROM messages WHERE card_key=? AND owner_key_id=?", (clean_key, owner)
             ).fetchone()
             if not row or (row["expires_at"] > 0 and row["expires_at"] <= now):
-                if row and channel_scope and row["channel_id"] != channel_scope:
+                if row and channel_scope and not self.scope_allows_channel_tx(conn, channel_scope, str(row["channel_id"] or "")):
                     raise PermissionError("密钥无权操作其他频道的卡片")
                 if row:
                     conn.execute("DELETE FROM messages WHERE id=?", (row["id"],))
                     conn.execute("DELETE FROM messages_fts WHERE rowid=?", (row["id"],))
                 need_create = True
             else:
-                if channel_scope and row["channel_id"] != channel_scope:
+                if channel_scope and not self.scope_allows_channel_tx(conn, channel_scope, str(row["channel_id"] or "")):
                     raise PermissionError("密钥无权更新其他频道的实时卡片")
 
                 msg = self.db.row_to_message(row)
@@ -3245,7 +3297,9 @@ class PosterService:
             init_payload.setdefault("notify", False)
             init_payload.setdefault("title", clean_key)
             if channel_scope:
-                init_payload["channel"] = channel_scope
+                scopes = self.parse_channel_scopes(channel_scope)
+                if scopes and not self.scope_allows_channel(channel_scope, str(init_payload.get("channel") or "")):
+                    init_payload["channel"] = scopes[0]
             return self.push(
                 init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope,
                 source=source, owner_key_id=owner,
@@ -3352,7 +3406,7 @@ class PosterService:
                 ).fetchone()
             if not row:
                 return False
-            if channel_scope and row["channel_id"] != channel_scope:
+            if channel_scope and not self.scope_allows_channel_tx(conn, channel_scope, str(row["channel_id"] or "")):
                 raise PermissionError("密钥无权删除其他频道的消息或卡片")
             msg_id = int(row["id"])
             ck = str(row["card_key"] or "")
