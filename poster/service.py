@@ -958,6 +958,52 @@ class PosterService:
             rows = conn.execute("SELECT * FROM push_keys ORDER BY id ASC").fetchall()
             return [dict(r) for r in rows]
 
+    def attach_push_key_usage_stats(self, keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """为每把推送密钥附带按实际发件密钥（sent_key_id）统计的发送总数与使用过的频道明细。"""
+        if not keys:
+            return []
+        key_ids = [int(k.get("id") or 0) for k in keys if int(k.get("id") or 0) > 0]
+        by_key: dict[int, list[dict[str, Any]]] = {}
+        totals: dict[int, int] = {}
+        if key_ids:
+            placeholders = ",".join("?" for _ in key_ids)
+            now = time.time()
+            with self.db.tx(write=False) as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        sent_key_id,
+                        channel_id,
+                        COUNT(*) AS total_count,
+                        SUM(CASE WHEN kind='message' AND is_read=0 AND level != 'passive' THEN 1 ELSE 0 END) AS unread_count,
+                        MAX(updated_at) AS last_sent_at
+                    FROM messages
+                    WHERE sent_key_id IN ({placeholders})
+                      AND (expires_at = 0 OR expires_at > ?)
+                    GROUP BY sent_key_id, channel_id
+                    ORDER BY last_sent_at DESC, total_count DESC
+                    """,
+                    [*key_ids, now],
+                ).fetchall()
+            for r in rows:
+                kid = int(r["sent_key_id"] or 0)
+                cnt = int(r["total_count"] or 0)
+                totals[kid] = totals.get(kid, 0) + cnt
+                by_key.setdefault(kid, []).append({
+                    "channel_id": str(r["channel_id"] or "default"),
+                    "count": cnt,
+                    "unread": int(r["unread_count"] or 0),
+                    "last_sent_at": float(r["last_sent_at"] or 0.0),
+                })
+        out: list[dict[str, Any]] = []
+        for k in keys:
+            item = dict(k)
+            kid = int(item.get("id") or 0)
+            item["sent_count"] = totals.get(kid, 0)
+            item["used_channels"] = by_key.get(kid, [])
+            out.append(item)
+        return out
+
     @staticmethod
     def normalize_channel_scope(raw_scope: str) -> str:
         raw = str(raw_scope or "").strip()
@@ -2669,8 +2715,10 @@ class PosterService:
         channel_scope: str = "",
         source: str = "api",
         owner_key_id: int | None = None,
+        sent_key_id: int | None = None,
     ) -> dict[str, Any]:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        sender_key = owner if sent_key_id is None or int(sent_key_id) <= 0 else int(sent_key_id)
         p = normalize_push_payload(raw_payload, default_source=source)
         if channel_scope:
             scopes = self.parse_channel_scopes(channel_scope)
@@ -2712,7 +2760,12 @@ class PosterService:
                 if scopes and not self.scope_allows_channel(channel_scope, str(sched_payload.get("channel") or ""), str(sched_payload.get("parent_channel") or "")):
                     sched_payload["channel"] = scopes[0]
             envelope = {
-                "__poster_meta__": {"channel_scope": channel_scope, "source": source, "owner_key_id": owner},
+                "__poster_meta__": {
+                    "channel_scope": channel_scope,
+                    "source": source,
+                    "owner_key_id": owner,
+                    "sent_key_id": sender_key,
+                },
                 "payload": sched_payload,
             }
             with self.db.tx(write=True) as conn:
@@ -2850,13 +2903,14 @@ class PosterService:
                 conn.execute(
                     """
                     UPDATE messages SET
-                        kind=?, channel_id=?, thread=?, title=?, subtitle=?, summary=?, body=?,
+                        sent_key_id=?, kind=?, channel_id=?, thread=?, title=?, subtitle=?, summary=?, body=?,
                         blocks_json=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
                         url=?, copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         revision=?, expires_at=?, footer=?, raw_meta_json=?, updated_at=?, is_read=?
                     WHERE id=?
                     """,
                     (
+                        sender_key,
                         p["kind"],
                         p["channel"],
                         p["thread"],
@@ -2907,14 +2961,15 @@ class PosterService:
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
-                        owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, body,
+                        owner_key_id, sent_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, body,
                         blocks_json, actions_json, tags_json, icon, image, images_json,
                         url, copy_text, auto_copy, tone, level, privacy, pinned, is_read,
                         revision, expires_at, footer, raw_meta_json, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     """,
                     (
                         owner,
+                        sender_key,
                         p["kind"],
                         p["card_key"] or None,
                         p["channel"],
@@ -3009,9 +3064,11 @@ class PosterService:
         channel_scope: str = "",
         source: str = "api",
         owner_key_id: int | None = None,
+        sent_key_id: int | None = None,
     ) -> dict[str, Any]:
         """Data-only in-place incremental refresh for a Live Card (no duplicate message, silent by default)."""
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
+        sender_key = owner if sent_key_id is None or int(sent_key_id) <= 0 else int(sent_key_id)
         if not isinstance(raw_patch, dict):
             raise ValueError("更新载荷必须为 JSON 对象")
         clean_key = _normalize_slug(card_key, LIMITS["card_key"], lower=False)
@@ -3221,13 +3278,14 @@ class PosterService:
                 conn.execute(
                     """
                     UPDATE messages SET
-                        thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?,
+                        sent_key_id=?, thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?,
                         actions_json=?, tags_json=?, icon=?, image=?, images_json=?, url=?,
                         copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         footer=?, expires_at=?, raw_meta_json=?, revision=?, updated_at=?
                     WHERE id=?
                     """,
                     (
+                        sender_key,
                         thread,
                         title,
                         subtitle,
@@ -3302,7 +3360,7 @@ class PosterService:
                     init_payload["channel"] = scopes[0]
             return self.push(
                 init_payload, sync_delivery=sync_delivery, channel_scope=channel_scope,
-                source=source, owner_key_id=owner,
+                source=source, owner_key_id=owner, sent_key_id=sender_key,
             )
 
         if expires_at > 0:
@@ -4404,11 +4462,13 @@ class PosterService:
                     scope = str(meta.get("channel_scope") or "")
                     sched_source = str(meta.get("source") or "scheduled")
                     sched_owner = meta.get("owner_key_id")
+                    sched_sender = meta.get("sent_key_id")
                     payload = raw_obj["payload"]
                 else:
                     scope = ""
                     sched_source = "scheduled"
                     sched_owner = None
+                    sched_sender = None
                     payload = raw_obj
                 # 旧版任务没有 __poster_meta__.owner_key_id：显式落到默认信箱并告警，
                 # 避免把历史任务误投递到全量视图 / 串到别的信箱。
@@ -4468,11 +4528,16 @@ class PosterService:
                         item["id"], owner, final_card_key,
                     )
                 else:
+                    try:
+                        sender_kid = int(sched_sender) if sched_sender is not None else owner
+                    except (TypeError, ValueError):
+                        sender_kid = owner
                     self.push(
                         payload,
                         channel_scope=scope,
                         source=sched_source,
                         owner_key_id=owner,
+                        sent_key_id=sender_kid if sender_kid > 0 else owner,
                         sync_delivery=False,
                     )
                 with self.db.tx(write=True) as conn:

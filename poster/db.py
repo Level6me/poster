@@ -472,6 +472,7 @@ class PosterDB:
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     owner_key_id INTEGER NOT NULL DEFAULT 0,
+                    sent_key_id INTEGER NOT NULL DEFAULT 0,
                     kind TEXT NOT NULL DEFAULT 'message',
                     card_key TEXT,
                     channel_id TEXT NOT NULL DEFAULT 'default',
@@ -601,6 +602,12 @@ class PosterDB:
                 conn.execute("ALTER TABLE messages ADD COLUMN read_later_at REAL NOT NULL DEFAULT 0")
             if "read_at" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN read_at REAL NOT NULL DEFAULT 0")
+            if "sent_key_id" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN sent_key_id INTEGER NOT NULL DEFAULT 0")
+                conn.execute("UPDATE messages SET sent_key_id = owner_key_id WHERE sent_key_id = 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_sent_key_channel ON messages(sent_key_id, channel_id)"
+            )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_read_later ON messages(owner_key_id, read_later_at DESC)"
             )
