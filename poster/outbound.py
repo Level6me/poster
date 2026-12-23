@@ -3,9 +3,42 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import socket
 import ssl
 import urllib.parse
+
+DEFAULT_ALLOWED_OUTBOUND_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
+
+
+def allowed_outbound_ports() -> frozenset[int] | None:
+    """读取允许的公网出站回调端口集合；配置为 '*' 或 'any' 时不限端口。"""
+    raw = os.getenv("POSTER_WEBHOOK_ALLOWED_PORTS", "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_OUTBOUND_PORTS
+    if raw.lower() in {"*", "any", "all"}:
+        return None
+    ports: set[int] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        try:
+            p = int(item)
+        except ValueError:
+            continue
+        if 1 <= p <= 65535:
+            ports.add(p)
+    return frozenset(ports) if ports else DEFAULT_ALLOWED_OUTBOUND_PORTS
+
+
+def validate_outbound_port(port: int, *, allow_private: bool = False) -> None:
+    """公网出站请求默认仅允许常见 Web 端口，防止 SSRF 探测内网/外部非 HTTP 服务（如 25/3306/6379）。"""
+    if allow_private:
+        return
+    allowed = allowed_outbound_ports()
+    if allowed is not None and port not in allowed:
+        raise ValueError(f"禁止请求非允许的出站端口: {port}")
 
 
 def _forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -21,6 +54,7 @@ def _resolve(url: str, allow_private: bool) -> tuple[urllib.parse.SplitResult, s
         raise ValueError("仅允许不含凭据的 http/https 地址")
     host = parsed.hostname.rstrip(".")
     port = parsed.port or (443 if scheme == "https" else 80)
+    validate_outbound_port(port, allow_private=allow_private)
     try:
         literal = ipaddress.ip_address(host)
         addresses = [str(literal)]

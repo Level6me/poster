@@ -29,7 +29,7 @@ from .apns import (
 )
 from .auth import AuthManager
 from .db import PosterDB
-from .outbound import request_pinned
+from .outbound import request_pinned, validate_outbound_port
 from .schema import (
     HHMM_RE as _HHMM_RE,
     LEVEL_TO_URGENCY,
@@ -284,6 +284,7 @@ def _validate_outbound_url(url: Any) -> str:
     parsed = urllib.parse.urlsplit(safe)
     host = (parsed.hostname or "").strip().lower()
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    validate_outbound_port(port, allow_private=False)
     cache_key = (host, port)
     now_mono = time.monotonic()
     with _DNS_CACHE_LOCK:

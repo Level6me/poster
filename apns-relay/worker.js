@@ -54,7 +54,16 @@ let cachedJwtIssuedAt = 0;
 // Sliding-window rate limit buckets (key -> timestamps[] within last 60s)
 const tokenBuckets = new Map();
 const ipBuckets = new Map();
+const bindIpBuckets = new Map();
+const MAX_RATE_LIMIT_BUCKETS = 10000;
+const MAX_PUSH_BODY_BYTES = 16384;
+const MAX_JWS_BYTES = 16384;
+const GLOBAL_DAILY_HARD_LIMIT = 90000;
+const MAX_DEVICES_PER_TX = 6;
+const MAX_BIND_PER_IP_PER_MIN = 10;
 let lastBucketPrune = 0;
+let globalCircuitDayKey = "";
+let globalCircuitTripped = false;
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
@@ -123,20 +132,33 @@ function cnDateParts(ms = Date.now()) {
   };
 }
 
+function pruneBucketMap(map, windowStart) {
+  for (const [k, list] of map.entries()) {
+    const recent = list.filter((ts) => ts > windowStart);
+    if (recent.length === 0) map.delete(k);
+    else map.set(k, recent);
+  }
+}
+
 function checkRateLimit(map, key, limit, nowMs) {
   const windowStart = nowMs - 60_000;
   if (nowMs - lastBucketPrune > 30_000) {
     lastBucketPrune = nowMs;
-    for (const [k, list] of map.entries()) {
-      const recent = list.filter((ts) => ts > windowStart);
-      if (recent.length === 0) map.delete(k);
-      else map.set(k, recent);
-    }
+    pruneBucketMap(ipBuckets, windowStart);
+    pruneBucketMap(tokenBuckets, windowStart);
+    pruneBucketMap(bindIpBuckets, windowStart);
   }
   const existing = (map.get(key) || []).filter((ts) => ts > windowStart);
   if (existing.length >= limit) {
     map.set(key, existing);
     return false;
+  }
+  if (!map.has(key) && map.size >= MAX_RATE_LIMIT_BUCKETS) {
+    pruneBucketMap(map, windowStart);
+    if (map.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
   }
   existing.push(nowMs);
   map.set(key, existing);
@@ -280,6 +302,8 @@ export class RelayStatsDO {
     this._seenUniques = new Set();
     this._lastPruneMs = 0;
     this._lastLiveCardPushMs = 0;
+    this._todayCountDay = "";
+    this._todayTotalCount = 0;
   }
 
   _emptyPending() {
@@ -358,6 +382,13 @@ export class RelayStatsDO {
         expires_at_ms INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS entitlement_tx_devices (
+        original_tx_id TEXT NOT NULL,
+        device_hash TEXT NOT NULL,
+        bound_at_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (original_tx_id, device_hash)
+      );
+      CREATE INDEX IF NOT EXISTS idx_entitlement_tx_devices_tx ON entitlement_tx_devices(original_tx_id);
     `);
     const existingCols = new Set(
       this.sql.exec("PRAGMA table_info(daily_stats)").toArray().map((r) => String(r.name))
@@ -373,17 +404,29 @@ export class RelayStatsDO {
     }
   }
 
+  _getTodayTotal(dayKey) {
+    if (this._todayCountDay !== dayKey) {
+      const row = this.sql.exec("SELECT total FROM daily_stats WHERE day_key = ?", dayKey).toArray()[0];
+      const pendingDay = this._pending.daily.get(dayKey);
+      this._todayCountDay = dayKey;
+      this._todayTotalCount = Number(row?.total || 0) + Number(pendingDay?.total || 0);
+    }
+    return this._todayTotalCount;
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/record") {
       const ev = await request.json();
       this._bufferEvent(ev);
       const nowMs = Date.now();
+      const todayKey = cnDateParts(nowMs).dayKey;
+      const todayTotal = this._getTodayTotal(todayKey);
       const shouldPushLive = (nowMs - this._lastLiveCardPushMs) >= LIVE_CARD_MIN_PUSH_INTERVAL_MS;
       if (shouldPushLive) {
         this._lastLiveCardPushMs = nowMs;
         this._flushPending();
-        return jsonResponse({ ok: true, refresh_summary: this._buildSummary() });
+        return jsonResponse({ ok: true, day_key: todayKey, today_total: todayTotal, refresh_summary: this._buildSummary() });
       }
       if (this._pending.count >= STATS_FLUSH_MAX_EVENTS) {
         this._flushPending();
@@ -391,18 +434,51 @@ export class RelayStatsDO {
         this._alarmScheduled = true;
         await this.state.storage.setAlarm(nowMs + STATS_FLUSH_INTERVAL_MS);
       }
-      return jsonResponse({ ok: true });
+      return jsonResponse({ ok: true, day_key: todayKey, today_total: todayTotal });
     }
     if (request.method === "POST" && url.pathname === "/quota/check") {
-      const { device_hash, push_type } = await request.json();
-      return jsonResponse(this._checkAndConsumeDeviceQuota(String(device_hash || ""), String(push_type || "alert")));
+      const { device_hash, push_type, global_limit } = await request.json();
+      return jsonResponse(
+        this._checkAndConsumeDeviceQuota(
+          String(device_hash || ""),
+          String(push_type || "alert"),
+          Math.max(0, Math.trunc(Number(global_limit) || 0))
+        )
+      );
     }
     if (request.method === "POST" && url.pathname === "/entitlement/set") {
-      const { device_hash, tier, expires_at_ms } = await request.json();
+      const { device_hash, tier, expires_at_ms, original_tx_id, max_devices_per_tx } = await request.json();
       const dh = String(device_hash || "").slice(0, 16);
       const cleanTier = tier === "pro" ? "pro" : "free";
       const exp = Math.max(0, Math.trunc(Number(expires_at_ms) || 0));
+      const txId = String(original_tx_id || "").trim().slice(0, 64);
+      const maxDevs = Math.max(1, Math.min(20, Math.trunc(Number(max_devices_per_tx) || MAX_DEVICES_PER_TX)));
       if (!dh) return jsonResponse({ ok: false, error: "missing_device_hash" }, 400);
+      if (cleanTier === "pro" && txId) {
+        const alreadyBound = this.sql.exec(
+          "SELECT 1 FROM entitlement_tx_devices WHERE original_tx_id = ? AND device_hash = ?",
+          txId, dh
+        ).toArray().length > 0;
+        if (!alreadyBound) {
+          const cntRow = this.sql.exec(
+            "SELECT COUNT(*) AS c FROM entitlement_tx_devices WHERE original_tx_id = ?",
+            txId
+          ).toArray()[0];
+          const boundCount = Number(cntRow?.c || 0);
+          if (boundCount >= maxDevs) {
+            return jsonResponse(
+              { ok: false, error: "tx_device_limit_exceeded", bound_devices: boundCount, max_devices: maxDevs },
+              403
+            );
+          }
+        }
+        this.sql.exec(
+          `INSERT INTO entitlement_tx_devices(original_tx_id, device_hash, bound_at_ms)
+           VALUES (?, ?, ?)
+           ON CONFLICT(original_tx_id, device_hash) DO UPDATE SET bound_at_ms = excluded.bound_at_ms`,
+          txId, dh, Date.now()
+        );
+      }
       this.sql.exec(
         `INSERT INTO device_entitlements(device_hash, tier, expires_at_ms, updated_at_ms)
          VALUES (?, ?, ?, ?)
@@ -421,13 +497,19 @@ export class RelayStatsDO {
     return jsonResponse({ ok: false, error: "not_found" }, 404);
   }
 
-  _checkAndConsumeDeviceQuota(deviceHash, pushType) {
+  _checkAndConsumeDeviceQuota(deviceHash, pushType, globalLimit = 0) {
+    const nowMs = Date.now();
+    const { dayKey } = cnDateParts(nowMs);
+    if (globalLimit > 0) {
+      const todayTotal = this._getTodayTotal(dayKey);
+      if (todayTotal >= globalLimit) {
+        return { allowed: false, global_exceeded: true, tier: "global", used: todayTotal, limit: globalLimit };
+      }
+    }
     // background 静默角标/撤回不扣减用户的每日弹窗额度
     if (!deviceHash || pushType === "background") {
       return { allowed: true, tier: "free", used: 0, limit: FREE_DAILY_DEVICE_QUOTA };
     }
-    const nowMs = Date.now();
-    const { dayKey } = cnDateParts(nowMs);
     const ent = this.sql.exec(
       "SELECT tier, expires_at_ms FROM device_entitlements WHERE device_hash = ?",
       deviceHash
@@ -504,6 +586,11 @@ export class RelayStatsDO {
     if (latMs > d.max_latency_ms) d.max_latency_ms = latMs;
     d.prod_cnt += prodInc;
     d.sandbox_cnt += sandboxInc;
+    if (this._todayCountDay === dayKey) {
+      this._todayTotalCount += 1;
+    } else {
+      this._todayCountDay = "";
+    }
 
     let h = p.hourly.get(hourKey);
     if (!h) {
@@ -809,9 +896,14 @@ function recordTelemetryAsync(env, ctx, ev) {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ ts_ms: Date.now(), ...ev }),
       });
-      if (resp.ok && isPosterReportConfigured(env)) {
+      if (resp.ok) {
         const data = await resp.json().catch(() => null);
-        if (data && data.refresh_summary) {
+        if (data && data.day_key && Number.isFinite(Number(data.today_total))) {
+          const hardLimit = parsePositiveInt(env.GLOBAL_DAILY_HARD_LIMIT, GLOBAL_DAILY_HARD_LIMIT);
+          globalCircuitDayKey = String(data.day_key);
+          globalCircuitTripped = Number(data.today_total) >= hardLimit;
+        }
+        if (data && data.refresh_summary && isPosterReportConfigured(env)) {
           await pushLiveMonitorCard(env, data.refresh_summary);
         }
       }
@@ -1265,6 +1357,30 @@ async function handlePush(request, env, ctx) {
     }
   }
 
+  const contentLen = Number.parseInt(request.headers.get("content-length") || "0", 10);
+  if (Number.isFinite(contentLen) && contentLen > MAX_PUSH_BODY_BYTES) {
+    return jsonResponse(
+      { ok: false, status: 413, gone: false, reason: "PayloadTooLarge", apns_id: "", error: "请求体过大" },
+      413
+    );
+  }
+
+  const globalHardLimit = parsePositiveInt(env.GLOBAL_DAILY_HARD_LIMIT, GLOBAL_DAILY_HARD_LIMIT);
+  const todayKey = cnDateParts(startMs).dayKey;
+  if (globalCircuitDayKey === todayKey && globalCircuitTripped) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 429,
+        gone: false,
+        reason: "GlobalDailyQuotaExceeded",
+        apns_id: "",
+        error: "中继服务今日全局配额熔断已触发，请次日重试或切换直连 APNs",
+      },
+      429
+    );
+  }
+
   let body;
   try {
     body = await request.json();
@@ -1329,11 +1445,26 @@ async function handlePush(request, env, ctx) {
       const qResp = await stub.fetch("https://stats.internal/quota/check", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ device_hash: deviceHash, push_type: pushType }),
+        body: JSON.stringify({ device_hash: deviceHash, push_type: pushType, global_limit: globalHardLimit }),
       });
       if (qResp.ok) {
         const qData = await qResp.json();
         if (!qData.allowed) {
+          if (qData.global_exceeded) {
+            globalCircuitDayKey = todayKey;
+            globalCircuitTripped = true;
+            return jsonResponse(
+              {
+                ok: false,
+                status: 429,
+                gone: false,
+                reason: "GlobalDailyQuotaExceeded",
+                apns_id: "",
+                error: "中继服务今日全局配额熔断已触发，请次日重试或切换直连 APNs",
+              },
+              429
+            );
+          }
           recordTelemetryAsync(env, ctx, {
             ok: false, rate_limited: true, gone: false, push_type: pushType,
             reason: "DailyDeviceQuotaExceeded", latency_ms: Date.now() - startMs, device_hash: deviceHash, ip_hash: ipHash, country,
@@ -1423,7 +1554,7 @@ async function handlePush(request, env, ctx) {
     };
     if (collapseId) headers["apns-collapse-id"] = collapseId;
     if (body.expiration !== undefined && body.expiration !== null && Number.isFinite(Number(body.expiration))) {
-      headers["apns-expiration"] = String(Math.max(0, Math.trunc(Number(body.expiration))));
+      headers["apns-expiration"] = String(Math.min(2147483647, Math.max(0, Math.trunc(Number(body.expiration)))));
     }
 
     let resp;
@@ -1512,7 +1643,7 @@ async function sha256Hex(bytes) {
 
 // Minimal DER TLV reader & X.509 certificate chain verifier (P-256 / P-384)
 function readDerElement(bytes, offset) {
-  if (offset >= bytes.length) throw new Error("DER EOF");
+  if (offset + 2 > bytes.length) throw new Error("DER EOF");
   const tag = bytes[offset++];
   let len = bytes[offset++];
   if (len & 0x80) {
@@ -1524,6 +1655,23 @@ function readDerElement(bytes, offset) {
   const end = offset + len;
   if (end > bytes.length) throw new Error("DER truncated");
   return { tag, start: offset, end, next: end };
+}
+
+function parseDerTimeMs(bytes, el) {
+  const text = new TextDecoder().decode(bytes.slice(el.start, el.end)).trim();
+  if (el.tag === 0x17) {
+    const m = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(text);
+    if (!m) throw new Error("无效的 X.509 UTCTime");
+    const yy = Number(m[1]);
+    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    return Date.UTC(year, Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  if (el.tag === 0x18) {
+    const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/.exec(text);
+    if (!m) throw new Error("无效的 X.509 GeneralizedTime");
+    return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  }
+  throw new Error("不支持的 X.509 时间标签");
 }
 
 function bytesContainSubarray(haystack, needle) {
@@ -1543,7 +1691,7 @@ const OID_ECDSA_SHA384 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3
 
 function parseX509CertParts(certBytes) {
   const cert = readDerElement(certBytes, 0);
-  if (cert.tag !== 0x30) throw new Error("Not X.509 SEQUENCE");
+  if (cert.tag !== 0x30 || cert.end !== certBytes.length) throw new Error("Not X.509 SEQUENCE");
   const tbs = readDerElement(certBytes, cert.start);
   if (tbs.tag !== 0x30) throw new Error("Not tbsCertificate SEQUENCE");
   const tbsRaw = certBytes.slice(cert.start, tbs.end);
@@ -1561,13 +1709,22 @@ function parseX509CertParts(certBytes) {
     pos = el.next;
     el = readDerElement(certBytes, pos);
   }
+  let notBeforeMs = 0;
+  let notAfterMs = 0;
   for (let i = 0; i < 5; i++) {
     pos = el.next;
     el = readDerElement(certBytes, pos);
+    if (i === 2) {
+      if (el.tag !== 0x30) throw new Error("Missing X.509 Validity");
+      const nb = readDerElement(certBytes, el.start);
+      const na = readDerElement(certBytes, nb.next);
+      notBeforeMs = parseDerTimeMs(certBytes, nb);
+      notAfterMs = parseDerTimeMs(certBytes, na);
+    }
   }
   if (el.tag !== 0x30) throw new Error("Missing SubjectPublicKeyInfo");
   const spki = certBytes.slice(pos, el.end);
-  return { tbsRaw, sigAlgRaw, sigDer, spki };
+  return { tbsRaw, sigAlgRaw, sigDer, spki, notBeforeMs, notAfterMs };
 }
 
 function derEcdsaSigToP1363(derSig, coordLen) {
@@ -1604,8 +1761,12 @@ async function importEcPublicKeyFromSpki(spki) {
   return { key, namedCurve, coordLen };
 }
 
-async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId) {
-  const parts = String(jwsToken || "").trim().split(".");
+async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId, { allowSandbox = false } = {}) {
+  const rawToken = String(jwsToken || "").trim();
+  if (!rawToken || rawToken.length > MAX_JWS_BYTES) {
+    throw new Error("StoreKit JWS 长度非法");
+  }
+  const parts = rawToken.split(".");
   if (parts.length !== 3) throw new Error("无效的 StoreKit JWS 格式");
   const [hB64, pB64, sB64] = parts;
   const header = JSON.parse(new TextDecoder().decode(b64urlDecodeBytes(hB64)));
@@ -1614,9 +1775,17 @@ async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId) {
     throw new Error("JWS 缺少有效的 Apple x5c 证书链");
   }
 
+  const nowMs = Date.now();
   const certs = header.x5c.map((b64) => {
     const raw = b64DecodeBytes(b64);
-    return { raw, ...parseX509CertParts(raw) };
+    const parsed = parseX509CertParts(raw);
+    if (!Number.isFinite(parsed.notBeforeMs) || !Number.isFinite(parsed.notAfterMs)) {
+      throw new Error("Apple 证书有效期字段无效");
+    }
+    if (nowMs < parsed.notBeforeMs || nowMs > parsed.notAfterMs) {
+      throw new Error("Apple 证书已过期或尚未生效");
+    }
+    return { raw, ...parsed };
   });
 
   // 1) Pin root certificate to official Apple Root CA - G3
@@ -1659,6 +1828,10 @@ async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId) {
   if (!validSig) throw new Error("StoreKit JWS 签名校验失败");
 
   const payload = JSON.parse(new TextDecoder().decode(b64urlDecodeBytes(pB64)));
+  const environment = String(payload.environment || "").trim();
+  if (!allowSandbox && environment !== "Production") {
+    throw new Error("仅接受正式环境 (Production) App Store 订阅票据");
+  }
   if (expectedBundleId && String(payload.bundleId || "") !== expectedBundleId) {
     throw new Error("JWS bundleId 不匹配");
   }
@@ -1666,19 +1839,32 @@ async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId) {
   if (!ALLOWED_PRO_PRODUCT_IDS.has(productId)) {
     throw new Error("不支持的 Pro 产品 ID");
   }
+  const originalTxId = String(payload.originalTransactionId || payload.transactionId || "").trim().slice(0, 64);
+  if (!originalTxId) {
+    throw new Error("JWS 缺少 originalTransactionId");
+  }
   if (payload.revocationDate) {
     throw new Error("该交易已被 Apple 撤销或退款");
   }
   const expiresAtMs = productId === "me.level6.poster.pro.lifetime"
     ? 0
     : Math.max(0, Math.trunc(Number(payload.expiresDate || 0)));
-  if (expiresAtMs > 0 && expiresAtMs <= Date.now()) {
+  if (expiresAtMs > 0 && expiresAtMs <= nowMs) {
     throw new Error("订阅已过期");
   }
-  return { productId, expiresAtMs };
+  return { productId, expiresAtMs, originalTxId, environment };
 }
 
 async function handleEntitlementBind(request, env) {
+  const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
+  const maxBindPerIp = parsePositiveInt(env.MAX_BIND_PER_IP_PER_MIN, MAX_BIND_PER_IP_PER_MIN);
+  if (!checkRateLimit(bindIpBuckets, clientIp, maxBindPerIp, Date.now())) {
+    return jsonResponse({ ok: false, error: "rate_limited", message: "权益绑定请求过于频繁，请稍后再试" }, 429);
+  }
+  const contentLen = Number.parseInt(request.headers.get("content-length") || "0", 10);
+  if (Number.isFinite(contentLen) && contentLen > MAX_JWS_BYTES + 2048) {
+    return jsonResponse({ ok: false, error: "payload_too_large" }, 413);
+  }
   let body;
   try {
     body = await request.json();
@@ -1692,9 +1878,12 @@ async function handleEntitlementBind(request, env) {
   }
 
   const expectedBundle = String(env.APNS_BUNDLE_ID || "me.level6.poster.ios").trim();
+  const allowSandbox = ["1", "true", "yes", "on"].includes(
+    String(env.ALLOW_SANDBOX_ENTITLEMENT || "").trim().toLowerCase()
+  );
   let verified;
   try {
-    verified = await verifyAppleStoreKitJWS(jws, expectedBundle);
+    verified = await verifyAppleStoreKitJWS(jws, expectedBundle, { allowSandbox });
   } catch (err) {
     return jsonResponse({ ok: false, error: "invalid_jws", message: err?.message || String(err) }, 403);
   }
@@ -1702,6 +1891,7 @@ async function handleEntitlementBind(request, env) {
   const stub = getStatsStub(env);
   if (!stub) return jsonResponse({ ok: false, error: "stats_unavailable" }, 503);
   const deviceHash = await shortSha256Hex(deviceToken);
+  const maxDevicesPerTx = parsePositiveInt(env.MAX_DEVICES_PER_TX, MAX_DEVICES_PER_TX);
   const res = await stub.fetch("https://stats.internal/entitlement/set", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1709,8 +1899,14 @@ async function handleEntitlementBind(request, env) {
       device_hash: deviceHash,
       tier: "pro",
       expires_at_ms: verified.expiresAtMs,
+      original_tx_id: verified.originalTxId,
+      max_devices_per_tx: maxDevicesPerTx,
     }),
   });
+  if (res.status === 403) {
+    const errBody = await res.json().catch(() => ({ ok: false, error: "tx_device_limit_exceeded" }));
+    return jsonResponse(errBody, 403);
+  }
   if (!res.ok) return jsonResponse({ ok: false, error: "persist_failed" }, 500);
   return jsonResponse({
     ok: true,

@@ -7,6 +7,10 @@ STRICT_ZERO_KNOWLEDGE = "0"
 ENFORCE_DEVICE_QUOTA = "0"
 MAX_PER_TOKEN_PER_MIN = "60"
 MAX_PER_IP_PER_MIN = "240"
+MAX_BIND_PER_IP_PER_MIN = "10"
+MAX_DEVICES_PER_TX = "6"
+GLOBAL_DAILY_HARD_LIMIT = "90000"
+ALLOW_SANDBOX_ENTITLEMENT = "0"
 
 routes = [
   { pattern = "apns-relay.example.com", custom_domain = true }

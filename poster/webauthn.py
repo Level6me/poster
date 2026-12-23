@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import html
 import json
 import struct
@@ -266,7 +267,7 @@ def _parse_client_data(
 
     if data.get("type") != expected_type:
         raise WebAuthnError(f"clientDataJSON.type 不匹配: {data.get('type')}")
-    if str(data.get("challenge") or "") != expected_challenge:
+    if not hmac.compare_digest(str(data.get("challenge") or ""), expected_challenge):
         raise WebAuthnError("WebAuthn challenge 校验失败")
     origin = str(data.get("origin") or "")
     if not _origin_matches(origin, expected_origins, expected_rp_id):
@@ -282,7 +283,7 @@ def _parse_auth_data_header(auth_data: bytes, expected_rp_id: str, require_uv: b
     sign_count = struct.unpack("!I", auth_data[33:37])[0]
 
     expected_hash = hashlib.sha256(expected_rp_id.strip().lower().encode("utf-8")).digest()
-    if rp_id_hash != expected_hash:
+    if not hmac.compare_digest(rp_id_hash, expected_hash):
         raise WebAuthnError("rpIdHash 校验失败")
 
     up = bool(flags & 0x01)
