@@ -267,6 +267,7 @@ function parseApnsReason(text) {
 
 const STATS_FLUSH_INTERVAL_MS = 10_000;
 const STATS_FLUSH_MAX_EVENTS = 200;
+const LIVE_CARD_MIN_PUSH_INTERVAL_MS = 30_000;
 
 export class RelayStatsDO {
   constructor(state) {
@@ -278,6 +279,7 @@ export class RelayStatsDO {
     this._seenUniqueDay = "";
     this._seenUniques = new Set();
     this._lastPruneMs = 0;
+    this._lastLiveCardPushMs = 0;
   }
 
   _emptyPending() {
@@ -376,11 +378,18 @@ export class RelayStatsDO {
     if (request.method === "POST" && url.pathname === "/record") {
       const ev = await request.json();
       this._bufferEvent(ev);
+      const nowMs = Date.now();
+      const shouldPushLive = (nowMs - this._lastLiveCardPushMs) >= LIVE_CARD_MIN_PUSH_INTERVAL_MS;
+      if (shouldPushLive) {
+        this._lastLiveCardPushMs = nowMs;
+        this._flushPending();
+        return jsonResponse({ ok: true, refresh_summary: this._buildSummary() });
+      }
       if (this._pending.count >= STATS_FLUSH_MAX_EVENTS) {
         this._flushPending();
       } else if (!this._alarmScheduled) {
         this._alarmScheduled = true;
-        await this.state.storage.setAlarm(Date.now() + STATS_FLUSH_INTERVAL_MS);
+        await this.state.storage.setAlarm(nowMs + STATS_FLUSH_INTERVAL_MS);
       }
       return jsonResponse({ ok: true });
     }
@@ -793,11 +802,23 @@ function getStatsStub(env) {
 function recordTelemetryAsync(env, ctx, ev) {
   const stub = getStatsStub(env);
   if (!stub) return;
-  const task = stub.fetch("https://stats.internal/record", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ts_ms: Date.now(), ...ev }),
-  }).catch(() => {});
+  const task = (async () => {
+    try {
+      const resp = await stub.fetch("https://stats.internal/record", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ts_ms: Date.now(), ...ev }),
+      });
+      if (resp.ok && isPosterReportConfigured(env)) {
+        const data = await resp.json().catch(() => null);
+        if (data && data.refresh_summary) {
+          await pushLiveMonitorCard(env, data.refresh_summary);
+        }
+      }
+    } catch {
+      // 监控遥测与卡片刷新异常绝不影响主推送链路
+    }
+  })();
   if (ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(task);
   }
