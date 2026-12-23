@@ -335,7 +335,8 @@ class PosterDB:
                     channel_scope TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     last_used_at REAL NOT NULL DEFAULT 0,
-                    device_secret_hash TEXT NOT NULL DEFAULT ''
+                    device_secret_hash TEXT NOT NULL DEFAULT '',
+                    expires_at REAL NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -346,6 +347,8 @@ class PosterDB:
                 conn.execute("ALTER TABLE push_keys ADD COLUMN device_secret_hash TEXT NOT NULL DEFAULT ''")
             if "user_id" not in pk_cols:
                 conn.execute("ALTER TABLE push_keys ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
+            if "expires_at" not in pk_cols:
+                conn.execute("ALTER TABLE push_keys ADD COLUMN expires_at REAL NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_push_keys_user_id ON push_keys(user_id)"
             )
