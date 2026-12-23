@@ -855,10 +855,12 @@ class PosterHandler(BaseHTTPRequestHandler):
         principal = self._session_principal()
         if principal is not None:
             allowed = set(principal.owned_key_ids)
-            return [k for k in keys if int(k.get("id") or 0) in allowed]
-        if is_admin:
-            return keys
-        return [k for k in keys if int(k.get("id") or 0) == owner]
+            filtered = [k for k in keys if int(k.get("id") or 0) in allowed]
+        elif is_admin:
+            filtered = keys
+        else:
+            filtered = [k for k in keys if int(k.get("id") or 0) == owner]
+        return self.svc.attach_push_key_usage_stats(filtered)
 
     def _require_admin(self, is_admin: bool) -> bool:
         """管理操作（密钥/设置/外发代理/设备测试）必须有可证明的管理身份。"""
@@ -1720,6 +1722,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 channel_scope=scope,
                 source=src,
                 owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+                sent_key_id=int(key_rec["id"]),
             )
             self._respond_json(200, {"code": 200, "message": "success", **res})
         except PermissionError as exc:
@@ -1862,7 +1865,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if principal is not None:
                     allowed = set(principal.owned_key_ids)
                     keys = [k for k in keys if int(k.get("id") or 0) in allowed]
-                self._respond_json(200, {"items": keys})
+                self._respond_json(200, {"items": self.svc.attach_push_key_usage_stats(keys)})
                 return
             self._respond_json(404, {"error": "not_found"})
             return
@@ -2269,7 +2272,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                             return
                     # Derive a stable card_key so the service upserts on retry.
                     payload["card_key"] = idem_card_key
-                res = self.svc.push(payload, channel_scope=scope, owner_key_id=owner)
+                res = self.svc.push(
+                    payload,
+                    channel_scope=scope,
+                    owner_key_id=owner,
+                    sent_key_id=int(key_rec["id"]),
+                )
                 self._respond_json(200, res)
             except PermissionError as exc:
                 self._respond_json(403, {"error": "forbidden", "message": str(exc)})
@@ -2990,6 +2998,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                         payload,
                         channel_scope=scope,
                         owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+                        sent_key_id=int(key_rec["id"]),
                     ),
                 )
             except PermissionError as exc:
@@ -3069,13 +3078,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                 patch = self._query_dict(parsed.query)
                 patch.update(self._read_json_body())
                 scope = key_rec.get("channel_scope") or ""
-                if scope:
-                    patch["channel"] = scope
                 self._respond_json(
                     200,
                     self.svc.patch_card(
                         unquote(m_card.group(1)), patch,
-                        channel_scope=scope, owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+                        channel_scope=scope,
+                        owner_key_id=self.svc.resolve_mailbox_owner_id(key_rec),
+                        sent_key_id=int(key_rec["id"]),
                     ),
                 )
             except PermissionError as exc:
