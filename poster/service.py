@@ -2059,8 +2059,38 @@ class PosterService:
                         "VALUES (?,?,?,?,?,'','','app_session','','',?,?,?,'',0,1,?,?)",
                         (dev_id, owner, name, platform, endpoint, bundle_id, app_version, device_id, now, now),
                     )
+            self._cleanup_stale_same_name_app_sessions_tx(conn, owner, name, device_id, dev_id, now)
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
+
+    @staticmethod
+    def _cleanup_stale_same_name_app_sessions_tx(
+        conn, owner: int, name: str, current_device_id: str, keep_id: str, now: float
+    ) -> None:
+        """同信箱同名设备升级/重装生成新 device_id 后，自动清理已无活跃会话或超 24h 未心跳的旧版 app_session 幽灵记录。"""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            return
+        candidates = conn.execute(
+            "SELECT id, device_id, last_seen_at FROM devices "
+            "WHERE owner_key_id=? AND channel_type='app_session' AND name=? AND id!=?",
+            (int(owner), clean_name, str(keep_id)),
+        ).fetchall()
+        for c in candidates:
+            cid = str(c["id"])
+            cdid = str(c["device_id"] or "")
+            if cdid == current_device_id:
+                continue
+            last_seen = float(c["last_seen_at"] or 0)
+            has_live_sess = bool(
+                cdid
+                and conn.execute(
+                    "SELECT 1 FROM user_sessions WHERE device_id=? AND revoked_at=0 AND expires_at>? LIMIT 1",
+                    (cdid, now),
+                ).fetchone()
+            )
+            if (not has_live_sess) or (last_seen > 0 and (now - last_seen) > 86400):
+                conn.execute("DELETE FROM devices WHERE id=?", (cid,))
 
     def _register_apns_device(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
@@ -2123,6 +2153,14 @@ class PosterService:
             endpoint_host = "app.sse"
         else:
             endpoint_host = urllib.parse.urlsplit(row["endpoint"]).netloc
+        now = time.time()
+        last_seen = float(row.get("last_seen_at") or 0)
+        is_active = bool(row["active"])
+        # app_session 仅在 10 分钟内有心跳视为真实在线，避免离线数天的旧版设备仍显示绿色“在线”。
+        if ch_type == "app_session":
+            is_online = is_active and last_seen > 0 and (now - last_seen) <= 600
+        else:
+            is_online = is_active and last_seen > 0 and (now - last_seen) <= 600
         return {
             "id": row["id"],
             "name": row["name"],
@@ -2135,11 +2173,43 @@ class PosterService:
             "endpoint_host": endpoint_host,
             "subscribed_channels": _to_str_list(row["subscribed_channels"]),
             "muted": bool(row["muted"]),
-            "active": bool(row["active"]),
+            "active": is_active,
+            "online": is_online,
             "created_at": row["created_at"],
             "last_seen_at": row["last_seen_at"],
             "last_error": row["last_error"],
         }
+
+    def prune_stale_devices(self, *, owner_key_id: int | None = None, max_idle_seconds: float = 86400.0) -> int:
+        """清理已失效设备以及超过 max_idle_seconds 未心跳（或无活跃会话）的旧 app_session 记录。"""
+        now = time.time()
+        cutoff = now - max(300.0, float(max_idle_seconds))
+        clause = "" if owner_key_id is None else " WHERE owner_key_id=?"
+        params: tuple[Any, ...] = () if owner_key_id is None else (int(owner_key_id),)
+        removed = 0
+        with self.db.tx(write=True) as conn:
+            rows = conn.execute("SELECT id, channel_type, device_id, active, last_seen_at FROM devices" + clause, params).fetchall()
+            for r in rows:
+                did = str(r["id"])
+                ch = str(r["channel_type"] or "")
+                dev_id = str(r["device_id"] or "")
+                active = int(r["active"] or 0)
+                last_seen = float(r["last_seen_at"] or 0)
+                should_drop = (active == 0)
+                if not should_drop and ch == "app_session":
+                    has_sess = bool(
+                        dev_id
+                        and conn.execute(
+                            "SELECT 1 FROM user_sessions WHERE device_id=? AND revoked_at=0 AND expires_at>? LIMIT 1",
+                            (dev_id, now),
+                        ).fetchone()
+                    )
+                    if (not has_sess) or (last_seen > 0 and last_seen < cutoff):
+                        should_drop = True
+                if should_drop:
+                    conn.execute("DELETE FROM devices WHERE id=?", (did,))
+                    removed += 1
+        return removed
 
     def list_devices(self, owner_key_id: int | None = None) -> list[dict[str, Any]]:
         clause = "" if owner_key_id is None else " WHERE owner_key_id=?"

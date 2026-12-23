@@ -867,7 +867,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         self, bundle: dict[str, Any], *, device_id: str, device_name: str
     ) -> None:
         did = str(device_id or "").strip()[:80]
-        if not did:
+        if not did or did.startswith("web_") or str(device_name or "").strip() == "Web 管理后台":
             return
         keys = bundle.get("keys") or []
         owner_id = int(keys[0]["id"]) if keys and isinstance(keys[0], dict) and keys[0].get("id") else None
@@ -2299,6 +2299,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                     self._respond_json(404, {"error": "not_found", "message": str(exc)})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
+            if path == "/api/admin/sessions/cleanup":
+                principal = self._session_principal()
+                cur_sid = principal.session_id if principal is not None else ""
+                cleaned = self.svc.auth.cleanup_duplicate_sessions(keep_session_id=cur_sid)
+                self._respond_json(200, {"ok": True, "revoked": cleaned})
+                return
+            if path == "/api/admin/devices/prune":
+                principal = self._session_principal()
+                own_id = (principal.primary_key_id if principal.primary_key_id > 0 else -1) if principal is not None else None
+                removed = self.svc.prune_stale_devices(owner_key_id=own_id)
+                self._respond_json(200, {"ok": True, "removed": removed})
                 return
             if path == "/api/admin/invites":
                 try:

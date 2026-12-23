@@ -238,9 +238,10 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
         </div>
         <div class="segmented-control" id="dev-filter-seg">
           <button class="segment-btn active" onclick="setDevFilter('all', this)">全部</button>
-          <button class="segment-btn" onclick="setDevFilter('active', this)">在线</button>
+          <button class="segment-btn" onclick="setDevFilter('active', this)">在线/可用</button>
           <button class="segment-btn" onclick="setDevFilter('muted', this)">已静音</button>
         </div>
+        <button class="btn-secondary" onclick="pruneOfflineDevices()">清理离线设备</button>
       </div>
     </div>
     <div class="card card-flush">
@@ -268,6 +269,18 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
 
   <!-- Page 4: Active Sessions -->
   <section id="p-sessions" class="page">
+    <div class="sticky-toolbar">
+      <div class="controls-bar" style="justify-content:space-between;">
+        <div id="sessions-summary" class="val-sub" style="font-size:13px;">全站活跃会话</div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="segmented-control" id="sess-filter-seg">
+            <button class="segment-btn active" onclick="setSessFilter('all', this)">全部账号</button>
+            <button class="segment-btn" onclick="setSessFilter('mine', this)">仅当前账号</button>
+          </div>
+          <button class="btn-secondary" onclick="cleanupDupSessions()">清理重复会话</button>
+        </div>
+      </div>
+    </div>
     <div class="card card-flush">
       <div class="table-wrap" id="sessions-table-wrap">
         <table>
@@ -538,6 +551,21 @@ const bufToB64 = buf => {{
 }};
 const pad2 = n => String(n).padStart(2, '0');
 const encodeJsAttr = s => encodeURIComponent(String(s ?? '')).replace(/'/g, '%27');
+function getAdminDeviceId() {{
+  try {{
+    let did = localStorage.getItem('poster_admin_did') || '';
+    if (!did || !did.startsWith('web_')) {{
+      const rand = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID().replace(/-/g, '')
+        : (Math.random().toString(36).slice(2) + Date.now().toString(36));
+      did = 'web_' + rand.slice(0, 24);
+      localStorage.setItem('poster_admin_did', did);
+    }}
+    return did;
+  }} catch (_) {{
+    return '';
+  }}
+}}
 function formatLocalDateTime(ts) {{
   if (ts === null || ts === undefined || ts === '' || ts === 0 || ts === '0') return '';
   let d;
@@ -699,6 +727,7 @@ async function runAdminPasskeyLogin(isAuto) {{
     const bundle = await api('POST', '/api/app/auth/passkey/login/verify', {{
       challenge_id: opt.challenge_id,
       device_name: 'Web 管理后台',
+      device_id: getAdminDeviceId(),
       credential: {{
         id: cred.id, rawId: bufToB64(cred.rawId), type: cred.type,
         response: {{
@@ -741,6 +770,7 @@ $('btn-pwd-login').onclick = async () => {{
       username,
       password,
       device_name: 'Web 管理后台',
+      device_id: getAdminDeviceId(),
       set_cookie: true,
     }}, false);
     if (bundle.user && bundle.user.role !== 'admin') throw new Error('仅管理员账号可进入后台');
@@ -779,7 +809,7 @@ $('btn-pk-reg').onclick = async () => {{
     const cred = await navigator.credentials.create({{publicKey: pub}});
     const transports = cred.response.getTransports ? cred.response.getTransports() : ['internal'];
     const bundle = await api('POST', '/api/app/auth/passkey/register/verify', {{
-      challenge_id: opt.challenge_id, name, device_name: name,
+      challenge_id: opt.challenge_id, name, device_name: name, device_id: getAdminDeviceId(),
       credential: {{
         id: cred.id, rawId: bufToB64(cred.rawId), type: cred.type, transports,
         response: {{
@@ -1064,7 +1094,9 @@ function setDevFilter(f, btn) {{
 function renderDevicesTable() {{
   const q = ($('dev-search')?.value || '').trim().toLowerCase();
   const list = devicesCache.filter(d => {{
-    if (devFilter === 'active' && !d.active) return false;
+    const isAppOnly = d.channel_type === 'app_session';
+    const isEffectivelyOnline = isAppOnly ? !!d.online : (!!d.active && !d.muted);
+    if (devFilter === 'active' && !isEffectivelyOnline) return false;
     if (devFilter === 'muted' && !d.muted) return false;
     if (q && !(`${{d.name}} ${{d.platform}} ${{d.app_version}}`.toLowerCase().includes(q))) return false;
     return true;
@@ -1075,8 +1107,19 @@ function renderDevicesTable() {{
     const isAppOnly = d.channel_type === 'app_session';
     const chanTag = d.channel_type === 'apns'
       ? '<span class="tag accent">APNs</span>'
-      : (isAppOnly ? '<span class="tag neutral">应用在线</span>' : '<span class="tag neutral">WebPush</span>');
-    const tag = !d.active ? '<span class="tag danger">离线</span>' : (d.muted ? '<span class="tag warning">已静音</span>' : '<span class="tag success">● 在线</span>');
+      : (isAppOnly ? '<span class="tag neutral">应用会话</span>' : '<span class="tag neutral">WebPush</span>');
+    let tag;
+    if (isAppOnly) {{
+      tag = d.online ? '<span class="tag success">● 在线</span>' : '<span class="tag neutral">离线</span>';
+    }} else if (!d.active) {{
+      tag = '<span class="tag danger">已失效</span>';
+    }} else if (d.muted) {{
+      tag = '<span class="tag warning">已静音</span>';
+    }} else if (d.online) {{
+      tag = '<span class="tag success">● 在线</span>';
+    }} else {{
+      tag = '<span class="tag accent">● 推送就绪</span>';
+    }}
     const encId = encodeJsAttr(d.id);
     const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
@@ -1118,11 +1161,37 @@ async function removeDev(encId) {{
   try {{ await api('DELETE', `/api/admin/devices/${{encId}}`); showToast('设备已移除', {{type:'success'}}); loadDevices(); }}
   catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
+async function pruneOfflineDevices() {{
+  const ok = await auiConfirm('将清理所有已失效及超过 24 小时未活跃的离线旧版本设备记录，当前在线及 APNs 推送设备不受影响。', {{title:'清理离线设备', confirmText:'清理', danger:true}});
+  if (!ok) return;
+  try {{
+    const res = await api('POST', '/api/admin/devices/prune', {{}});
+    showToast(`已清理 ${{res.removed || 0}} 台离线旧设备`, {{type:'success'}});
+    loadDevices();
+  }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
+}}
 
 // --- Sessions ---
+let sessionsCache = [];
+let sessFilter = 'all';
+function setSessFilter(f, btn) {{
+  sessFilter = f;
+  switchSubView('.noop', 'none', btn);
+  renderSessionsTable();
+}}
 async function loadSessions() {{
   const data = await api('GET', '/api/admin/sessions');
-  const items = data.items || [];
+  sessionsCache = data.items || [];
+  renderSessionsTable();
+}}
+function renderSessionsTable() {{
+  const mineCount = currentUser ? sessionsCache.filter(s => s.user_id === currentUser.id).length : sessionsCache.length;
+  const sumEl = $('sessions-summary');
+  if (sumEl) sumEl.textContent = `全站活跃会话 ${{sessionsCache.length}} 条 · 当前账号 ${{mineCount}} 条（App 仅显示当前账号）`;
+  const items = sessionsCache.filter(s => {{
+    if (sessFilter === 'mine' && currentUser && s.user_id !== currentUser.id) return false;
+    return true;
+  }});
   $('sessions-table-wrap').style.display = items.length ? '' : 'none';
   $('sessions-empty').style.display = items.length ? 'none' : 'flex';
   $('sessions-tbody').innerHTML = items.map(s => {{
@@ -1136,6 +1205,15 @@ async function loadSessions() {{
       <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeJsAttr(s.id)}}')">强制下线</button></td>
     </tr>`;
   }}).join('');
+}}
+async function cleanupDupSessions() {{
+  const ok = await auiConfirm('将合并同一设备的历史重复会话，仅保留最新一条及当前会话。', {{title:'清理重复会话', confirmText:'清理', danger:true}});
+  if (!ok) return;
+  try {{
+    const res = await api('POST', '/api/admin/sessions/cleanup', {{}});
+    showToast(`已清理 ${{res.revoked || 0}} 条重复会话`, {{type:'success'}});
+    loadSessions();
+  }} catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
 async function revokeSess(encSid) {{
   const ok = await auiConfirm('该设备将立即失去访问权限并退出登录。', {{title:'强制下线', confirmText:'下线', danger:true}});
