@@ -775,6 +775,15 @@ class PosterHandler(BaseHTTPRequestHandler):
         # 记录本次请求是否携带了有效推送密钥，供信箱级写权限判断使用。
         self._device_key_present = key_rec is not None
         if key_rec is not None:
+            if str(key_rec.get("channel_scope") or "").strip():
+                self._respond_json(
+                    403,
+                    {
+                        "error": "scoped_push_key_write_only",
+                        "message": "限定频道的推送密钥仅允许用于推送，不可访问收件箱",
+                    },
+                )
+                return None
             return (self.svc.resolve_mailbox_owner_id(key_rec), False)
         if self._admin_identity():
             return (None, True)
@@ -1130,6 +1139,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             return True, (principal.primary_key_id if principal.primary_key_id > 0 else None), False
         key_rec = self._device_key()
         if key_rec is not None:
+            if str(key_rec.get("channel_scope") or "").strip():
+                return False, None, False
             return True, self.svc.resolve_mailbox_owner_id(key_rec), False
         if self._admin_identity():
             return True, None, True
@@ -1991,6 +2002,37 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/app/"):
+            m_msg_hydrate = re.fullmatch(r"/api/app/messages/([0-9]+)", path)
+            hydrate_tok = self.headers.get("X-Poster-Hydrate-Token", "").strip()
+            if m_msg_hydrate and hydrate_tok:
+                target_mid = int(m_msg_hydrate.group(1))
+                tok_owner = self.svc.verify_hydrate_token(hydrate_tok, target_mid)
+                if tok_owner is None:
+                    self._respond_json(401, {"error": "invalid_hydrate_token", "message": "回源令牌无效或已过期"})
+                    return
+                msg = self.svc.get_message(target_mid, owner_key_id=tok_owner)
+                if not msg:
+                    self._respond_json(404, {"error": "not_found"})
+                    return
+                if bool(msg.get("privacy")):
+                    self._respond_json(403, {"error": "privacy_message", "message": "私密消息禁止通知扩展回源明文"})
+                    return
+                self._respond_json(
+                    200,
+                    {
+                        "id": msg["id"],
+                        "title": msg.get("title") or "",
+                        "subtitle": msg.get("subtitle") or "",
+                        "summary": msg.get("summary") or "",
+                        "body": str(msg.get("body") or "")[:400],
+                        "icon": msg.get("icon") or "",
+                        "image": msg.get("image") or "",
+                        "images": msg.get("images") or [],
+                        "copy": msg.get("copy") or "",
+                        "privacy": False,
+                    },
+                )
+                return
             scope = self._mailbox_scope()
             if scope is None:
                 return
@@ -2506,6 +2548,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                 str(body.get("code") or ""),
                 pkce_verifier=str(body.get("code_verifier") or ""),
                 redirect_uri=str(body.get("redirect_uri") or ""),
+                require_pkce=True,
             )
             if not bundle:
                 ex_limiter.record(ip)

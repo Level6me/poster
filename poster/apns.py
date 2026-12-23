@@ -379,7 +379,7 @@ def redact_apns_payload_for_relay(payload: dict[str, Any], *, push_type: str = "
     if isinstance(poster_ext, dict):
         out["poster"] = {
             k: poster_ext[k]
-            for k in ("v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge")
+            for k in ("v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge", "hydrate_token")
             if k in poster_ext
         }
     return out

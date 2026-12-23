@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -589,11 +591,16 @@ class PosterService:
     ):
         self.db = db
         self.hub = SSEHub()
-        raw_secret = db.get_setting("session_secret", "")
+        env_secret = os.getenv("POSTER_SESSION_SECRET", "").strip()
+        if env_secret and len(env_secret) < 16:
+            logger.warning("POSTER_SESSION_SECRET 长度不足 16，已忽略并回退到数据库 session_secret")
+            env_secret = ""
+        raw_secret = env_secret or db.get_setting("session_secret", "")
         self.auth = AuthManager(
             db,
             raw_secret.encode("utf-8") if raw_secret else b"poster-fallback-secret",
             hub=self.hub,
+            on_keys_changed=self._invalidate_keys_cache,
         )
         self._badge_sync_lock = threading.Lock()
         self._badge_sync_pending: dict[int, tuple[int, str]] = {}
@@ -950,16 +957,59 @@ class PosterService:
 
     def create_push_key(self, name: str, channel_scope: str = "") -> dict[str, Any]:
         token = "pst_" + secrets.token_urlsafe(18)
+        init_secret_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         now = time.time()
         clean_scope = _SAFE_SLUG_RE.sub("-", channel_scope.strip()).strip("-").lower()[:48] if channel_scope.strip() else ""
         with self.db.tx(write=True) as conn:
             cur = conn.execute(
-                "INSERT INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
-                ((name or "新密钥").strip()[:60] or "新密钥", token, clean_scope, now),
+                "INSERT INTO push_keys(name, token, channel_scope, device_secret_hash, created_at) VALUES (?,?,?,?,?)",
+                ((name or "新密钥").strip()[:60] or "新密钥", token, clean_scope, init_secret_hash, now),
             )
             row = dict(conn.execute("SELECT * FROM push_keys WHERE id=?", (cur.lastrowid,)).fetchone())
         self._invalidate_keys_cache()
         return row
+
+    def issue_hydrate_token(self, message_id: int, owner_key_id: int, *, ttl_seconds: int = 180) -> str:
+        """签发单消息短期零知识回源令牌（供 iOS NSE 在 passkey_only + 零知识模式下还原单条非私密通知正文）。"""
+        mid = int(message_id)
+        owner = int(owner_key_id)
+        if mid <= 0 or owner <= 0:
+            return ""
+        exp = int(time.time()) + max(30, min(600, int(ttl_seconds)))
+        body = f"{exp:x}.{mid:x}.{owner:x}"
+        sig = hmac.new(
+            self.auth.session_secret,
+            f"poster-hydrate-v1:{body}".encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        return f"pht_{body}.{sig}"
+
+    def verify_hydrate_token(self, token: str, expected_message_id: int) -> int | None:
+        """核验单消息短期零知识回源令牌，成功返回 owner_key_id，失败返回 None。"""
+        raw = str(token or "").strip()
+        if not raw.startswith("pht_"):
+            return None
+        parts = raw[4:].split(".")
+        if len(parts) != 4:
+            return None
+        exp_hex, mid_hex, owner_hex, provided_sig = parts
+        try:
+            exp = int(exp_hex, 16)
+            mid = int(mid_hex, 16)
+            owner = int(owner_hex, 16)
+        except ValueError:
+            return None
+        if mid <= 0 or owner <= 0 or mid != int(expected_message_id) or exp < int(time.time()):
+            return None
+        body = f"{exp_hex}.{mid_hex}.{owner_hex}"
+        expected_sig = hmac.new(
+            self.auth.session_secret,
+            f"poster-hydrate-v1:{body}".encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        if not hmac.compare_digest(provided_sig, expected_sig):
+            return None
+        return owner
 
     def delete_push_key(self, key_id: int, *, user_id: int | None = None) -> bool:
         key_owner_uid = 0
@@ -1061,8 +1111,14 @@ class PosterService:
                 ).fetchall()
             ]
             if not owners:
-                # 无归属记录的历史/静态文件：只要调用方已通过认证即可访问。
-                return True
+                # 公共全局频道图标允许所有已登录用户读取；多用户 Passkey 模式下拒绝无归属孤儿媒体跨信箱访问。
+                ch_row = conn.execute(
+                    "SELECT 1 FROM channels WHERE owner_key_id=0 AND icon=? LIMIT 1",
+                    (f"/media/{filename}",),
+                ).fetchone()
+                if ch_row is not None:
+                    return True
+                return self.auth.user_count() <= 1
             if owner_key_id is not None and int(owner_key_id) in owners:
                 return True
             # 若作为公共全局频道（owner_key_id=0）图标引用，允许所有已登录用户读取。
@@ -3917,6 +3973,19 @@ class PosterService:
                 channel_name=channel_name,
                 allow_critical=self._apns_config.critical_alerts_enabled,
             )
+            msg_id_val = int(msg.get("id") or 0)
+            eff_owner = int(owner_key_id) if owner_key_id is not None else int(msg.get("owner_key_id") or 0)
+            if (
+                apns_push_type == "alert"
+                and msg_id_val > 0
+                and eff_owner > 0
+                and not bool(msg.get("privacy"))
+                and not bool(msg.get("delete"))
+                and isinstance(apns_payload.get("poster"), dict)
+            ):
+                htok = self.issue_hydrate_token(msg_id_val, eff_owner)
+                if htok:
+                    apns_payload["poster"]["hydrate_token"] = htok
 
         outcomes: list[tuple[str, dict[str, Any]]] = []
         if len(matched_devices) <= 1:

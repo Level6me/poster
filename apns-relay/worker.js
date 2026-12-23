@@ -243,7 +243,33 @@ function sanitizeCollapseId(raw) {
 }
 
 function redactPayloadZeroKnowledge(payload, pushType) {
-  if (pushType !== "alert" || !payload || typeof payload !== "object") {
+  if (!payload || typeof payload !== "object") {
+    return payload;
+  }
+  if (pushType === "liveactivity") {
+    const aps = payload.aps && typeof payload.aps === "object" ? payload.aps : null;
+    if (!aps) return payload;
+    const cs = aps["content-state"] && typeof aps["content-state"] === "object" ? aps["content-state"] : null;
+    const nextAps = { ...aps };
+    if (cs) {
+      const redactedCs = {};
+      for (const [k, v] of Object.entries(cs)) {
+        if (k === "primary" || k === "metrics" || k === "compact") continue;
+        if (k === "status" || k === "summary") redactedCs[k] = "";
+        else redactedCs[k] = v;
+      }
+      nextAps["content-state"] = redactedCs;
+    }
+    if (nextAps.attributes && typeof nextAps.attributes === "object") {
+      nextAps.attributes = {
+        cardKey: String(nextAps.attributes.cardKey || ""),
+        title: "Poster",
+        channel: "",
+      };
+    }
+    return { aps: nextAps };
+  }
+  if (pushType !== "alert") {
     return payload;
   }
   const aps = payload.aps && typeof payload.aps === "object" ? payload.aps : {};
@@ -265,7 +291,7 @@ function redactPayloadZeroKnowledge(payload, pushType) {
   if (payload.poster && typeof payload.poster === "object") {
     const p = payload.poster;
     const minimalPoster = {};
-    for (const k of ["v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge"]) {
+    for (const k of ["v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge", "hydrate_token"]) {
       if (p[k] !== undefined) minimalPoster[k] = p[k];
     }
     out.poster = minimalPoster;

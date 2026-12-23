@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import logging
 import os
@@ -271,9 +272,10 @@ class PosterDB:
         row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
         if row:
             return int(row[0])
+        init_secret_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
         conn.execute(
-            "INSERT OR IGNORE INTO push_keys(name, token, channel_scope, created_at) VALUES (?,?,?,?)",
-            ("默认密钥", env_default_push_key() or ("pst_" + secrets.token_urlsafe(18)), "", time.time()),
+            "INSERT OR IGNORE INTO push_keys(name, token, channel_scope, device_secret_hash, created_at) VALUES (?,?,?,?,?)",
+            ("默认密钥", env_default_push_key() or ("pst_" + secrets.token_urlsafe(18)), "", init_secret_hash, time.time()),
         )
         row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
         return int(row[0]) if row else 0
