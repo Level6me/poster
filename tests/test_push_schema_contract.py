@@ -114,7 +114,9 @@ class PushSchemaContractTests(unittest.TestCase):
         )
         self.assertEqual(caps["PATCH /api/v1/cards/<key>"]["shorthand_overlays"], list(schema.PATCH_SHORTHAND_BLOCKS))
         self.assertEqual(caps["GET /api/app/messages?lite=1"]["kept_blocks"], list(schema.LIST_LITE_BLOCKS))
-        self.assertEqual(self.contract["clients"]["widget_live_activity"]["blocks"], ["progress"])
+        self.assertIn("progress", self.contract["clients"]["widget_live_activity"]["blocks"])
+        self.assertIn("countdown", self.contract["clients"]["widget_live_activity"]["blocks"])
+        self.assertEqual(self.contract["clients"]["widget_live_activity"]["surface_version"], 2)
         self.assertEqual(self.contract["clients"]["web_push"]["blocks"], [])
 
     # ---------- 七种块：逐块参数化 ----------

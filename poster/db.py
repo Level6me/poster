@@ -452,6 +452,16 @@ class PosterDB:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_live_activity_owner_card ON live_activity_tokens(owner_key_id, card_key, active)"
             )
+            la_cols = {r[1] for r in conn.execute("PRAGMA table_info(live_activity_tokens)").fetchall()}
+            if "token_kind" not in la_cols:
+                conn.execute("ALTER TABLE live_activity_tokens ADD COLUMN token_kind TEXT NOT NULL DEFAULT 'update'")
+            if "last_state_hash" not in la_cols:
+                conn.execute("ALTER TABLE live_activity_tokens ADD COLUMN last_state_hash TEXT NOT NULL DEFAULT ''")
+            if "last_pushed_at" not in la_cols:
+                conn.execute("ALTER TABLE live_activity_tokens ADD COLUMN last_pushed_at REAL NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_live_activity_owner_kind ON live_activity_tokens(owner_key_id, token_kind, active)"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -1025,6 +1035,7 @@ class PosterDB:
             "ends_at": float(meta.get("ends_at") or 0.0),
             "started_at": float(meta.get("started_at") or 0.0),
             "finished_at": float(meta.get("finished_at") or 0.0),
+            "surface": meta.get("surface") if isinstance(meta.get("surface"), dict) else None,
             "channel": row["channel_id"],
             "thread": row["thread"] or "",
             "title": row["title"] or "",

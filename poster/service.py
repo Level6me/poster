@@ -43,6 +43,7 @@ from .schema import (
     append_timeline_entries as _append_timeline_entries,
     build_apns_payload,
     build_live_activity_payload,
+    surface_state_hash,
     build_web_push_payload,
     derive_summary as _derive_summary,
     is_forbidden_ip as _is_forbidden_ip,
@@ -2159,12 +2160,17 @@ class PosterService:
 
     # ---------- Live Activity (ActivityKit push tokens) ----------
     def register_live_activity(self, payload: dict[str, Any], owner_key_id: int | None = None) -> dict[str, Any]:
-        """Bind a per-activity APNs push token to a Live Card, enabling background updates."""
+        """Bind a per-activity update token or global push-to-start token (iOS 17.2+)."""
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         token = normalize_apns_token(str(payload.get("apns_token") or ""))
-        card_key = _normalize_slug(str(payload.get("card_key") or ""), LIMITS["card_key"], lower=False)
-        if not card_key:
-            raise ValueError("card_key 不能为空")
+        raw_kind = str(payload.get("token_kind") or "update").strip().lower()
+        token_kind = "start" if raw_kind == "start" else "update"
+        if token_kind == "start":
+            card_key = "__start__"
+        else:
+            card_key = _normalize_slug(str(payload.get("card_key") or ""), LIMITS["card_key"], lower=False)
+            if not card_key:
+                raise ValueError("card_key 不能为空")
         env = normalize_apns_env(str(payload.get("apns_env") or ""), default=self._apns_config.default_env)
         bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
         device_id = str(payload.get("device_id") or "").strip()[:80]
@@ -2177,23 +2183,31 @@ class PosterService:
             if existing:
                 token_id = str(existing["id"])
                 conn.execute(
-                    "UPDATE live_activity_tokens SET apns_env=?, bundle_id=?, device_id=?, active=1, "
-                    "last_seen_at=?, last_error='' WHERE id=?",
-                    (env, bundle_id, device_id, now, token_id),
+                    "UPDATE live_activity_tokens SET apns_env=?, bundle_id=?, device_id=?, token_kind=?, "
+                    "active=1, last_seen_at=?, last_error='' WHERE id=?",
+                    (env, bundle_id, device_id, token_kind, now, token_id),
                 )
             else:
                 token_id = "lat_" + secrets.token_hex(6)
                 conn.execute(
                     "INSERT INTO live_activity_tokens(id, owner_key_id, apns_token, apns_env, bundle_id, card_key, "
-                    "device_id, active, created_at, last_seen_at) VALUES (?,?,?,?,?,?,?,1,?,?)",
-                    (token_id, owner, token, env, bundle_id, card_key, device_id, now, now),
+                    "device_id, token_kind, active, created_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,1,?,?)",
+                    (token_id, owner, token, env, bundle_id, card_key, device_id, token_kind, now, now),
                 )
-            # ActivityKit 的 token 只对应一个活动；同一 token 改绑其它卡片时旧绑定失效。
-            conn.execute(
-                "UPDATE live_activity_tokens SET active=0 WHERE owner_key_id=? AND apns_token=? AND card_key<>?",
-                (owner, token, card_key),
-            )
-        return {"ok": True, "id": token_id, "card_key": card_key, "apns_env": env}
+            if token_kind == "start" and device_id:
+                # 同一设备只保留最新一条 push-to-start token。
+                conn.execute(
+                    "UPDATE live_activity_tokens SET active=0 WHERE owner_key_id=? AND token_kind='start' "
+                    "AND device_id=? AND id<>?",
+                    (owner, device_id, token_id),
+                )
+            else:
+                # ActivityKit 的 update token 只对应一个活动；同一 token 改绑其它卡片时旧绑定失效。
+                conn.execute(
+                    "UPDATE live_activity_tokens SET active=0 WHERE owner_key_id=? AND apns_token=? AND card_key<>?",
+                    (owner, token, card_key),
+                )
+        return {"ok": True, "id": token_id, "card_key": card_key, "token_kind": token_kind, "apns_env": env}
 
     def unregister_live_activity(
         self, apns_token: str, card_key: str = "", owner_key_id: int | None = None
@@ -2223,27 +2237,63 @@ class PosterService:
     def _dispatch_live_activity_updates(
         self, msg: dict[str, Any], *, sync_delivery: bool, owner_key_id: int | None = None
     ) -> dict[str, Any]:
-        """Send silent Live Activity content-state updates to every registered token for this card."""
+        """Send Live Activity start/update/end pushes with state-hash deduplication & privacy enforcement."""
         card_key = str(msg.get("card_key") or "")
         if not card_key:
-            return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0}
+            return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0, "skipped": 0}
+        meta = msg.get("meta") if isinstance(msg.get("meta"), dict) else {}
+        surf_cfg = msg.get("surface") if isinstance(msg.get("surface"), dict) else (
+            meta.get("surface") if isinstance(meta.get("surface"), dict) else {}
+        )
+        la_mode = str(surf_cfg.get("live_activity") or "auto").strip().lower()
+        surface_disabled = (surf_cfg.get("enabled") is False) or (la_mode == "none")
+        is_privacy = bool(msg.get("privacy"))
+        is_delete = bool(msg.get("delete"))
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
 
         def work() -> dict[str, Any]:
             with self.db.tx(write=False) as conn:
                 rows = conn.execute(
-                    "SELECT * FROM live_activity_tokens WHERE owner_key_id=? AND card_key=? AND active=1",
+                    "SELECT * FROM live_activity_tokens WHERE owner_key_id=? AND card_key=? AND token_kind='update' AND active=1",
                     (owner, card_key),
                 ).fetchall()
                 tokens = [dict(r) for r in rows]
-            if not tokens:
-                return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0}
 
-            event = "end" if msg.get("delete") else "update"
-            payload = build_live_activity_payload(msg, event=event)
-            sent = failed = gone = 0
+                # 若当前卡片无活跃 update token，且非私密/未禁用，允许在显式 start 时通过 push-to-start 远端拉起。
+                use_start_tokens = False
+                if not tokens and not is_delete and not is_privacy and not surface_disabled and la_mode == "start":
+                    start_rows = conn.execute(
+                        "SELECT * FROM live_activity_tokens WHERE owner_key_id=? AND token_kind='start' AND active=1",
+                        (owner,),
+                    ).fetchall()
+                    tokens = [dict(r) for r in start_rows]
+                    use_start_tokens = bool(tokens)
+
+            if not tokens:
+                return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0, "skipped": 0}
+
+            if is_delete or is_privacy or surface_disabled or la_mode == "end":
+                event = "end"
+            elif use_start_tokens:
+                event = "start"
+            else:
+                event = "update"
+
+            now_ts = time.time()
+            payload = build_live_activity_payload(msg, event=event, now=now_ts)
+            cs = payload.get("aps", {}).get("content-state") or {}
+            state_hash = surface_state_hash(cs)
+            is_terminal = event in {"start", "end"} or str(cs.get("state") or "") in {"completed", "failed"}
+            priority = 10 if is_terminal else 5
+
+            sent = failed = gone = skipped = 0
             gone_tokens: list[str] = []
+            updated_ids: list[tuple[str, float, str]] = []
             for row in tokens:
+                if event == "update" and not is_terminal:
+                    if str(row.get("last_state_hash") or "") == state_hash:
+                        skipped += 1
+                        continue
                 result = self._send_apns_push(
                     device_token=str(row["apns_token"]),
                     payload=payload,
@@ -2251,24 +2301,32 @@ class PosterService:
                     apns_env=str(row.get("apns_env") or self._apns_config.default_env),
                     bundle_id=str(row.get("bundle_id") or ""),
                     push_type="liveactivity",
-                    priority=10 if event == "end" else 5,
+                    priority=priority,
                     collapse_id=f"la-{card_key}",
                 )
                 if result.get("ok"):
                     sent += 1
+                    if not use_start_tokens:
+                        updated_ids.append((state_hash, now_ts, str(row["id"])))
                 else:
                     failed += 1
                     if result.get("gone"):
                         gone += 1
                         gone_tokens.append(str(row["apns_token"]))
-            if gone_tokens:
+            if updated_ids or gone_tokens:
                 with self.db.tx(write=True) as conn:
-                    conn.executemany(
-                        "UPDATE live_activity_tokens SET active=0, last_error='APNsGone' "
-                        "WHERE owner_key_id=? AND apns_token=?",
-                        [(owner, t) for t in gone_tokens],
-                    )
-            return {"dispatched": len(tokens), "sent": sent, "failed": failed, "gone": gone}
+                    if updated_ids:
+                        conn.executemany(
+                            "UPDATE live_activity_tokens SET last_state_hash=?, last_pushed_at=? WHERE id=?",
+                            updated_ids,
+                        )
+                    if gone_tokens:
+                        conn.executemany(
+                            "UPDATE live_activity_tokens SET active=0, last_error='APNsGone' "
+                            "WHERE owner_key_id=? AND apns_token=?",
+                            [(owner, t) for t in gone_tokens],
+                        )
+            return {"dispatched": len(tokens), "sent": sent, "failed": failed, "gone": gone, "skipped": skipped}
 
         if sync_delivery:
             return work()

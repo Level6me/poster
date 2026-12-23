@@ -2804,6 +2804,18 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
+            if path == "/api/app/devices/live-activity/start-token":
+                if not self._require_mailbox_write(owner, is_admin):
+                    return
+                if not self._require_device_binding_proof(owner, is_admin, body):
+                    return
+                try:
+                    la_body = {k: v for k, v in body.items() if k != "device_secret"}
+                    la_body["token_kind"] = "start"
+                    self._respond_json(200, self.svc.register_live_activity(la_body, owner_key_id=owner))
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
             if path == "/api/app/devices/live-activity/unregister":
                 if not self._require_mailbox_write(owner, is_admin):
                     return

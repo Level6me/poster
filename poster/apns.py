@@ -358,8 +358,13 @@ def _get_relay_httpx_client() -> Any:
 
 
 def redact_apns_payload_for_relay(payload: dict[str, Any], *, push_type: str = "alert") -> dict[str, Any]:
-    """Strip plaintext body/media from alert payload when zero-knowledge relay mode is enabled."""
-    if push_type != "alert" or not isinstance(payload, dict):
+    """Strip plaintext body/media from alert or liveactivity payload when zero-knowledge relay mode is enabled."""
+    if not isinstance(payload, dict):
+        return payload
+    if push_type == "liveactivity":
+        from .schema import redact_live_activity_payload_for_relay
+        return redact_live_activity_payload_for_relay(payload)
+    if push_type != "alert":
         return payload
     aps = payload.get("aps") if isinstance(payload.get("aps"), dict) else {}
     next_aps: dict[str, Any] = {
