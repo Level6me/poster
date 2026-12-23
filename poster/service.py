@@ -326,15 +326,15 @@ _NAMED_TZ_FALLBACK_OFFSETS: dict[str, int] = {
 }
 
 
-def _resolve_quiet_tz():
-    tz_name = (os.getenv("POSTER_TZ") or os.getenv("TZ") or "").strip()
+def _resolve_quiet_tz(tz_override: str = ""):
+    tz_name = (tz_override or os.getenv("POSTER_TZ") or os.getenv("TZ") or "").strip()
     if not tz_name:
         return None
     if ZoneInfo is not None:
         try:
             return ZoneInfo(tz_name)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Invalid ZoneInfo %r, falling back: %s", tz_name, exc)
     if tz_name in _NAMED_TZ_FALLBACK_OFFSETS:
         return timezone(timedelta(seconds=_NAMED_TZ_FALLBACK_OFFSETS[tz_name]))
     m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_name, flags=re.IGNORECASE)
@@ -347,13 +347,19 @@ def _resolve_quiet_tz():
     return None
 
 
-def _in_quiet_window(start_hhmm: str, end_hhmm: str, now_ts: float | None = None) -> bool:
+def _in_quiet_window(
+    start_hhmm: str,
+    end_hhmm: str,
+    now_ts: float | None = None,
+    *,
+    tz_name: str = "",
+) -> bool:
     if not (_HHMM_RE.match(start_hhmm or "") and _HHMM_RE.match(end_hhmm or "")):
         return False
     if start_hhmm == end_hhmm:
         return False
     ts = now_ts or time.time()
-    tz = _resolve_quiet_tz()
+    tz = _resolve_quiet_tz(tz_name)
     if tz is not None:
         now_hm = datetime.fromtimestamp(ts, tz=tz).strftime("%H:%M")
     else:
@@ -2557,8 +2563,18 @@ class PosterService:
             raise ValueError("消息内容不能为空（需至少提供 title / body / blocks / image 之一）")
 
         expires_at = (now + p["ttl"]) if p["ttl"] > 0 else 0.0
+        # 零知识中继盲盒回源依赖真实入库 message_id：若开启了零知识中继且 is_archive=False，
+        # 自动转为 120s 短命暂存，避免 NSE 拿 id=0 回源 404 导致正文丢失。
+        zk_relay_ephemeral = (
+            not p["is_archive"]
+            and p["kind"] != "live_card"
+            and self._apns_config.delivery_mode == "relay"
+            and self._apns_config.relay_zero_knowledge
+        )
+        if zk_relay_ephemeral and expires_at <= 0:
+            expires_at = now + 120.0
         # Non-archived ephemeral message: still push Web Push without storing in inbox
-        if not p["is_archive"] and p["kind"] != "live_card":
+        if not p["is_archive"] and p["kind"] != "live_card" and not zk_relay_ephemeral:
             ephemeral = {
                 "id": 0,
                 "kind": "message",
@@ -2609,13 +2625,13 @@ class PosterService:
             effective_level = p["level"]
             q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
             q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
-            if not q_start and not q_end:
-                uid = self.auth.user_id_for_owner_key(owner)
-                if uid:
-                    g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
-                    if g_enabled and g_start and g_end:
-                        q_start, q_end = g_start, g_end
-            if effective_level == "active" and _in_quiet_window(q_start, q_end, now):
+            uid = self.auth.user_id_for_owner_key(owner)
+            user_tz = self.auth.get_user_timezone(uid) if uid else ""
+            if not q_start and not q_end and uid:
+                g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
+                if g_enabled and g_start and g_end:
+                    q_start, q_end = g_start, g_end
+            if effective_level == "active" and _in_quiet_window(q_start, q_end, now, tz_name=user_tz):
                 effective_level = "passive"
 
             existing = None
@@ -3144,7 +3160,13 @@ class PosterService:
         )
         q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
         q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
-        if effective_level == "active" and _in_quiet_window(q_start, q_end, now):
+        uid = self.auth.user_id_for_owner_key(owner)
+        user_tz = self.auth.get_user_timezone(uid) if uid else ""
+        if not q_start and not q_end and uid:
+            g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
+            if g_enabled and g_start and g_end:
+                q_start, q_end = g_start, g_end
+        if effective_level == "active" and _in_quiet_window(q_start, q_end, now, tz_name=user_tz):
             effective_level = "passive"
 
         should_notify = notify_flag and effective_level != "passive"
@@ -3243,6 +3265,13 @@ class PosterService:
                 "level": "passive",
             }
             self._dispatch_push_async(retract_msg, [], False, sync_delivery=sync_delivery, owner_key_id=eff_owner)
+        # 删除实时卡时同步向所有设备的灵动岛 / 锁屏实时活动发送 APNs end 事件，防止僵尸岛残留。
+        if kind_val == "live_card" and ck:
+            self._dispatch_live_activity_updates(
+                {"card_key": ck, "delete": True, "updatedAt": time.time()},
+                sync_delivery=sync_delivery,
+                owner_key_id=eff_owner,
+            )
         return True
 
     # ---------- Queries & Client Mutations ----------
@@ -3537,11 +3566,11 @@ class PosterService:
             if not row:
                 return None
             if action == "read":
-                conn.execute("UPDATE messages SET is_read=1 WHERE id=?", (msg_id,))
+                conn.execute("UPDATE messages SET is_read=1, read_at=? WHERE id=?", (now, msg_id))
                 with self._read_grace_lock:
                     self._read_grace[msg_id] = now
             elif action == "unread":
-                conn.execute("UPDATE messages SET is_read=0 WHERE id=?", (msg_id,))
+                conn.execute("UPDATE messages SET is_read=0, read_at=0 WHERE id=?", (msg_id,))
             elif action == "star":
                 conn.execute("UPDATE messages SET starred=? WHERE id=?", (0 if row["starred"] else 1, msg_id))
             elif action == "pin":
@@ -3583,20 +3612,21 @@ class PosterService:
         # admin 全量视图（owner_key_id=None）不能清空所有信箱：默认只作用于默认信箱。
         owner = self.default_owner_key_id() if owner_key_id is None else int(owner_key_id)
         owner_tail: list[Any] = [owner]
+        now = time.time()
         with self.db.tx(write=True) as conn:
             if channel_id:
                 subtree_ids = self._channel_subtree_ids(conn, channel_id)
                 ph = ",".join("?" for _ in subtree_ids)
                 cur = conn.execute(
-                    f"UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' "
+                    f"UPDATE messages SET is_read=1, read_at=? WHERE is_read=0 AND kind='message' "
                     f"AND channel_id IN ({ph}) "
                     f"AND owner_key_id = ?",
-                    [*subtree_ids, *owner_tail],
+                    [now, *subtree_ids, *owner_tail],
                 )
             else:
                 cur = conn.execute(
-                    "UPDATE messages SET is_read=1 WHERE is_read=0 AND kind='message' AND owner_key_id = ?",
-                    owner_tail,
+                    "UPDATE messages SET is_read=1, read_at=? WHERE is_read=0 AND kind='message' AND owner_key_id = ?",
+                    [now, *owner_tail],
                 )
             unread = self.unread_count(conn, owner_key_id=owner)
             count = cur.rowcount
@@ -4044,12 +4074,14 @@ class PosterService:
         read_burn_ready: set[str] = set()
         read_blocked: set[str] = set()
         with self.db.tx(write=False) as conn:
-            for r in conn.execute("SELECT id, is_read, pinned, starred, read_later_at, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
+            for r in conn.execute("SELECT id, is_read, read_at, pinned, starred, read_later_at, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
                 mid = int(r["id"])
                 is_prot = bool(r["pinned"]) or bool(r["starred"]) or (float(r["read_later_at"] or 0) > 0)
                 is_unread = not bool(r["is_read"])
                 with self._read_grace_lock:
-                    grace_start = self._read_grace.get(mid)
+                    mem_grace = self._read_grace.get(mid)
+                db_read_at = float(r["read_at"] or 0.0)
+                grace_start = mem_grace if mem_grace is not None else (db_read_at if db_read_at > 0.0 else None)
                 in_read_grace = (grace_start is not None) and ((now - grace_start) < burn_after_read_seconds)
                 found: set[str] = set()
                 for col_val in (r["icon"], r["image"], r["images_json"], r["body"], r["blocks_json"]):

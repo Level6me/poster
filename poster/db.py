@@ -594,6 +594,8 @@ class PosterDB:
             msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "read_later_at" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN read_later_at REAL NOT NULL DEFAULT 0")
+            if "read_at" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN read_at REAL NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_read_later ON messages(owner_key_id, read_later_at DESC)"
             )
@@ -1073,6 +1075,9 @@ class PosterDB:
             "updated_at": row["updated_at"],
         }
         if msg_dict["kind"] == "live_card":
-            from .schema import derive_surface_projection
+            from .schema import derive_surface_projection, extract_widget_mini_graphics
             msg_dict["surface_projection"] = derive_surface_projection(msg_dict)
+            graphics = extract_widget_mini_graphics(msg_dict)
+            if graphics:
+                msg_dict["surface_graphics"] = graphics
         return msg_dict

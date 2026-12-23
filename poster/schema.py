@@ -3544,6 +3544,62 @@ def derive_surface_projection(
     return content_state
 
 
+def _downsample_series(values: list[float], limit: int = 16) -> list[float]:
+    if len(values) <= limit or limit < 2:
+        return [round(v, 3) for v in values]
+    step = (len(values) - 1) / (limit - 1)
+    out: list[float] = []
+    for i in range(limit):
+        idx = min(len(values) - 1, int(round(i * step)))
+        out.append(round(values[idx], 3))
+    return out
+
+
+def extract_widget_mini_graphics(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract ultra-compact sparkline (<=16 pts) and status_points (<=24 bars) for Home Screen widgets.
+
+    Computed server-side before `lite=1` trims `chart`/`node_grid` blocks so widgets never lose graphics.
+    """
+    if bool(msg.get("privacy")):
+        return None
+    blocks = _flatten_surface_blocks(msg.get("blocks"))
+    sparkline: list[float] | None = None
+    status_points: list[int] | None = None
+    code_map = {"ok": 0, "warn": 1, "down": 2}
+
+    for blk in blocks:
+        btype = str(blk.get("type") or "")
+        if sparkline is None:
+            if btype == "hero_kpi" and isinstance(blk.get("sparkline"), list):
+                pts = [float(x) for x in blk["sparkline"] if isinstance(x, (int, float))]
+                if len(pts) >= 2:
+                    sparkline = _downsample_series(pts, 16)
+            elif btype == "chart" and isinstance(blk.get("series"), list) and blk["series"]:
+                s0 = blk["series"][0]
+                if isinstance(s0, dict) and isinstance(s0.get("values"), list):
+                    pts = [float(x) for x in s0["values"] if isinstance(x, (int, float))]
+                    if len(pts) >= 2:
+                        sparkline = _downsample_series(pts, 16)
+        if status_points is None:
+            if btype == "status_strip" and isinstance(blk.get("points"), list) and blk["points"]:
+                status_points = [code_map.get(str(p).lower(), 3) for p in blk["points"][-24:]]
+            elif btype == "node_grid" and isinstance(blk.get("items"), list) and blk["items"]:
+                status_points = [
+                    code_map.get(str(it.get("status") or "").lower(), 3)
+                    for it in blk["items"][:24]
+                    if isinstance(it, dict)
+                ]
+        if sparkline is not None and status_points is not None:
+            break
+
+    out: dict[str, Any] = {}
+    if sparkline:
+        out["sparkline"] = sparkline
+    if status_points:
+        out["status_points"] = status_points
+    return out or None
+
+
 def surface_state_hash(content_state: dict[str, Any]) -> str:
     """Compute a deterministic digest of a Live Activity content-state (ignoring updatedAt) for deduplication."""
     stable = {k: v for k, v in content_state.items() if k != "updatedAt"}

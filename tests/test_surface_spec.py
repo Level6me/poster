@@ -357,6 +357,56 @@ class TestLiveActivityDedupeAndStartToken(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(cnt, 0)
 
+    def test_delete_live_card_dispatches_live_activity_end_and_lite_keeps_graphics(self) -> None:
+        created = self.svc.push({
+            "kind": "live_card",
+            "card_key": "chart-card-1",
+            "title": "延迟曲线",
+            "blocks": [
+                {"type": "chart", "unit": "ms", "series": [{"key": "p99", "values": list(range(1, 30))}]},
+                {"type": "node_grid", "items": [{"name": "n1", "status": "ok"}, {"name": "n2", "status": "down"}]},
+            ],
+        }, sync_delivery=True)
+        # lite=1 裁剪了 chart/node_grid 块，但必须保留服务端预提取的 surface_graphics
+        lite_items = self.svc.list_messages(kind="live_card", lite=True)["items"]
+        target = next(m for m in lite_items if m["card_key"] == "chart-card-1")
+        self.assertEqual(len(target["surface_graphics"]["sparkline"]), 16)
+        self.assertEqual(target["surface_graphics"]["status_points"], [0, 2])
+
+        # 注册 update token 后删除实时卡，必须触发 APNs event="end"
+        self.svc.register_live_activity({"apns_token": "d" * 64, "card_key": "chart-card-1"})
+        calls: list[dict] = []
+        with mock.patch.object(self.svc, "_send_apns_push", side_effect=lambda **kw: (calls.append(kw) or {"ok": True})):
+            ok = self.svc.delete_by_key_or_id(str(created["message"]["id"]), sync_delivery=True)
+            self.assertTrue(ok)
+            self.assertTrue(any(c["push_type"] == "liveactivity" and c["payload"]["aps"]["event"] == "end" for c in calls))
+
+    def test_read_at_persists_burn_grace_and_zk_ephemeral_fallback(self) -> None:
+        from poster.apns import APNsConfig
+        from poster.service import _in_quiet_window
+
+        # 个人时区静音时段校验：UTC 04:00 = UTC+8 12:00（非静音） vs UTC-8 20:00（若设 19:00-23:00 则静音）
+        ts_utc_04 = 1_750_046_400.0  # 2025-06-16 04:00:00 UTC
+        self.assertFalse(_in_quiet_window("19:00", "23:00", ts_utc_04, tz_name="Asia/Shanghai"))
+        self.assertTrue(_in_quiet_window("19:00", "23:00", ts_utc_04, tz_name="UTC-8"))
+
+        # 标已读持久化 read_at
+        res = self.svc.push({"title": "读后留存测试", "body": "ok"})
+        mid = res["message"]["id"]
+        self.svc.mutate_message(mid, "read")
+        with self.db.tx(write=False) as conn:
+            read_at = conn.execute("SELECT read_at FROM messages WHERE id=?", (mid,)).fetchone()[0]
+            self.assertGreater(float(read_at), 0.0)
+
+        # 零知识中继模式下 is_archive=False 自动转为短命暂存（避免 id=0 NSE 回源 404）
+        self.svc._apns_config = APNsConfig(
+            relay_url="https://poster-apns.012343210.xyz/v1/apns",
+            relay_zero_knowledge=True,
+        )
+        zk_res = self.svc.push({"title": "临时零知识消息", "body": "secret", "is_archive": False})
+        self.assertGreater(zk_res["message"]["id"], 0)
+        self.assertGreater(zk_res["message"]["expires_at"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
