@@ -989,7 +989,9 @@ class PosterService:
             for table in ("card_history", "devices", "live_activity_tokens", "media_owners"):
                 conn.execute(f"DELETE FROM {table} WHERE owner_key_id=?", (key_id,))
             conn.execute("DELETE FROM channels WHERE owner_key_id=? AND id != 'default'", (key_id,))
-            for sr in conn.execute("SELECT id, payload_json FROM scheduled_pushes").fetchall():
+            # 优先走 owner_key_id 索引直删（O(log N)），仅对旧库 owner_key_id=0 遗留行做兼容兜底。
+            conn.execute("DELETE FROM scheduled_pushes WHERE owner_key_id=?", (key_id,))
+            for sr in conn.execute("SELECT id, payload_json FROM scheduled_pushes WHERE owner_key_id=0").fetchall():
                 try:
                     obj = json.loads(str(sr["payload_json"] or "{}"))
                     meta = obj.get("__poster_meta__") if isinstance(obj, dict) else None
@@ -2530,8 +2532,8 @@ class PosterService:
             }
             with self.db.tx(write=True) as conn:
                 cur = conn.execute(
-                    "INSERT INTO scheduled_pushes(payload_json, run_at, status, created_at) VALUES (?,?,'pending',?)",
-                    (json.dumps(envelope, ensure_ascii=False), p["schedule_at"], now),
+                    "INSERT INTO scheduled_pushes(payload_json, run_at, status, created_at, owner_key_id) VALUES (?,?,'pending',?,?)",
+                    (json.dumps(envelope, ensure_ascii=False), p["schedule_at"], now, int(owner)),
                 )
             self._wake_bg()
             return {"ok": True, "scheduled": True, "schedule_id": cur.lastrowid, "run_at": p["schedule_at"]}

@@ -318,6 +318,45 @@ class TestLiveActivityDedupeAndStartToken(unittest.TestCase):
             self.assertEqual(calls[-1]["payload"]["aps"]["event"], "end")
             self.assertEqual(calls[-1]["priority"], 10)
 
+    def test_explicit_block_id_and_server_surface_projection(self) -> None:
+        # 多块卡片中存在高优先级 countdown，但服务端显式绑定 surface.block_id="cpu-kpi"，必须精确命中该块。
+        created = self.svc.push({
+            "kind": "live_card",
+            "card_key": "explicit-bid-1",
+            "title": "多块看板",
+            "surface": {"block_id": "cpu-kpi"},
+            "blocks": [
+                {"type": "countdown", "id": "cd-1", "label": "维护倒计时", "target_ts": 1_800_000_000, "mode": "countdown"},
+                {"type": "hero_kpi", "id": "cpu-kpi", "label": "CPU", "value": "37", "unit": "%", "delta": "-2%"},
+            ],
+        }, sync_delivery=True)
+        msg = created["message"]
+        self.assertEqual(msg["surface"]["block_id"], "cpu-kpi")
+        proj = msg["surface_projection"]
+        self.assertEqual(proj["template"], "kpi")
+        self.assertEqual(proj["primary"]["value"], "37%")
+        self.assertEqual(proj["compact"]["trailing"], "37%")
+
+    def test_scheduled_push_owner_key_id_index_cleanup(self) -> None:
+        k2 = self.svc.create_push_key("temp-sched-key")
+        self.svc.push({
+            "title": "定时任务测试",
+            "schedule_at": 1_900_000_000,
+        }, owner_key_id=k2["id"])
+        with self.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT owner_key_id FROM scheduled_pushes WHERE owner_key_id=?",
+                (k2["id"],),
+            ).fetchone()
+            self.assertIsNotNone(row)
+        self.svc.delete_push_key(k2["id"])
+        with self.db.tx(write=False) as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM scheduled_pushes WHERE owner_key_id=?",
+                (k2["id"],),
+            ).fetchone()[0]
+            self.assertEqual(cnt, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

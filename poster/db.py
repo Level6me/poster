@@ -734,6 +734,12 @@ class PosterDB:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_pushes(status, run_at)"
             )
+            sched_cols = {r[1] for r in conn.execute("PRAGMA table_info(scheduled_pushes)").fetchall()}
+            if "owner_key_id" not in sched_cols:
+                conn.execute("ALTER TABLE scheduled_pushes ADD COLUMN owner_key_id INTEGER NOT NULL DEFAULT 0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scheduled_owner ON scheduled_pushes(owner_key_id)"
+            )
 
             # Passwordless Passkey Auth & Multi-Device Real-time Sync tables
             conn.execute(
@@ -1017,7 +1023,7 @@ class PosterDB:
         if not isinstance(meta, dict):
             meta = {}
 
-        return {
+        msg_dict = {
             "id": row["id"],
             "owner_key_id": owner_key_id,
             "kind": row["kind"],
@@ -1066,3 +1072,7 @@ class PosterDB:
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
+        if msg_dict["kind"] == "live_card":
+            from .schema import derive_surface_projection
+            msg_dict["surface_projection"] = derive_surface_projection(msg_dict)
+        return msg_dict

@@ -1246,9 +1246,10 @@
       ],
       "driver": {
         "live_activity_background": "server_apns_push",
-        "live_activity_foreground": "app_isomorphic_projection",
-        "widgets": "app_adaptive_snapshot"
+        "live_activity_foreground": "server_projection_with_app_fallback",
+        "widgets": "server_projection_with_app_adaptive_snapshot"
       },
+      "explicit_binding": "surface.block_id（显式指定卡片内某块 id 优先投影，杜绝多块卡片自动筛选误判）",
       "fields": [
         "percent",
         "status",
