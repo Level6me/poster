@@ -537,6 +537,7 @@ const bufToB64 = buf => {{
   return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');
 }};
 const pad2 = n => String(n).padStart(2, '0');
+const encodeJsAttr = s => encodeURIComponent(String(s ?? '')).replace(/'/g, '%27');
 function formatLocalDateTime(ts) {{
   if (ts === null || ts === undefined || ts === '' || ts === 0 || ts === '0') return '';
   let d;
@@ -1076,7 +1077,7 @@ function renderDevicesTable() {{
       ? '<span class="tag accent">APNs</span>'
       : (isAppOnly ? '<span class="tag neutral">应用在线</span>' : '<span class="tag neutral">WebPush</span>');
     const tag = !d.active ? '<span class="tag danger">离线</span>' : (d.muted ? '<span class="tag warning">已静音</span>' : '<span class="tag success">● 在线</span>');
-    const encId = encodeURIComponent(d.id);
+    const encId = encodeJsAttr(d.id);
     const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>
@@ -1132,7 +1133,7 @@ async function loadSessions() {{
       <td class="mono">${{escapeHtml(s.ip || '—')}}</td>
       <td>${{timeCell(s.last_seen_at)}}</td>
       <td>${{timeCell(s.expires_at)}}</td>
-      <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeURIComponent(s.id)}}')">强制下线</button></td>
+      <td class="col-right"><button class="action-btn danger" onclick="revokeSess('${{encodeJsAttr(s.id)}}')">强制下线</button></td>
     </tr>`;
   }}).join('');
 }}
@@ -1155,7 +1156,7 @@ async function loadInvites() {{
     <td>${{escapeHtml(INVITE_PURPOSE_LABEL[i.purpose] || i.purpose)}}</td>
     <td>${{escapeHtml(i.note || '—')}}</td>
     <td>${{timeCell(i.expires_at)}}</td>
-    <td class="col-right"><button class="action-btn danger" onclick="revokeInv('${{encodeURIComponent(i.id)}}')">作废</button></td>
+    <td class="col-right"><button class="action-btn danger" onclick="revokeInv('${{encodeJsAttr(i.id)}}')">作废</button></td>
   </tr>`).join('');
 }}
 function openInviteModal() {{
