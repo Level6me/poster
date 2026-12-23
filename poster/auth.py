@@ -93,10 +93,11 @@ class SessionPrincipal:
 class AuthManager:
     """Passwordless Passkey auth + dual-token sessions + multi-device delta sync."""
 
-    def __init__(self, db: PosterDB, session_secret: bytes, hub: Any = None):
+    def __init__(self, db: PosterDB, session_secret: bytes, hub: Any = None, on_keys_changed: Any = None):
         self.db = db
         self.session_secret = session_secret
         self.hub = hub
+        self._on_keys_changed = on_keys_changed
         # 热路径内存缓存：消除每次 HTTP 请求对 users / user_sessions / push_keys 的 3 次 SQLite 读。
         self._cache_lock = threading.Lock()
         self._user_cache: dict[int, tuple[float, dict[str, Any], tuple[int, ...]]] = {}
@@ -284,9 +285,10 @@ class AuthManager:
                 conn.execute("UPDATE push_keys SET user_id=? WHERE user_id=0", (int(user_id),))
                 return int(unowned[0]["id"])
         token = "pst_" + secrets.token_urlsafe(18)
+        init_secret_hash = _sha256_hex(secrets.token_urlsafe(32))
         cur = conn.execute(
-            "INSERT INTO push_keys(name, token, channel_scope, created_at, user_id) VALUES (?,?,?,?,?)",
-            (f"{username} 默认密钥", token, "", time.time(), int(user_id)),
+            "INSERT INTO push_keys(name, token, channel_scope, device_secret_hash, created_at, user_id) VALUES (?,?,?,?,?,?)",
+            (f"{username} 默认密钥", token, "", init_secret_hash, time.time(), int(user_id)),
         )
         return int(cur.lastrowid)
 
@@ -782,6 +784,7 @@ class AuthManager:
         *,
         pkce_verifier: str = "",
         redirect_uri: str = "",
+        require_pkce: bool = False,
     ) -> dict[str, Any] | None:
         raw = str(code or "").strip()
         if not raw.startswith("pac_"):
@@ -799,6 +802,8 @@ class AuthManager:
                 if str(redirect_uri).strip() != str(row["redirect_uri"] or ""):
                     return None
             expected_challenge = str(row["pkce_challenge"] or "")
+            if require_pkce and not expected_challenge:
+                return None
             if expected_challenge:
                 verifier = str(pkce_verifier or "").strip()
                 if not verifier:
@@ -1871,15 +1876,37 @@ class AuthManager:
                 str(r["id"])
                 for r in conn.execute("SELECT id FROM user_sessions WHERE user_id=? AND revoked_at=0", (uid,)).fetchall()
             ]
+            key_ids = [
+                int(r["id"])
+                for r in conn.execute("SELECT id FROM push_keys WHERE user_id=?", (uid,)).fetchall()
+            ]
             conn.execute("DELETE FROM passkeys WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_sessions WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_preferences WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_view_history WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM sync_events WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM auth_challenges WHERE user_id=?", (uid,))
-            conn.execute("UPDATE push_keys SET user_id=0 WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM auth_codes WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM auth_invites WHERE target_user_id=?", (uid,))
+            for kid in key_ids:
+                msg_ids = [
+                    int(r[0])
+                    for r in conn.execute("SELECT id FROM messages WHERE owner_key_id=?", (kid,)).fetchall()
+                ]
+                conn.execute("DELETE FROM messages WHERE owner_key_id=?", (kid,))
+                for mid in msg_ids:
+                    conn.execute("DELETE FROM messages_fts WHERE rowid=?", (mid,))
+                for table in ("card_history", "devices", "live_activity_tokens", "media_owners", "scheduled_pushes"):
+                    conn.execute(f"DELETE FROM {table} WHERE owner_key_id=?", (kid,))
+                conn.execute("DELETE FROM channels WHERE owner_key_id=? AND id != 'default'", (kid,))
+                conn.execute("DELETE FROM push_keys WHERE id=?", (kid,))
             conn.execute("DELETE FROM users WHERE id=?", (uid,))
         self.invalidate_user_cache(uid)
+        if callable(self._on_keys_changed):
+            try:
+                self._on_keys_changed()
+            except Exception:
+                pass
         for sid in sids:
             self._notify_session_revoked(uid, sid)
         return True
