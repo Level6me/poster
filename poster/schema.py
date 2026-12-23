@@ -838,11 +838,12 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "live_activity_modes": list(SURFACE_LIVE_ACTIVITY_MODES),
             "block_tiers": {k: list(v) for k, v in SURFACE_BLOCK_TIERS.items()},
             "limits": dict(SURFACE_LIMITS),
+            "explicit_binding": "surface.block_id（显式指定卡片内某块 id 优先投影，杜绝多块卡片自动筛选误判）",
             "filter": "kind == live_card && !privacy && surface.enabled != false 的前 12 张活跃/置顶实时卡",
             "driver": {
                 "live_activity_background": "server_apns_push",
-                "live_activity_foreground": "app_isomorphic_projection",
-                "widgets": "app_adaptive_snapshot",
+                "live_activity_foreground": "server_projection_with_app_fallback",
+                "widgets": "server_projection_with_app_adaptive_snapshot",
             },
         },
     },
@@ -3080,6 +3081,13 @@ def normalize_surface_config(
             out["template"] = tpl
         elif not tpl:
             out.pop("template", None)
+    bid_raw = raw.get("block_id") if "block_id" in raw else raw.get("blockId")
+    if bid_raw is not None:
+        bid = sanitize_single_line(bid_raw, LIMITS["block_id"])
+        if bid:
+            out["block_id"] = bid
+        else:
+            out.pop("block_id", None)
     if "icon" in raw and raw["icon"] is not None:
         ic = sanitize_single_line(raw["icon"], SURFACE_LIMITS["icon"]).lower()
         if ic and _SURFACE_ICON_RE.fullmatch(ic):
@@ -3221,6 +3229,12 @@ def derive_surface_projection(
         tone = "accent"
 
     blocks = _flatten_surface_blocks(msg.get("blocks"))
+    # 若服务端显式指定了 surface.block_id，优先仅使用目标块参与主视觉投影（杜绝多块卡片自动筛选误判）。
+    target_block_id = str(surf_cfg.get("block_id") or "").strip()
+    if target_block_id:
+        pinned_blocks = [b for b in blocks if str(b.get("id") or "").strip() == target_block_id]
+        if pinned_blocks:
+            blocks = pinned_blocks
     by_type: dict[str, list[dict[str, Any]]] = {}
     for blk in blocks:
         bt = str(blk.get("type") or "")

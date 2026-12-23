@@ -316,8 +316,8 @@ def close_apns_clients() -> None:
     for client in clients:
         try:
             client.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to close APNs httpx client: %s", exc)
 
 
 def _sanitize_collapse_id(collapse_id: str) -> str:
@@ -334,8 +334,8 @@ def _parse_apns_reason(text: str) -> str:
         data = json.loads(text)
         if isinstance(data, dict):
             return str(data.get("reason") or "").strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed to parse APNs reason JSON: %s", exc)
     return ""
 
 
