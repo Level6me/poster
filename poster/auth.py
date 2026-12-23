@@ -564,9 +564,38 @@ class AuthManager:
         refresh_hash = _sha256_hex(refresh_token)
         now = time.time()
         refresh_exp = now + REFRESH_TOKEN_TTL_SECONDS
+        clean_dev_name = str(device_name or "").strip()[:80]
+        clean_dev_id = str(device_id or "").strip()[:80]
+        clean_ip = str(ip or "").strip()[:64]
+        clean_ua = str(user_agent or "").strip()[:180]
+        replaced_sids: list[str] = []
 
         with self.db.tx(write=True) as conn:
             self._ensure_user_primary_key(conn, int(user["id"]), str(user["username"]))
+            # 同设备重登去重：相同 (user_id, device_id) 仅保留最新会话；
+            # 若 Web 端旧客户端未传 device_id，则按 (user_id, device_name, ip, user_agent) 合并旧会话，防止重复堆积。
+            if clean_dev_id:
+                dup_rows = conn.execute(
+                    "SELECT id FROM user_sessions WHERE user_id=? AND device_id=? AND revoked_at=0",
+                    (int(user["id"]), clean_dev_id),
+                ).fetchall()
+                replaced_sids = [str(r["id"]) for r in dup_rows]
+                if replaced_sids:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND device_id=? AND revoked_at=0",
+                        (now, int(user["id"]), clean_dev_id),
+                    )
+            elif clean_dev_name == "Web 管理后台" and clean_ip:
+                dup_rows = conn.execute(
+                    "SELECT id FROM user_sessions WHERE user_id=? AND device_id='' AND device_name=? AND ip=? AND user_agent=? AND revoked_at=0",
+                    (int(user["id"]), clean_dev_name, clean_ip, clean_ua),
+                ).fetchall()
+                replaced_sids = [str(r["id"]) for r in dup_rows]
+                if replaced_sids:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND device_id='' AND device_name=? AND ip=? AND user_agent=? AND revoked_at=0",
+                        (now, int(user["id"]), clean_dev_name, clean_ip, clean_ua),
+                    )
             conn.execute(
                 "INSERT INTO user_sessions(id, user_id, refresh_hash, prev_refresh_hash, auth_method, device_name, device_id, ip, user_agent, expires_at, revoked_at, created_at, last_seen_at) "
                 "VALUES (?,?,?,'',?,?,?,?,?,?,0,?,?)",
@@ -575,10 +604,10 @@ class AuthManager:
                     int(user["id"]),
                     refresh_hash,
                     auth_method,
-                    str(device_name or "").strip()[:80],
-                    str(device_id or "").strip()[:80],
-                    str(ip or "").strip()[:64],
-                    str(user_agent or "").strip()[:180],
+                    clean_dev_name,
+                    clean_dev_id,
+                    clean_ip,
+                    clean_ua,
                     refresh_exp,
                     now,
                     now,
@@ -591,6 +620,9 @@ class AuthManager:
                     (int(user["id"]),),
                 ).fetchall()
             ]
+
+        for old_sid in replaced_sids:
+            self.invalidate_session_cache(old_sid)
 
         access_token, access_exp = self._sign_access_token(user, sid, auth_method)
         return {
@@ -692,14 +724,36 @@ class AuthManager:
                 out.append(item)
             return out
 
+    def _mark_app_session_device_offline_tx(self, conn, user_id: int, device_id: str, now: float) -> None:
+        did = str(device_id or "").strip()
+        if not did:
+            return
+        still_active = conn.execute(
+            "SELECT 1 FROM user_sessions WHERE user_id=? AND device_id=? AND revoked_at=0 AND expires_at>? LIMIT 1",
+            (int(user_id), did, now),
+        ).fetchone()
+        if still_active is None:
+            conn.execute(
+                "UPDATE devices SET active=0 WHERE channel_type='app_session' AND device_id=?",
+                (did,),
+            )
+
     def revoke_session(self, user_id: int, session_id: str) -> bool:
         now = time.time()
         with self.db.tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT device_id FROM user_sessions WHERE id=? AND user_id=? AND revoked_at=0",
+                (str(session_id), int(user_id)),
+            ).fetchone()
+            if not row:
+                return False
             cur = conn.execute(
                 "UPDATE user_sessions SET revoked_at=? WHERE id=? AND user_id=? AND revoked_at=0",
                 (now, str(session_id), int(user_id)),
             )
             revoked = cur.rowcount > 0
+            if revoked:
+                self._mark_app_session_device_offline_tx(conn, int(user_id), str(row["device_id"] or ""), now)
         if revoked:
             self.invalidate_session_cache(str(session_id))
             self._notify_session_revoked(int(user_id), str(session_id))
@@ -1935,14 +1989,50 @@ class AuthManager:
         if not sid:
             return False
         with self.db.tx(write=True) as conn:
-            row = conn.execute("SELECT user_id FROM user_sessions WHERE id=? AND revoked_at=0", (sid,)).fetchone()
+            row = conn.execute("SELECT user_id, device_id FROM user_sessions WHERE id=? AND revoked_at=0", (sid,)).fetchone()
             if not row:
                 return False
             uid = int(row["user_id"])
+            did = str(row["device_id"] or "")
             conn.execute("UPDATE user_sessions SET revoked_at=? WHERE id=?", (now, sid))
+            self._mark_app_session_device_offline_tx(conn, uid, did, now)
         self.invalidate_session_cache(sid)
         self._notify_session_revoked(uid, sid)
         return True
+
+    def cleanup_duplicate_sessions(self, *, keep_session_id: str = "") -> int:
+        """按 (user_id, device_id) 与 (user_id, device_name) 清理重复活跃会话，仅保留最新一条及当前会话。"""
+        now = time.time()
+        revoked: list[tuple[int, str]] = []
+        with self.db.tx(write=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, device_name, device_id, last_seen_at
+                FROM user_sessions
+                WHERE revoked_at = 0 AND expires_at > ?
+                ORDER BY last_seen_at DESC, created_at DESC
+                """,
+                (now,),
+            ).fetchall()
+            seen_keys: set[tuple[int, str, str]] = set()
+            for r in rows:
+                sid = str(r["id"])
+                uid = int(r["user_id"])
+                did = str(r["device_id"] or "").strip()
+                dname = str(r["device_name"] or "").strip()
+                group_key = (uid, "did", did) if did else (uid, "name", dname or "unknown")
+                if sid == keep_session_id:
+                    seen_keys.add(group_key)
+                    continue
+                if group_key in seen_keys:
+                    conn.execute("UPDATE user_sessions SET revoked_at=? WHERE id=?", (now, sid))
+                    revoked.append((uid, sid))
+                else:
+                    seen_keys.add(group_key)
+        for uid, sid in revoked:
+            self.invalidate_session_cache(sid)
+            self._notify_session_revoked(uid, sid)
+        return len(revoked)
 
     def revoke_invite(self, invite_id: str) -> bool:
         now = time.time()
