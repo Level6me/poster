@@ -1194,15 +1194,107 @@
       ]
     },
     "widget_live_activity": {
+      "block_tiers": {
+        "tier1_native": [
+          "progress",
+          "countdown",
+          "hero_kpi",
+          "metrics",
+          "stat_grid",
+          "rings",
+          "gauge",
+          "steps"
+        ],
+        "tier2_widget_native_island_degraded": [
+          "status_strip",
+          "bar_stack",
+          "chart",
+          "donut",
+          "rank_bars",
+          "node_grid"
+        ],
+        "tier3_summary_fallback": [
+          "callout",
+          "timeline",
+          "bilingual",
+          "markdown"
+        ],
+        "tier4_forbidden": [
+          "html",
+          "gallery",
+          "table",
+          "log_tail",
+          "heatmap",
+          "section",
+          "row",
+          "divider"
+        ],
+        "transparent_containers": [
+          "section",
+          "row"
+        ]
+      },
       "blocks": [
-        "progress"
+        "progress",
+        "countdown",
+        "hero_kpi",
+        "metrics",
+        "stat_grid",
+        "rings",
+        "gauge",
+        "steps"
       ],
+      "driver": {
+        "live_activity_background": "server_apns_push",
+        "live_activity_foreground": "app_isomorphic_projection",
+        "widgets": "app_adaptive_snapshot"
+      },
       "fields": [
         "percent",
         "status",
-        "summary"
+        "summary",
+        "primary",
+        "metrics",
+        "timer",
+        "compact"
       ],
-      "filter": "pinned && !privacy 的前 20 张实时卡"
+      "filter": "kind == live_card && !privacy && surface.enabled != false 的前 12 张活跃/置顶实时卡",
+      "limits": {
+        "compact_trailing": 8,
+        "default_dismiss_completed": 30,
+        "default_dismiss_failed": 300,
+        "delta": 10,
+        "icon": 64,
+        "label": 12,
+        "max_metrics": 3,
+        "max_payload_bytes": 1024,
+        "max_widget_cards": 12,
+        "min_update_interval_seconds": 2,
+        "status": 32,
+        "summary": 96,
+        "value": 12
+      },
+      "live_activity_modes": [
+        "auto",
+        "start",
+        "update",
+        "end",
+        "none"
+      ],
+      "states": [
+        "live",
+        "stale",
+        "paused",
+        "completed",
+        "failed"
+      ],
+      "surface_version": 2,
+      "templates": [
+        "progress",
+        "kpi",
+        "timer",
+        "status"
+      ]
     }
   },
   "endpoint_capabilities": {
