@@ -42,6 +42,7 @@ SYNCABLE_PREFERENCE_KEYS = frozenset({
     "quiet_hours_enabled",
     "quiet_hours_start",
     "quiet_hours_end",
+    "timezone",
     "badge_mode",
     "auto_pin_live_activity",
     "auto_mark_read_on_open",
@@ -1304,6 +1305,10 @@ class AuthManager:
         start = str(prefs.get("quiet_hours_start") or "").strip()
         end = str(prefs.get("quiet_hours_end") or "").strip()
         return enabled, start, end
+
+    def get_user_timezone(self, user_id: int) -> str:
+        prefs = self.get_preferences(user_id)["preferences"]
+        return str(prefs.get("timezone") or "").strip()[:64]
 
     # ------------------------------------------------------------------
     # Multi-Device Viewing History Sync
