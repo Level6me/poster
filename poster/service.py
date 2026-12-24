@@ -88,7 +88,7 @@ _KEY_LAST_USED_FLUSH_INTERVAL = 60.0
 _DNS_CACHE_TTL = 300.0
 _DNS_CACHE_LOCK = threading.Lock()
 _DNS_SAFE_HOST_CACHE: dict[tuple[str, int], float] = {}
-_MEDIA_REF_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif))")
+_MEDIA_REF_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif|avif))")
 
 # 定时任务两阶段投递：先认领为 processing，再投递、回写终态；last_error 暂存认领时间戳。
 _SCHED_CLAIM_PREFIX = "processing:"

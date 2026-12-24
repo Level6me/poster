@@ -86,6 +86,21 @@ class _RateLimiter:
         with self._lock:
             self._hits.pop(key, None)
 
+    def retry_after(self, key: str) -> int:
+        """Return seconds until the oldest hit in the window expires (minimum 1s)."""
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            dq = self._hits.get(key)
+            if not dq:
+                return 1
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                return 1
+            wait = (dq[0] + self._window) - now
+            return max(1, int(wait) + (1 if wait > int(wait) else 0))
+
 
 def _sign_session(exp: int, secret: bytes, epoch: int = 1, jti: str = "") -> str:
     """签发会话：新格式 exp.epoch.jti.sig；jti 为空时退化为旧 2 段格式。"""
@@ -259,9 +274,19 @@ class PosterHTTPServer(ThreadingHTTPServer):
             push_rate_limit = max(10, int(os.getenv("POSTER_PUSH_RATE_LIMIT", "240")))
         except ValueError:
             push_rate_limit = 240
+        try:
+            media_rate_limit = max(20, int(os.getenv("POSTER_MEDIA_RATE_LIMIT", "600")))
+        except ValueError:
+            media_rate_limit = 600
+        try:
+            webhook_rate_limit = max(5, int(os.getenv("POSTER_WEBHOOK_RATE_LIMIT", "10")))
+        except ValueError:
+            webhook_rate_limit = 10
         self.valid_push_limiter = _RateLimiter(max_attempts=push_rate_limit, window_seconds=60.0)
+        # 匿名免密模式保持 20/min/IP 防刷盘；已认证推送密钥与登录会话走 valid_media_limiter（默认 600/min，支持 POSTER_MEDIA_RATE_LIMIT）。
         self.media_limiter = _RateLimiter(max_attempts=20, window_seconds=60.0)
-        self.webhook_limiter = _RateLimiter(max_attempts=10, window_seconds=60.0)
+        self.valid_media_limiter = _RateLimiter(max_attempts=media_rate_limit, window_seconds=60.0)
+        self.webhook_limiter = _RateLimiter(max_attempts=webhook_rate_limit, window_seconds=60.0)
         self.test_push_limiter = _RateLimiter(max_attempts=5, window_seconds=30.0)
         self.require_password_for_register = os.getenv(
             "POSTER_REQUIRE_PASSWORD_FOR_REGISTER", ""
@@ -370,9 +395,27 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _accepts_gzip(self) -> bool:
         return "gzip" in self.headers.get("Accept-Encoding", "").lower()
 
+    def _has_unconsumed_request_body(self) -> bool:
+        """Detect unread request bodies so early 4xx/429/5xx responses never poison HTTP/1.1 keep-alive."""
+        if getattr(self, "_body_consumed", False):
+            return False
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            return True
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        if not raw_len:
+            return False
+        try:
+            return int(raw_len) > 0
+        except ValueError:
+            return True
+
     def _send_connection_headers(self) -> None:
         conn_hdr = self.headers.get("Connection", "").strip().lower()
-        if self.request_version >= "HTTP/1.1" and "close" not in conn_hdr:
+        if (
+            self.request_version >= "HTTP/1.1"
+            and "close" not in conn_hdr
+            and not self._has_unconsumed_request_body()
+        ):
             self.close_connection = False
             self.send_header("Connection", "keep-alive")
             self.send_header("Keep-Alive", "timeout=15, max=100")
@@ -433,6 +476,7 @@ class PosterHandler(BaseHTTPRequestHandler):
 
     def _safe_dispatch(self, fn: Callable[[], None]) -> None:
         self._response_started = False
+        self._body_consumed = False
         if self._csrf_rejected():
             self._respond_json(403, {"error": "csrf_rejected", "message": "跨站请求被拒绝"})
             return
@@ -491,12 +535,14 @@ class PosterHandler(BaseHTTPRequestHandler):
         if length < 0:
             raise ValueError("无效的 Content-Length 请求头")
         if length == 0:
+            self._body_consumed = True
             return {}
         if length > max_bytes:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length)
         if len(raw) != length:
             raise ValueError("请求体不完整")
+        self._body_consumed = True
         ctype = self.headers.get("Content-Type", "").lower()
         if "application/x-www-form-urlencoded" in ctype:
             try:
@@ -949,6 +995,19 @@ class PosterHandler(BaseHTTPRequestHandler):
         )
         return False
 
+    def _respond_rate_limited(
+        self,
+        limiter: _RateLimiter,
+        bucket: str,
+        message: str = "请求过于频繁，请稍后重试",
+    ) -> None:
+        retry_after = str(limiter.retry_after(bucket))
+        self._respond_json(
+            429,
+            {"error": "rate_limited", "message": message, "retry_after": int(retry_after)},
+            extra_headers={"Retry-After": retry_after},
+        )
+
     def _check_valid_push_rate_limit(self, key_rec: dict[str, Any]) -> bool:
         """对有效密钥的推送请求施加每密钥+IP 频控，防单密钥刷爆 SQLite。返回 True 表示已超限并响应 429。"""
         limiter: _RateLimiter | None = getattr(self.server, "valid_push_limiter", None)
@@ -956,7 +1015,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             return False
         bucket = f"k:{int(key_rec['id'])}:{self._client_ip()}"
         if limiter.is_limited(bucket):
-            self._respond_json(429, {"error": "rate_limited", "message": "推送频率超过上限，请稍后重试"})
+            self._respond_rate_limited(limiter, bucket, "推送频率超过上限，请稍后重试")
             return True
         limiter.record(bucket)
         return False
@@ -1120,12 +1179,14 @@ class PosterHandler(BaseHTTPRequestHandler):
         return False
 
     # ---------- Built-in Media Upload & Serving (/api/v1/media, /media/<file>) ----------
-    _MEDIA_FILE_RE = re.compile(r"^/media/([a-f0-9]{16,64}\.(?:png|jpg|webp|gif))$")
+    _MEDIA_FILE_RE = re.compile(r"^/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif|avif))$")
     _MEDIA_MIME_BY_EXT = {
         ".png": "image/png",
         ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
         ".webp": "image/webp",
         ".gif": "image/gif",
+        ".avif": "image/avif",
     }
 
     def _media_dir(self) -> Path:
@@ -1145,6 +1206,16 @@ class PosterHandler(BaseHTTPRequestHandler):
             return ".gif", "image/gif"
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
             return ".webp", "image/webp"
+        # AVIF (ISO Base Media File Format: ftyp box containing major or compatible brand avif/avis)
+        if data[4:8] == b"ftyp":
+            box_size = int.from_bytes(data[:4], "big")
+            scan_end = min(len(data), max(16, min(box_size if box_size >= 16 else 64, 128)))
+            major_brand = data[8:12]
+            if major_brand in (b"avif", b"avis"):
+                return ".avif", "image/avif"
+            for off in range(16, scan_end - 3, 4):
+                if data[off : off + 4] in (b"avif", b"avis"):
+                    return ".avif", "image/avif"
         return None
 
     def _resolve_media_requester(self) -> tuple[bool, int | None, bool]:
@@ -1237,10 +1308,13 @@ class PosterHandler(BaseHTTPRequestHandler):
 
         principal = self._session_principal()
         uploader_owner: int | None = None
+        media_bucket_prefix = ""
         if principal is not None:
             authed = True
             uploader_owner = principal.primary_key_id if principal.primary_key_id > 0 else None
+            media_bucket_prefix = f"u:{int(principal.user_id)}"
         else:
+            admin_ident = self._admin_identity()
             authed = self._is_app_authed()
             key_rec = None
             token = self._extract_push_key()
@@ -1252,18 +1326,27 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if key_rec:
                     authed = True
                     uploader_owner = self.svc.resolve_mailbox_owner_id(key_rec)
+                    media_bucket_prefix = f"k:{int(key_rec['id'])}"
+            if not media_bucket_prefix and admin_ident:
+                media_bucket_prefix = "admin"
             if authed and uploader_owner is None:
                 uploader_owner = self.svc.default_owner_key_id() or None
         if not authed:
             self._respond_json(401, {"error": "unauthorized", "message": "需要有效的推送密钥或已登录会话"})
             return
-        # 鉴权通过后按 IP 限流（20 次 / 60s），避免已认证客户端刷上传。
-        media_limiter: _RateLimiter = self.server.media_limiter  # type: ignore[attr-defined]
+        # 持有有效推送密钥或登录会话走可配的高额度 valid_media_limiter（默认 600/min）；
+        # 免密裸匿名模式保持严格的 media_limiter（20/min/IP）防刷盘。
         ip = self._client_ip()
-        if media_limiter.is_limited(ip):
-            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+        if media_bucket_prefix:
+            media_limiter: _RateLimiter = getattr(self.server, "valid_media_limiter", self.server.media_limiter)  # type: ignore[attr-defined]
+            media_bucket = f"{media_bucket_prefix}:{ip}"
+        else:
+            media_limiter = self.server.media_limiter  # type: ignore[attr-defined]
+            media_bucket = ip
+        if media_limiter.is_limited(media_bucket):
+            self._respond_rate_limited(media_limiter, media_bucket, "图片上传频率超过上限，请稍后重试")
             return
-        media_limiter.record(ip)
+        media_limiter.record(media_bucket)
 
         max_bytes = int(LIMITS["max_media_bytes"])
         try:
@@ -1272,6 +1355,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_json(400, {"error": "invalid_length", "message": "无效的 Content-Length"})
             return
         if length <= 0:
+            self._body_consumed = True
             self._respond_json(400, {"error": "empty_body", "message": "上传内容为空"})
             return
         if length > max_bytes + 512 * 1024:
@@ -1279,6 +1363,8 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
 
         raw_body = self.rfile.read(length)
+        if len(raw_body) == length:
+            self._body_consumed = True
         ctype = (self.headers.get("Content-Type") or "").lower()
         img_bytes: bytes = b""
 
@@ -1319,7 +1405,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             return
         detected = self._detect_image_format(img_bytes)
         if not detected:
-            self._respond_json(400, {"error": "unsupported_format", "message": "仅支持 PNG / JPEG / WebP / GIF 图片"})
+            self._respond_json(400, {"error": "unsupported_format", "message": "仅支持 PNG / JPEG / WebP / GIF / AVIF 图片"})
             return
         ext, mime = detected
         digest = hashlib.sha256(img_bytes).hexdigest()[:32]
@@ -1572,7 +1658,7 @@ class PosterHandler(BaseHTTPRequestHandler):
         limiter: _RateLimiter = self.server.webhook_limiter  # type: ignore[attr-defined]
         ip = self._client_ip()
         if limiter.is_limited(ip):
-            self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后重试"})
+            self._respond_rate_limited(limiter, ip, "请求过于频繁，请稍后重试")
             return
         limiter.record(ip)
 
