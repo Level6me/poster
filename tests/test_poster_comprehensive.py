@@ -1820,6 +1820,67 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
         self.assertTrue(ret_p["poster"]["delete"])
         self.assertEqual(ret_p["poster"]["tag"], "cpu-node-1")
 
+    def test_build_apns_payload_preserves_multiline_formatting_and_skips_hidden_html(self) -> None:
+        # 1. HTML with <br> keeps crisp multi-line layout instead of jamming into one line
+        discount_msg = {
+            "id": 101,
+            "channel": "game.discount-pc",
+            "title": "NBA 2K27",
+            "subtitle": "小黑盒 PC 折扣",
+            "summary": "平台: PC 当前价格: 119.2 原价: 298 折扣力度: 4折",
+            "body": "",
+            "blocks": [
+                {
+                    "type": "html",
+                    "html": "<br>平台: PC<br>当前价格: 119.2 | 券后价: 113.24<br>原价: 298<br>折扣力度: 4折<br>",
+                }
+            ],
+            "level": "active",
+        }
+        p1 = build_apns_payload(discount_msg)
+        self.assertEqual(
+            p1["aps"]["alert"]["body"],
+            "平台: PC\n当前价格: 119.2 | 券后价: 113.24\n原价: 298\n折扣力度: 4折",
+        )
+
+        # 2. HTML email skips display:none hidden blocks and deduplicates leading title line
+        mail_msg = {
+            "id": 102,
+            "channel": "mail.manual",
+            "title": "Agent Mail 接入成功",
+            "subtitle": "Agent Mail 团队",
+            "summary": "Agent Mail 接入成功 已为 Google Antigravity 接入",
+            "body": "",
+            "blocks": [
+                {
+                    "type": "html",
+                    "html": (
+                        '<div style="display:none">隐藏的桌面重复块不应出现</div>'
+                        '<div>Agent Mail 接入成功</div>'
+                        '<p>已为 Google Antigravity 接入 Agent Mail。</p>'
+                        '<table><tr><td>邮箱地址</td><td>bot@example.com</td></tr></table>'
+                    ),
+                }
+            ],
+            "level": "active",
+        }
+        p2 = build_apns_payload(mail_msg)
+        body2 = p2["aps"]["alert"]["body"]
+        self.assertNotIn("隐藏的桌面重复块", body2)
+        self.assertFalse(body2.startswith("Agent Mail 接入成功"))
+        self.assertIn("已为 Google Antigravity 接入 Agent Mail。\n邮箱地址 bot@example.com", body2)
+
+        # 3. Multiline Markdown preserves lines and formats bullets cleanly
+        md_msg = {
+            "id": 103,
+            "channel": "ops",
+            "title": "部署完成",
+            "body": "**服务**: poster-core\n- 版本: v1.4.13\n- 状态: 健康",
+            "level": "active",
+        }
+        p3 = build_apns_payload(md_msg)
+        self.assertEqual(p3["aps"]["alert"]["body"], "服务: poster-core\n• 版本: v1.4.13\n• 状态: 健康")
+
     def test_send_apns_push_http_responses_retry_and_gone(self) -> None:
         token_hex = "a1b2c3d4" * 8  # 64 hex chars
 

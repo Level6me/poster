@@ -1186,6 +1186,210 @@ def sanitize_html(raw_html: Any, *, mode: str = "inline", max_len: int = LIMITS[
     return "".join(parser.out).strip()[:max_len]
 
 
+_HTML_DISPLAY_NONE_RE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.IGNORECASE)
+_HTML_BLOCK_BREAK_TAGS: set[str] = {
+    "p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "section", "article", "figcaption", "blockquote", "hr", "dt", "dd",
+}
+
+
+class _HTMLMultilineTextExtractor(HTMLParser):
+    """Extract readable multi-line plain text from HTML for lockscreen notifications."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.chunks: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._skip_depth > 0:
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth += 1
+            return
+        if t in {"script", "style", "noscript", "head", "title"}:
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth = 1
+            return
+        for k, v in attrs:
+            if k and k.lower() == "style" and v and _HTML_DISPLAY_NONE_RE.search(v):
+                if t not in _HTML_VOID_TAGS:
+                    self._skip_depth = 1
+                return
+            if k and k.lower() == "hidden":
+                if t not in _HTML_VOID_TAGS:
+                    self._skip_depth = 1
+                return
+        if t in _HTML_BLOCK_BREAK_TAGS:
+            self.chunks.append("\n")
+            if t == "li":
+                self.chunks.append("• ")
+        elif t in {"td", "th"}:
+            self.chunks.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._skip_depth > 0:
+            if t not in _HTML_VOID_TAGS:
+                self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if t in _HTML_BLOCK_BREAK_TAGS and t != "br":
+            self.chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self.chunks.append(data)
+
+
+def strip_html_multiline(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    ext = _HTMLMultilineTextExtractor()
+    ext.feed(raw_html)
+    ext.close()
+    raw_lines = "".join(ext.chunks).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [_WS_COLLAPSE_RE.sub(" ", ln).strip() for ln in raw_lines]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def strip_markdown_multiline(text: str) -> str:
+    if not text:
+        return ""
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"```[\s\S]*?```", "\n", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    s = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    out_lines: list[str] = []
+    for raw_ln in s.split("\n"):
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if re.fullmatch(r"[-*_]{3,}", ln):
+            continue
+        is_bullet = bool(re.match(r"^[-*+]\s+", ln))
+        ln = re.sub(r"^#{1,6}\s+", "", ln)
+        ln = re.sub(r"^>\s*", "", ln)
+        ln = re.sub(r"^[-*+]\s+", "", ln)
+        ln = re.sub(r"[*_~]+", "", ln)
+        ln = _WS_COLLAPSE_RE.sub(" ", ln).strip()
+        if not ln:
+            continue
+        out_lines.append(f"• {ln}" if is_bullet else ln)
+    return "\n".join(out_lines)
+
+
+def _format_notification_body(
+    msg: dict[str, Any],
+    *,
+    title: str = "",
+    max_len: int = 260,
+    max_lines: int = 6,
+) -> str:
+    """Build a clean, multi-line lockscreen notification body preserving visual structure."""
+    raw_lines: list[str] = []
+
+    body_text = str(msg.get("body") or "").strip()
+    if body_text:
+        cleaned_body = strip_markdown_multiline(body_text)
+        if cleaned_body:
+            raw_lines.extend(cleaned_body.split("\n"))
+
+    if not raw_lines and isinstance(msg.get("blocks"), list):
+        for blk in msg.get("blocks") or []:
+            if not isinstance(blk, dict):
+                continue
+            btype = str(blk.get("type") or "")
+            if btype == "html" and blk.get("html"):
+                txt = strip_html_multiline(str(blk["html"]))
+                if txt:
+                    raw_lines.extend(txt.split("\n"))
+            elif btype == "markdown" and blk.get("text"):
+                txt = strip_markdown_multiline(str(blk["text"]))
+                if txt:
+                    raw_lines.extend(txt.split("\n"))
+            elif btype == "bilingual":
+                src = str(blk.get("translation") or blk.get("original") or "")
+                txt = strip_markdown_multiline(src)
+                if txt:
+                    raw_lines.extend(txt.split("\n"))
+            elif btype == "hero_kpi":
+                lbl = sanitize_single_line(blk.get("label") or "", 40)
+                val = sanitize_single_line(blk.get("value") or "", 24)
+                unit = sanitize_single_line(blk.get("unit") or "", 12)
+                delta = sanitize_single_line(blk.get("delta") or "", 20)
+                if lbl or val:
+                    part = f"{lbl}：{val}{unit}" if lbl else f"{val}{unit}"
+                    if delta:
+                        part = f"{part} ({delta})"
+                    raw_lines.append(part)
+            elif btype in {"metrics", "stat_grid"} and isinstance(blk.get("items"), list):
+                for it in (blk.get("items") or [])[:4]:
+                    if not isinstance(it, dict):
+                        continue
+                    lbl = sanitize_single_line(it.get("label") or it.get("key") or "", 32)
+                    val = sanitize_single_line(it.get("value") or "", 24)
+                    unit = sanitize_single_line(it.get("unit") or "", 10)
+                    delta = sanitize_single_line(it.get("delta") or "", 16)
+                    if lbl and val:
+                        line = f"{lbl}：{val}{unit}"
+                        if delta:
+                            line = f"{line} ({delta})"
+                        raw_lines.append(line)
+            elif btype == "callout":
+                ct = sanitize_single_line(blk.get("title") or "", 40)
+                cx = sanitize_single_line(blk.get("text") or "", 120)
+                if ct and cx:
+                    raw_lines.append(f"{ct}：{cx}")
+                elif cx:
+                    raw_lines.append(cx)
+            elif btype == "progress":
+                lbl = sanitize_single_line(blk.get("label") or "", 40)
+                pct = blk.get("percent")
+                st = sanitize_single_line(blk.get("status") or "", 32)
+                if lbl and pct is not None:
+                    raw_lines.append(f"{lbl}：{pct}%{' · ' + st if st else ''}")
+            elif btype == "timeline" and isinstance(blk.get("items"), list):
+                for it in (blk.get("items") or [])[:3]:
+                    if not isinstance(it, dict):
+                        continue
+                    tt = sanitize_single_line(it.get("time") or "", 16)
+                    tl = sanitize_single_line(it.get("title") or it.get("text") or "", 64)
+                    if tl:
+                        raw_lines.append(f"{tt} {tl}".strip())
+            if len(raw_lines) >= max_lines + 2:
+                break
+
+    if not raw_lines:
+        summary_raw = str(msg.get("summary") or "").replace("\r\n", "\n").replace("\r", "\n")
+        for ln in summary_raw.split("\n"):
+            cleaned = _WS_COLLAPSE_RE.sub(" ", _CTRL_SINGLE_RE.sub(" ", ln)).strip()
+            if cleaned:
+                raw_lines.append(cleaned)
+
+    norm_title = _WS_COLLAPSE_RE.sub(" ", str(title or "")).strip().lower()
+    deduped: list[str] = []
+    for ln in raw_lines:
+        clean_ln = _WS_COLLAPSE_RE.sub(" ", _CTRL_SINGLE_RE.sub(" ", ln)).strip()
+        if not clean_ln:
+            continue
+        if not deduped and norm_title and clean_ln.lower() == norm_title:
+            continue
+        if deduped and deduped[-1] == clean_ln:
+            continue
+        deduped.append(clean_ln)
+        if len(deduped) >= max_lines:
+            break
+
+    if not deduped:
+        return ""
+    joined = "\n".join(deduped)
+    if len(joined) <= max_len:
+        return joined
+    clipped = joined[: max_len - 1].rstrip(" \n|·:：,，")
+    return f"{clipped}…"
+
+
 def strip_html(raw_html: str) -> str:
     if not raw_html:
         return ""
@@ -2999,10 +3203,7 @@ def build_apns_payload(
             120,
         ) or "Poster 新消息"
         subtitle = sanitize_single_line(msg.get("subtitle") or "", 120)
-        body = sanitize_single_line(
-            msg.get("summary") or strip_markdown(str(msg.get("body") or ""))[: LIMITS["auto_summary"]],
-            240,
-        )
+        body = _format_notification_body(msg, title=title, max_len=240, max_lines=6)
 
     alert: dict[str, str] = {"title": title}
     if subtitle:
