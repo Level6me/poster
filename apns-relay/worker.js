@@ -1018,10 +1018,22 @@ async function pushLiveMonitorCard(env, summary) {
   const uptime24h = pctText(sum24Ok, sum24Total);
 
   const blocks = [
-    // 列表态展示前 4 项（2×2），详情页展开全部 8 项核心指标
+    // 基础 metrics 块：免费版与 Pro 列表均原生渲染核心 2×2 指标与趋势，零空白降级
+    {
+      id: "metrics_core",
+      type: "metrics",
+      items: [
+        { key: "today", label: "今日推送", value: String(t.total), unit: "次", delta: deltaText(t.total, y.total), tone: "accent" },
+        { key: "last24h", label: "近 24h", value: String(sum24Total), unit: "次", delta: `成功 ${uptime24h}`, tone: t.failed === 0 ? "success" : "warning" },
+        { key: "all_time", label: "累计总推送", value: String(summary.all_time.total), unit: "次", delta: `成功 ${summary.all_time.ok}`, tone: "neutral" },
+        { key: "devices", label: "活跃设备 / 节点", value: `${t.unique_devices} / ${t.unique_nodes}`, delta: `均延 ${t.avg_latency_ms}ms`, tone: "info" },
+      ],
+    },
+    // Pro 完整统计网格与 24h 趋势图
     {
       id: "kpi",
       type: "stat_grid",
+      display: "detail",
       columns: 2,
       items: [
         { label: "今日推送", value: String(t.total), delta: deltaText(t.total, y.total), tone: "info" },
@@ -1218,10 +1230,11 @@ async function pushLiveMonitorCard(env, summary) {
     icon: "server.rack",
   });
 
+  const history24hPoints = summary.last_24h.map((x) => x.total);
   const payload = {
     title: "APNs 中继实时监控",
-    subtitle: `${statusBadge} · 更新于 ${summary.generated_at}`,
-    summary: `今日 ${t.total} 次（成功率 ${successRate}）· 活跃设备 ${t.unique_devices} · 节点 ${t.unique_nodes}`,
+    subtitle: `${statusBadge} · Cloudflare 中继`,
+    summary: `今日 ${t.total} 次 · 近24h ${sum24Total} 次 · 累计 ${summary.all_time.total} 次（成功率 ${successRate}）`,
     channel: CHANNEL_LIVE_MONITOR,
     channel_name: CHANNEL_LIVE_MONITOR_NAME,
     channel_icon: "📊",
@@ -1233,6 +1246,7 @@ async function pushLiveMonitorCard(env, summary) {
     notify: false,
     level: "passive",
     tags: ["apns-relay", "cloudflare"],
+    history: history24hPoints.length >= 2 ? { last24h: history24hPoints } : undefined,
     blocks,
   };
   return sendToPoster(env, "PUT", "/api/v1/cards/apns-relay-live", payload);
