@@ -1346,7 +1346,8 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except OSError:
                     cur_bytes = 0
                 if cur_bytes + len(img_bytes) > quota_bytes:
-                    self.svc.cleanup_media_files(media_dir=media_dir, max_mb=max_mb)
+                    target_mb = max(0.0, (quota_bytes - len(img_bytes)) / (1024 * 1024))
+                    self.svc.gc_orphan_media(min_age_seconds=0.0, max_mb=target_mb, media_dir=media_dir)
                     cur_bytes = 0
                     try:
                         with os.scandir(media_dir) as it:
@@ -2827,6 +2828,26 @@ class PosterHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return
+            if path == "/api/app/channels/batch-delete":
+                raw_ids = body.get("ids") if isinstance(body.get("ids"), list) else body.get("channel_ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    self._respond_json(400, {"error": "validation_error", "message": "请提供待删除频道 ID 列表"})
+                    return
+                clean_ids = [str(x or "").strip() for x in raw_ids if str(x or "").strip()]
+                if not clean_ids:
+                    self._respond_json(400, {"error": "validation_error", "message": "请提供待删除频道 ID 列表"})
+                    return
+                for target_cid in clean_ids:
+                    if target_cid == "default":
+                        continue
+                    if not self._require_global_write(owner, is_admin, channel_id=target_cid):
+                        return
+                try:
+                    res = self.svc.delete_channels_batch(clean_ids, owner_key_id=owner)
+                    self._respond_json(200, res)
+                except ValueError as exc:
+                    self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+                return
             m_ch_clear = re.fullmatch(r"/api/app/channels/([^/]+)/clear", path)
             if m_ch_clear:
                 if not self._require_mailbox_write(owner, is_admin):
@@ -3332,11 +3353,27 @@ class PosterHandler(BaseHTTPRequestHandler):
             m_ch = re.fullmatch(r"/api/app/channels/([^/]+)", path)
             if m_ch:
                 target_cid = unquote(m_ch.group(1))
+                if target_cid == "default":
+                    self._respond_json(400, {"error": "validation_error", "message": "不能删除默认综合频道"})
+                    return
                 if not self._require_global_write(owner, is_admin, channel_id=target_cid):
                     return
                 try:
-                    deleted = self.svc.delete_channel(target_cid, owner_key_id=owner)
-                    self._respond_json(200 if deleted else 404, {"ok": deleted})
+                    res = self.svc._delete_channels_core([target_cid], owner_key_id=owner)
+                    if res["ok"]:
+                        self._respond_json(
+                            200,
+                            {
+                                "ok": True,
+                                "deleted": target_cid,
+                                "deleted_channels": res["deleted_channels"],
+                                "purged_messages": res["purged_messages"],
+                                "unread": res["unread"],
+                                "channels": res["channels"],
+                            },
+                        )
+                    else:
+                        self._respond_json(404, {"ok": False})
                 except ValueError as exc:
                     self._respond_json(400, {"error": "validation_error", "message": str(exc)})
                 return

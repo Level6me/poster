@@ -320,6 +320,17 @@ def close_apns_clients() -> None:
             logger.debug("Failed to close APNs httpx client: %s", exc)
 
 
+def _reset_cached_httpx_client(cache_key: str) -> None:
+    """Close and evict a cached httpx client so the next retry opens a fresh TCP/HTTP2 connection."""
+    with _CLIENT_LOCK:
+        old = _CLIENTS.pop(cache_key, None)
+    if old is not None:
+        try:
+            old.close()
+        except Exception as exc:
+            logger.debug("Failed to close reset httpx client (%s): %s", cache_key, exc)
+
+
 def _sanitize_collapse_id(collapse_id: str) -> str:
     cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", "", str(collapse_id or "")).strip()
     if not cleaned:
@@ -422,22 +433,56 @@ def _send_apns_via_relay(
     if config.relay_token:
         headers["authorization"] = f"Bearer {config.relay_token}"
 
-    try:
-        http_client = client if client is not None else _get_relay_httpx_client()
-    except RuntimeError as exc:
-        return {
-            "ok": False,
-            "status": 0,
-            "gone": False,
-            "reason": "RelayClientUnavailable",
-            "apns_id": "",
-            "error": str(exc),
-        }
-
     wire = json.dumps(relay_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    try:
-        resp = http_client.post(config.relay_url.strip(), content=wire, headers=headers, timeout=timeout)
-    except Exception as exc:
+    token_hint = clean_token[:8]
+    last_exc: Exception | None = None
+    resp = None
+    for attempt in range(2):
+        try:
+            http_client = client if client is not None else _get_relay_httpx_client()
+        except RuntimeError as exc:
+            logger.warning("APNs Relay client unavailable (token=%s...): %s", token_hint, exc)
+            return {
+                "ok": False,
+                "status": 0,
+                "gone": False,
+                "reason": "RelayClientUnavailable",
+                "apns_id": "",
+                "error": str(exc),
+            }
+        try:
+            resp = http_client.post(config.relay_url.strip(), content=wire, headers=headers, timeout=timeout)
+            last_exc = None
+            if int(resp.status_code) >= 500 and attempt == 0:
+                logger.warning(
+                    "APNs Relay HTTP %s (token=%s..., attempt=1), resetting client and retrying",
+                    resp.status_code,
+                    token_hint,
+                )
+                if client is None:
+                    _reset_cached_httpx_client("relay")
+                continue
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                logger.warning(
+                    "APNs Relay transport error (token=%s..., attempt=1): %s: %s; resetting client and retrying",
+                    token_hint,
+                    type(exc).__name__,
+                    exc,
+                )
+                if client is None:
+                    _reset_cached_httpx_client("relay")
+                continue
+    if last_exc is not None or resp is None:
+        exc = last_exc or RuntimeError("empty relay response")
+        logger.warning(
+            "APNs Relay delivery failed after retry (token=%s...): %s: %s",
+            token_hint,
+            type(exc).__name__,
+            exc,
+        )
         return {
             "ok": False,
             "status": 0,
@@ -548,28 +593,32 @@ def send_apns_push(
     topic = f"{base_topic}.push-type.liveactivity" if ptype == "liveactivity" else base_topic
 
     body = serialize_apns_payload(payload, max_bytes=APNS_MAX_PAYLOAD_BYTES)
-
-    try:
-        http_client = client if client is not None else _get_apns_httpx_client(env)
-    except RuntimeError as exc:
-        return {
-            "ok": False,
-            "status": 0,
-            "gone": False,
-            "reason": "HTTP2Unavailable",
-            "apns_id": "",
-            "error": str(exc),
-        }
+    token_hint = clean_token[:8]
+    force_refresh_jwt = False
 
     for attempt in range(2):
+        try:
+            http_client = client if client is not None else _get_apns_httpx_client(env)
+        except RuntimeError as exc:
+            logger.warning("APNs HTTP/2 client unavailable (env=%s, token=%s...): %s", env, token_hint, exc)
+            return {
+                "ok": False,
+                "status": 0,
+                "gone": False,
+                "reason": "HTTP2Unavailable",
+                "apns_id": "",
+                "error": str(exc),
+            }
+
         try:
             jwt_token = build_apns_jwt(
                 config.key_id,
                 config.team_id,
                 config.private_key_pem,
-                force_refresh=(attempt == 1),
+                force_refresh=force_refresh_jwt,
             )
         except Exception as exc:
+            logger.warning("APNs JWT build failed (env=%s, token=%s...): %s", env, token_hint, exc)
             return {
                 "ok": False,
                 "status": 0,
@@ -594,6 +643,26 @@ def send_apns_push(
         try:
             resp = http_client.post(url, content=body, headers=headers, timeout=timeout)
         except Exception as exc:
+            if attempt == 0:
+                logger.warning(
+                    "APNs HTTP/2 transport error (env=%s, type=%s, token=%s..., attempt=1): %s: %s; resetting client and retrying",
+                    env,
+                    ptype,
+                    token_hint,
+                    type(exc).__name__,
+                    exc,
+                )
+                if client is None:
+                    _reset_cached_httpx_client(env)
+                continue
+            logger.warning(
+                "APNs HTTP/2 delivery failed after retry (env=%s, type=%s, token=%s...): %s: %s",
+                env,
+                ptype,
+                token_hint,
+                type(exc).__name__,
+                exc,
+            )
             return {
                 "ok": False,
                 "status": 0,
@@ -619,10 +688,33 @@ def send_apns_push(
         reason = _parse_apns_reason(resp_text)
         if status == 403 and reason == "ExpiredProviderToken" and attempt == 0:
             invalidate_apns_jwt_cache()
+            force_refresh_jwt = True
+            continue
+        if status >= 500 and attempt == 0:
+            logger.warning(
+                "APNs transient HTTP %s (env=%s, type=%s, token=%s..., reason=%s); resetting client and retrying",
+                status,
+                env,
+                ptype,
+                token_hint,
+                reason or "server_error",
+            )
+            if client is None:
+                _reset_cached_httpx_client(env)
             continue
 
         gone = (status == 410) or (status == 400 and reason in APNS_GONE_REASONS)
         err_detail = reason or resp_text or getattr(resp, "reason_phrase", "") or "APNs error"
+        logger.warning(
+            "APNs rejected push (env=%s, type=%s, token=%s..., status=%s, gone=%s, reason=%s): %s",
+            env,
+            ptype,
+            token_hint,
+            status,
+            gone,
+            reason,
+            err_detail,
+        )
         return {
             "ok": False,
             "status": status,
