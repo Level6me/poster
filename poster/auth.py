@@ -29,8 +29,8 @@ ACCESS_TOKEN_TTL_SECONDS = 1800          # 30 minutes
 REFRESH_TOKEN_TTL_SECONDS = 86400 * 90   # 90 days
 CHALLENGE_TTL_SECONDS = 180              # 3 minutes
 AUTH_CODE_TTL_SECONDS = 60               # 1 minute (PKCE ASWebAuthenticationSession handoff)
-SYNC_EVENT_RETENTION_SECONDS = 86400 * 7 # 7 days
-SYNC_EVENT_MAX_PER_USER = 5000
+SYNC_EVENT_RETENTION_SECONDS = 86400 * 2  # 48 hours (older gaps fall back to fast bootstrap)
+SYNC_EVENT_MAX_PER_USER = 500
 VIEW_HISTORY_MAX_ENTRIES = 120
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
@@ -1656,8 +1656,8 @@ class AuthManager:
                 ),
             )
             seq = int(cur.lastrowid)
-            # Periodic lightweight pruning (every 100 events)
-            if seq % 100 == 0:
+            # Periodic lightweight pruning (every 50 events)
+            if seq % 50 == 0:
                 conn.execute(
                     "DELETE FROM sync_events WHERE created_at<?",
                     (now - SYNC_EVENT_RETENTION_SECONDS,),
@@ -1667,6 +1667,12 @@ class AuthManager:
                         "DELETE FROM sync_events WHERE user_id=? AND seq NOT IN ("
                         "SELECT seq FROM sync_events WHERE user_id=? ORDER BY seq DESC LIMIT ?)",
                         (uid, uid, SYNC_EVENT_MAX_PER_USER),
+                    )
+                elif oid > 0:
+                    conn.execute(
+                        "DELETE FROM sync_events WHERE user_id=0 AND owner_key_id=? AND seq NOT IN ("
+                        "SELECT seq FROM sync_events WHERE user_id=0 AND owner_key_id=? ORDER BY seq DESC LIMIT ?)",
+                        (oid, oid, SYNC_EVENT_MAX_PER_USER),
                     )
 
         event_obj = {

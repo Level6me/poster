@@ -613,6 +613,8 @@ class PosterService:
         self._http_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="poster-http")
         self._settings_lock = threading.Lock()
         self._settings_cache: dict[str, str] = {}
+        self._channels_cache_lock = threading.Lock()
+        self._channels_cache: dict[int | None, tuple[float, list[dict[str, Any]]]] = {}
         self._keys_lock = threading.Lock()
         self._keys_cache: dict[str, dict[str, Any]] | None = None
         self._key_last_flushed: dict[int, float] = {}
@@ -1636,8 +1638,79 @@ class PosterService:
             admin_only=True,
         )
 
+    def _invalidate_channels_cache(self, owner_key_id: int | None = None) -> None:
+        with self._channels_cache_lock:
+            if owner_key_id is None:
+                self._channels_cache.clear()
+            else:
+                self._channels_cache.pop(int(owner_key_id), None)
+                self._channels_cache.pop(None, None)
+
+    def _bump_channels_cache_on_new_message(
+        self,
+        owner_key_id: int,
+        channel_id: str,
+        *,
+        level: str,
+    ) -> list[dict[str, Any]] | None:
+        """O(depth<=3) in-memory incremental rollup for high-frequency message inserts without full SQL GROUP BY."""
+        now = time.time()
+        is_active = level != "passive"
+        with self._channels_cache_lock:
+            entry = self._channels_cache.get(owner_key_id)
+            if not entry or (now - entry[0]) > 30.0:
+                self._channels_cache.pop(None, None)
+                return None
+            cached_list = entry[1]
+            by_id = {str(it["id"]): it for it in cached_list}
+            if channel_id not in by_id:
+                self._channels_cache.pop(owner_key_id, None)
+                self._channels_cache.pop(None, None)
+                return None
+            # Update direct counters on the target channel and rolled-up counters along its ancestor chain.
+            target = by_id[channel_id]
+            target["direct_total"] = int(target.get("direct_total") or 0) + 1
+            target["direct_unread"] = int(target.get("direct_unread") or 0) + 1
+            if is_active:
+                target["direct_active_unread"] = int(target.get("direct_active_unread") or 0) + 1
+            seen: set[str] = set()
+            cur_id = channel_id
+            while cur_id and cur_id in by_id and cur_id not in seen:
+                seen.add(cur_id)
+                node = by_id[cur_id]
+                node["total"] = int(node.get("total") or 0) + 1
+                node["unread"] = int(node.get("unread") or 0) + 1
+                if is_active:
+                    node["active_unread"] = int(node.get("active_unread") or 0) + 1
+                cur_id = str(node.get("parent_id") or "")
+            self._channels_cache[owner_key_id] = (now, cached_list)
+            self._channels_cache.pop(None, None)
+            return [dict(it) for it in cached_list]
+
+    @staticmethod
+    def _slim_message_for_sync(msg: dict[str, Any]) -> dict[str, Any]:
+        """Shrink ordinary message payload for SSE/sync_events to avoid 38KB+ HTML bloat; keep live_card intact."""
+        if str(msg.get("kind") or "message") == "live_card":
+            return msg
+        slim = dict(msg)
+        slim_blocks, _ = _slim_blocks_for_list(msg.get("blocks"))
+        body_str = str(msg.get("body") or "")
+        body_truncated = len(body_str) > 400
+        if body_truncated:
+            slim["body"] = body_str[:400] + "…"
+        if body_truncated or slim_blocks != (msg.get("blocks") or []):
+            slim["blocks"] = slim_blocks
+            slim["lite"] = True
+        slim.pop("history", None)
+        return slim
+
     def list_channels(self, owner_key_id: int | None = None) -> list[dict[str, Any]]:
         now = time.time()
+        cache_key = None if owner_key_id is None else int(owner_key_id)
+        with self._channels_cache_lock:
+            hit = self._channels_cache.get(cache_key)
+            if hit is not None and (now - hit[0]) <= 30.0:
+                return [dict(it) for it in hit[1]]
         with self.db.tx(write=False) as conn:
             if owner_key_id is None:
                 rows = conn.execute(
@@ -1664,7 +1737,10 @@ class PosterService:
                     """,
                     [now],
                 ).fetchall()
-                return self._rollup_channel_stats([dict(r) for r in rows])
+                result = self._rollup_channel_stats([dict(r) for r in rows])
+                with self._channels_cache_lock:
+                    self._channels_cache[None] = (now, [dict(it) for it in result])
+                return result
 
             rows = conn.execute(
                 """
@@ -1708,7 +1784,7 @@ class PosterService:
                     seen.add(pid)
                     other_rolled[pid] = other_rolled.get(pid, 0) + direct_other
                     pid = str(by_id[pid].get("parent_id") or "")
-            return [
+            result = [
                 it
                 for it in rolled
                 if str(it["id"]) == "default"
@@ -1716,6 +1792,9 @@ class PosterService:
                 or int(it.get("owner_key_id") or 0) == int(owner_key_id)
                 or (int(it.get("owner_key_id") or 0) == 0 and other_rolled.get(str(it["id"]), 0) == 0)
             ]
+            with self._channels_cache_lock:
+                self._channels_cache[cache_key] = (now, [dict(it) for it in result])
+            return result
 
     def upsert_channel(
         self,
@@ -1831,6 +1910,7 @@ class PosterService:
             row = dict(conn.execute("SELECT * FROM channels WHERE id=?", (cid,)).fetchone())
         if retention > 0:
             self._wake_bg()
+        self._invalidate_channels_cache(resolved_owner if resolved_owner > 0 else None)
         if resolved_owner > 0:
             self.hub.publish(
                 "channel_update",
@@ -1992,6 +2072,7 @@ class PosterService:
         own_unread: int | None = None
         own_chs: list[dict[str, Any]] | None = None
         if deleted_any:
+            self._invalidate_channels_cache(owner_key_id)
             primary_id = found_roots[0] if len(found_roots) == 1 else ",".join(found_roots[:5])
             if owner_key_id is not None and int(owner_key_id) > 0:
                 own_int = int(owner_key_id)
@@ -2157,6 +2238,8 @@ class PosterService:
             ).fetchall()
             deleted = self._delete_message_rows(conn, rows)
             unread = self.unread_count(conn, owner_key_id=owner)
+        if deleted > 0:
+            self._invalidate_channels_cache(owner)
         channels = self.list_channels(owner_key_id=owner)
         if deleted > 0:
             self.hub.publish(
@@ -3152,18 +3235,32 @@ class PosterService:
         if expires_at > 0 or ch.get("retention_days", 0) > 0:
             self._wake_bg()
 
-        channels_snap = self.list_channels(owner_key_id=owner)
+        # 新增普通消息直接走 O(depth<=3) 内存增量上卷，免去每条推送触发全表 SQL GROUP BY；
+        # 覆盖更新、实时卡或首次新建频道时失效重算保证 100% 精确。
+        channels_snap: list[dict[str, Any]] | None = None
+        if existing is None and p["kind"] == "message":
+            channels_snap = self._bump_channels_cache_on_new_message(
+                owner,
+                str(msg.get("channel") or p["channel"]),
+                level=effective_level,
+            )
+        if channels_snap is None:
+            self._invalidate_channels_cache(owner)
+            channels_snap = self.list_channels(owner_key_id=owner)
+
+        broadcast_msg = self._slim_message_for_sync(msg)
         self.hub.publish(
             event_name,
-            {"message": msg, "unread": unread, "channels": channels_snap},
+            {"message": broadcast_msg, "unread": unread, "channels": channels_snap},
             owner_key_id=owner,
         )
+        # sync_events 仅持久化轻量摘要消息与未读数（不再每条冗余复制全量 channels 列表），单条体积从 ~38KB 压至 <1KB。
         self._emit_sync_event(
             owner_key_id=owner,
             entity_type="live_card" if p["kind"] == "live_card" else "message",
             entity_id=str(msg.get("card_key") or msg_id),
             op="upsert",
-            payload={"message": msg, "unread": unread, "channels": channels_snap},
+            payload={"message": broadcast_msg, "unread": unread, "channel": str(msg.get("channel") or p["channel"])},
         )
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
@@ -3513,6 +3610,7 @@ class PosterService:
         # 仅在频道或置顶变化时才附带全量 channels 统计，彻底消除 1Hz 实时卡刷新导致的每秒全表聚合扫描与带宽膨胀。
         channels_snap: list[dict[str, Any]] | None = None
         if channel_changed:
+            self._invalidate_channels_cache(owner)
             channels_snap = self.list_channels(owner_key_id=owner)
             patch_payload["channels"] = channels_snap
         self.hub.publish("card_patch", patch_payload, owner_key_id=owner)
@@ -3615,6 +3713,7 @@ class PosterService:
                     "DELETE FROM card_history WHERE card_key=? AND owner_key_id=?", (ck, eff_owner)
                 )
             unread = self.unread_count(conn, owner_key_id=eff_owner)
+        self._invalidate_channels_cache(eff_owner)
         channels_snap = self.list_channels(owner_key_id=eff_owner)
         self.hub.publish(
             "message_delete",
@@ -3627,7 +3726,7 @@ class PosterService:
             entity_type="live_card" if kind_val == "live_card" else "message",
             entity_id=str(ck or msg_id),
             op="delete",
-            payload={"id": msg_id, "card_key": ck, "unread": unread, "channels": channels_snap},
+            payload={"id": msg_id, "card_key": ck, "unread": unread},
         )
         self._dispatch_silent_badge_sync(eff_owner, unread)
         # Dispatch silent Web Push retraction so mobile/desktop lockscreen notification closes automatically
@@ -3960,10 +4059,12 @@ class PosterService:
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
             eff_owner = owner_key_id if owner_key_id is not None else int(row["owner_key_id"] or 0)
             unread = self.unread_count(conn, owner_key_id=eff_owner)
+        self._invalidate_channels_cache(eff_owner)
         channels_snap = self.list_channels(owner_key_id=eff_owner)
+        slim_updated = self._slim_message_for_sync(updated)
         self.hub.publish(
             "message_update",
-            {"message": updated, "unread": unread, "channels": channels_snap},
+            {"message": slim_updated, "unread": unread, "channels": channels_snap},
             owner_key_id=eff_owner,
         )
         self._emit_sync_event(
@@ -3971,7 +4072,7 @@ class PosterService:
             entity_type="live_card" if updated.get("kind") == "live_card" else "message",
             entity_id=str(updated.get("card_key") or msg_id),
             op="upsert",
-            payload={"message": updated, "unread": unread, "action": action, "channels": channels_snap},
+            payload={"message": slim_updated, "unread": unread, "action": action},
             origin_device_id=origin_device_id,
         )
         if action in ("read", "unread"):
@@ -4007,6 +4108,7 @@ class PosterService:
             unread = self.unread_count(conn, owner_key_id=owner)
             count = cur.rowcount
         if count > 0:
+            self._invalidate_channels_cache(owner)
             # 走按 owner 分发的全局广播，确保每个设备订阅者收到按自己信箱计算的
             # unread / channels，而不是只发给单一 owner 或全量混算的数据。
             self._publish_owner_scoped("badge_sync", {"channel": channel_id})
@@ -4019,7 +4121,6 @@ class PosterService:
                     "channel": channel_id,
                     "updated": count,
                     "unread": unread,
-                    "channels": self.list_channels(owner_key_id=owner),
                 },
                 origin_device_id=origin_device_id,
             )
@@ -4818,6 +4919,7 @@ class PosterService:
             owner_channels_cache: dict[int, tuple[int, list[dict[str, Any]]]] = {}
             for msg_id, own_id, ck, kind_val in purged_records[:50]:
                 if own_id not in owner_channels_cache:
+                    self._invalidate_channels_cache(own_id)
                     owner_channels_cache[own_id] = (
                         self.unread_count(owner_key_id=own_id),
                         self.list_channels(owner_key_id=own_id),
