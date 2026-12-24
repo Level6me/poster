@@ -201,7 +201,7 @@ _CTRL_MULTI_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _WS_COLLAPSE_RE = re.compile(r"\s+")
 _TAG_SPLIT_RE = re.compile(r"[,，;；]+")
 _ATX_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*#*\s*$")
-_LOCAL_MEDIA_PATH_RE = re.compile(r"^/media/[a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif)$")
+_LOCAL_MEDIA_PATH_RE = re.compile(r"^/media/[a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif|avif)$")
 _PRIVATE_HOSTNAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"}
 _BOOL_LITERALS = {"0", "1", "true", "false", "yes", "no", "on", "off"}
 
