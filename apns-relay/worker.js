@@ -230,8 +230,8 @@ function isConfigured(env) {
 
 function isPosterReportConfigured(env) {
   return Boolean(
-    String(env.POSTER_REPORT_URL || "").trim() &&
-      String(env.POSTER_REPORT_KEY || "").trim()
+    (String(env.POSTER_REPORT_URL || "").trim() && String(env.POSTER_REPORT_KEY || "").trim()) ||
+    (String(env.POSTER_REPORT_URL_2 || "").trim() && String(env.POSTER_REPORT_KEY_2 || "").trim())
   );
 }
 
@@ -962,22 +962,47 @@ function deltaText(todayVal, yesterdayVal) {
   return diff >= 0 ? `+${pct}%` : `${pct}%`;
 }
 
-async function sendToPoster(env, method, path, body) {
-  const baseUrl = String(env.POSTER_REPORT_URL || "").trim().replace(/\/+$/, "");
-  const pushKey = String(env.POSTER_REPORT_KEY || "").trim();
-  if (!baseUrl || !pushKey) {
+async function sendToPosterSingle(baseUrl, pushKey, method, path, body) {
+  const cleanUrl = String(baseUrl || "").trim().replace(/\/+$/, "");
+  const cleanKey = String(pushKey || "").trim();
+  if (!cleanUrl || !cleanKey) {
     return { ok: false, skipped: true, reason: "poster_report_not_configured" };
   }
-  const resp = await fetch(`${baseUrl}${path}`, {
+  const resp = await fetch(`${cleanUrl}${path}`, {
     method,
     headers: {
       "content-type": "application/json",
-      "x-poster-key": pushKey,
+      "x-poster-key": cleanKey,
     },
     body: JSON.stringify(body),
   });
   const text = (await resp.text()).slice(0, 300);
   return { ok: resp.ok, status: resp.status, body: text };
+}
+
+async function sendToPoster(env, method, path, body) {
+  const targets = [];
+  const u1 = String(env.POSTER_REPORT_URL || "").trim();
+  const k1 = String(env.POSTER_REPORT_KEY || "").trim();
+  if (u1 && k1) targets.push([u1, k1]);
+  const u2 = String(env.POSTER_REPORT_URL_2 || "").trim();
+  const k2 = String(env.POSTER_REPORT_KEY_2 || "").trim();
+  if (u2 && k2) targets.push([u2, k2]);
+  if (targets.length === 0) {
+    return { ok: false, skipped: true, reason: "poster_report_not_configured" };
+  }
+  const results = await Promise.all(
+    targets.map(([u, k]) =>
+      sendToPosterSingle(u, k, method, path, body).catch((e) => ({
+        ok: false,
+        status: 0,
+        body: String(e && e.message ? e.message : e).slice(0, 200),
+      }))
+    )
+  );
+  const primary = results[0];
+  if (results.length === 1) return primary;
+  return { ok: results.some((r) => r.ok), status: primary.status, results };
 }
 
 const COUNTRY_LABELS = {
