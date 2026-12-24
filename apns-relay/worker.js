@@ -1017,13 +1017,17 @@ async function pushLiveMonitorCard(env, summary) {
   const sum24Ok = summary.last_24h.reduce((acc, h) => acc + h.ok, 0);
   const uptime24h = pctText(sum24Ok, sum24Total);
 
+  const todayDelta = (t.total === 0 && y.total > 0)
+    ? `昨日 ${y.total} 次`
+    : deltaText(t.total, y.total);
+
   const blocks = [
     // 基础 metrics 块：免费版与 Pro 列表均原生渲染核心 2×2 指标与趋势，零空白降级
     {
       id: "metrics_core",
       type: "metrics",
       items: [
-        { key: "today", label: "今日推送", value: String(t.total), unit: "次", delta: deltaText(t.total, y.total), tone: "accent" },
+        { key: "today", label: "今日推送", value: String(t.total), unit: "次", delta: todayDelta, tone: "accent" },
         { key: "last24h", label: "近 24h", value: String(sum24Total), unit: "次", delta: `成功 ${uptime24h}`, tone: t.failed === 0 ? "success" : "warning" },
         { key: "all_time", label: "累计总推送", value: String(summary.all_time.total), unit: "次", delta: `成功 ${summary.all_time.ok}`, tone: "neutral" },
         { key: "devices", label: "活跃设备 / 节点", value: `${t.unique_devices} / ${t.unique_nodes}`, delta: `均延 ${t.avg_latency_ms}ms`, tone: "info" },

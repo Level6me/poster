@@ -2133,7 +2133,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                         limit=feed_limit, offset=0, lite=True, owner_key_id=owner
                     )
                     payload_out["cards"] = self.svc.list_messages(
-                        kind="live_card", limit=100, lite=True, owner_key_id=owner
+                        kind="live_card", limit=100, lite=False, owner_key_id=owner
                     )
                 self._respond_json(200, payload_out)
                 return
