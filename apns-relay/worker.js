@@ -15,6 +15,9 @@
  * Optional Secrets for Poster telemetry push & admin endpoints:
  *   - POSTER_REPORT_URL   : Poster server base URL (e.g. https://poster.example.com)
  *   - POSTER_REPORT_KEY   : Poster mailbox push key (pst_...)
+ *   - POSTER_REPORT_URL_2 : Optional secondary Poster server base URL
+ *   - POSTER_REPORT_KEY_2 : Optional secondary Poster mailbox push key
+ *   - RELAY_PUBLIC_HOST   : Optional public relay hostname shown on monitor card
  *   - RELAY_STATS_TOKEN   : Bearer token protecting GET /stats & POST /admin/push-report
  *   - RELAY_AUTH_TOKEN    : Optional Bearer token required on POST /v1/apns
  */
@@ -1250,7 +1253,7 @@ async function pushLiveMonitorCard(env, summary) {
     display: "detail",
     title: "中继节点配置",
     text: [
-      `网关：apns-relay.example.com`,
+      `网关：${String(env.RELAY_PUBLIC_HOST || "apns-relay.example.com").trim()}`,
       `凭据：${configured ? `已激活 (${String(env.APNS_BUNDLE_ID || "").trim()})` : "待写入 Apple .p8 Secrets"}`,
       `限流：单设备 ${maxPerTok}/min · 单节点 ${maxPerIp}/min · 严格脱敏 ${strictZk ? "开启" : "关闭"}`,
       `存储：10s 内存聚合批量落盘（免费上限 100,000/天）`,

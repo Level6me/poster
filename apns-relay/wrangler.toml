@@ -11,10 +11,12 @@ MAX_BIND_PER_IP_PER_MIN = "10"
 MAX_DEVICES_PER_TX = "6"
 GLOBAL_DAILY_HARD_LIMIT = "90000"
 ALLOW_SANDBOX_ENTITLEMENT = "0"
+RELAY_PUBLIC_HOST = "apns-relay.example.com"
 
-routes = [
-  { pattern = "apns-relay.example.com", custom_domain = true }
-]
+# 自定义域名路由（部署时改为你自己的中继域名，或复制为 wrangler.local.toml 覆盖）：
+# routes = [
+#   { pattern = "apns-relay.example.com", custom_domain = true }
+# ]
 
 # SQLite-backed Durable Object for zero-latency, privacy-safe push statistics
 [[durable_objects.bindings]]
@@ -36,5 +38,7 @@ crons = ["*/15 * * * *", "0 13 * * *"]
 #   wrangler secret put APNS_PRIVATE_KEY    # 粘贴 AuthKey_XXXXXX.p8 全文
 #   wrangler secret put POSTER_REPORT_URL   # e.g. https://poster.example.com
 #   wrangler secret put POSTER_REPORT_KEY   # Poster 推送密钥 pst_...
+#   wrangler secret put POSTER_REPORT_URL_2 # 可选：第二个 Poster 节点地址
+#   wrangler secret put POSTER_REPORT_KEY_2 # 可选：第二个 Poster 节点推送密钥
 #   wrangler secret put RELAY_STATS_TOKEN   # 保护 /stats 与 /admin/push-report
 #   wrangler secret put RELAY_AUTH_TOKEN    # 可选：若仅限指定节点访问 /v1/apns

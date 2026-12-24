@@ -14,6 +14,8 @@ data/
 *.log
 outputs/
 node_modules/
+.wrangler/
+apns-relay/wrangler.local.toml
 dist/
 build/
 *.egg-info/
