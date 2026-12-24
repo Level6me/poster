@@ -11,10 +11,12 @@ MAX_BIND_PER_IP_PER_MIN = "10"
 MAX_DEVICES_PER_TX = "6"
 GLOBAL_DAILY_HARD_LIMIT = "90000"
 ALLOW_SANDBOX_ENTITLEMENT = "0"
+RELAY_PUBLIC_HOST = "apns-relay.example.com"
 
-routes = [
-  { pattern = "apns-relay.example.com", custom_domain = true }
-]
+# 自定义域名路由（部署时改为你自己的中继域名，或复制为 wrangler.local.toml 覆盖）：
+# routes = [
+#   { pattern = "apns-relay.example.com", custom_domain = true }
+# ]
 
 # SQLite-backed Durable Object for zero-latency, privacy-safe push statistics
 [[durable_objects.bindings]]

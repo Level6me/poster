@@ -13,6 +13,7 @@
  *   - APNS_PRIVATE_KEY    : Contents of AuthKey_XXXXXX.p8 (PKCS#8 PEM)
  *
  * Optional Secrets for Poster telemetry push & admin endpoints:
+ *   - RELAY_PUBLIC_HOST   : Optional public relay hostname shown on monitor card
  */
 
 const APNS_PRODUCTION_HOST = "https://api.push.apple.com";
@@ -1246,7 +1247,7 @@ async function pushLiveMonitorCard(env, summary) {
     display: "detail",
     title: "中继节点配置",
     text: [
-      `网关：apns-relay.example.com`,
+      `网关：${String(env.RELAY_PUBLIC_HOST || "apns-relay.example.com").trim()}`,
       `凭据：${configured ? `已激活 (${String(env.APNS_BUNDLE_ID || "").trim()})` : "待写入 Apple .p8 Secrets"}`,
       `限流：单设备 ${maxPerTok}/min · 单节点 ${maxPerIp}/min · 严格脱敏 ${strictZk ? "开启" : "关闭"}`,
       `存储：10s 内存聚合批量落盘（免费上限 100,000/天）`,
