@@ -269,6 +269,12 @@ _DANGEROUS_CSS_RE = re.compile(
     r"(?:" + "|".join(_DANGEROUS_CSS_PATTERNS) + r")",
     re.IGNORECASE,
 )
+_SAFE_CSS_COLOR_FUNC_RE = re.compile(
+    r"\b(?:rgba?|hsla?)\(\s*\d{1,3}%?(?:\s*,\s*|\s+)\d{1,3}%?(?:\s*,\s*|\s+)\d{1,3}%?"
+    r"(?:\s*(?:,|/)\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)",
+    re.IGNORECASE,
+)
+_SAFE_HTML_BGCOLOR_RE = re.compile(r"^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z]{3,20})$")
 # M1: 沙箱 iframe 内禁止一切可用于悬浮遮挡 / 点击劫持 / 视觉欺骗的 CSS 属性。
 # 典型组合：position:fixed/absolute/sticky + inset/top + z-index + opacity +
 # pointer-events 可在卡片上叠一层透明全屏元素劫持点击。连供应商前缀一并剔除。
@@ -985,8 +991,12 @@ def _sanitize_sandbox_css(css_raw: str) -> str:
             v = _WS_COLLAPSE_RE.sub(" ", val).strip()
             if not p or not v or p not in _SAFE_CSS_PROPS:
                 continue
-            if len(v) > 200 or "\\" in v or "(" in v or ")" in v or "@" in v or "<" in v or ">" in v:
+            if len(v) > 200 or "\\" in v or "@" in v or "<" in v or ">" in v:
                 continue
+            if "(" in v or ")" in v:
+                stripped_parens = _SAFE_CSS_COLOR_FUNC_RE.sub("", v)
+                if "(" in stripped_parens or ")" in stripped_parens:
+                    continue
             if _DANGEROUS_CSS_RE.search(v):
                 continue
             if _SANDBOX_CSS_BANNED_PROP_RE.search(f"{p}:{v};"):
@@ -1009,6 +1019,7 @@ class _SafeHTMLSanitizer(HTMLParser):
         self.mode = mode if mode in VALID_HTML_MODES else "inline"
         self.out: list[str] = []
         self._skip_depth = 0
+        self._head_depth = 0
         self._in_style = False
         self._style_buf: list[str] = []
 
@@ -1018,6 +1029,9 @@ class _SafeHTMLSanitizer(HTMLParser):
             if t not in _HTML_VOID_TAGS:
                 self._skip_depth += 1
             return
+        if self.mode == "sandbox" and t == "head":
+            self._head_depth += 1
+            return
         if self.mode == "sandbox" and t == "style":
             self._in_style = True
             self._style_buf = []
@@ -1025,6 +1039,8 @@ class _SafeHTMLSanitizer(HTMLParser):
         if t in _HTML_DROP_CONTENT_TAGS or (self.mode == "inline" and t == "style"):
             if t not in _HTML_VOID_TAGS:
                 self._skip_depth = 1
+            return
+        if self._head_depth > 0:
             return
         if self.mode == "inline":
             if t not in _HTML_INLINE_ALLOWED_TAGS:
@@ -1066,6 +1082,15 @@ class _SafeHTMLSanitizer(HTMLParser):
             elif k in {"width", "height", "colspan", "rowspan"} and t in {"img", "td", "th", "table", "col"}:
                 if re.fullmatch(r"\d{1,4}%?", v):
                     clean_attrs.append(f'{k}="{v}"')
+            elif k in {"cellpadding", "cellspacing", "border"} and t == "table":
+                if re.fullmatch(r"\d{1,3}", v):
+                    clean_attrs.append(f'{k}="{v}"')
+            elif k == "valign" and t in {"tr", "td", "th", "tbody", "thead", "tfoot"}:
+                if v.lower() in {"top", "middle", "bottom", "baseline"}:
+                    clean_attrs.append(f'valign="{v.lower()}"')
+            elif k == "bgcolor" and t in {"table", "tr", "td", "th", "tbody", "thead", "tfoot", "div", "section"}:
+                if _SAFE_HTML_BGCOLOR_RE.fullmatch(v):
+                    clean_attrs.append(f'bgcolor="{v}"')
             elif k == "open" and t == "details":
                 clean_attrs.append("open")
             elif self.mode == "sandbox" and k in {"class", "id"}:
@@ -1101,6 +1126,11 @@ class _SafeHTMLSanitizer(HTMLParser):
             if t not in _HTML_VOID_TAGS:
                 self._skip_depth = max(0, self._skip_depth - 1)
             return
+        if t == "head" and self._head_depth > 0:
+            self._head_depth = max(0, self._head_depth - 1)
+            return
+        if self._head_depth > 0:
+            return
         if t in _HTML_VOID_TAGS:
             return
         if self.mode == "inline":
@@ -1115,7 +1145,7 @@ class _SafeHTMLSanitizer(HTMLParser):
         if self._in_style:
             self._style_buf.append(data)
             return
-        if self._skip_depth > 0:
+        if self._skip_depth > 0 or self._head_depth > 0:
             return
         self.out.append(_html_mod.escape(data, quote=False))
 

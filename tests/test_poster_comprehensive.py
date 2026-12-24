@@ -1164,6 +1164,45 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         self.assertNotIn("pointer-events", html)
         self.assertIn(".e{padding:12px;color:teal;}", html)
 
+    def test_email_html_sandbox_head_style_rgba_and_table_attrs(self) -> None:
+        email_html = (
+            "<html><head>"
+            "<title>Should Not Leak</title>"
+            "<meta charset='utf-8'>"
+            "<style>"
+            ".mail-card{color:rgb(51, 51, 51);background-color:rgba(245, 247, 250, 0.95);border:1px solid rgba(0,0,0,0.08);}"
+            ".bad{background:url(https://evil.example/px.gif);color:var(--x);}"
+            "</style>"
+            "</head><body>"
+            '<table cellpadding="12" cellspacing="0" border="0" bgcolor="#ffffff">'
+            '<tr><td valign="top" bgcolor="#f8fafc" class="mail-card">邮件正文内容</td></tr>'
+            "</table>"
+            "</body></html>"
+        )
+        res = self.svc.push(
+            {
+                "title": "邮件 HTML 渲染增强测试",
+                "format": "html",
+                "html_mode": "sandbox",
+                "body": email_html,
+            },
+            sync_delivery=True,
+        )
+        block = next(b for b in res["message"]["blocks"] if b["type"] == "html")
+        h = block["html"]
+        self.assertNotIn("Should Not Leak", h)
+        self.assertNotIn("evil.example", h)
+        self.assertNotIn("var(--x)", h)
+        self.assertIn("rgb(51, 51, 51)", h)
+        self.assertIn("rgba(245, 247, 250, 0.95)", h)
+        self.assertIn('cellpadding="12"', h)
+        self.assertIn('cellspacing="0"', h)
+        self.assertIn('border="0"', h)
+        self.assertIn('bgcolor="#ffffff"', h)
+        self.assertIn('valign="top"', h)
+        self.assertIn('bgcolor="#f8fafc"', h)
+        self.assertIn("邮件正文内容", h)
+
     def test_gallery_layout_captions_and_media_upload_end_to_end(self) -> None:
         # 1. Unauthorized upload rejected
         st, _, _ = self._raw_req("POST", "/api/v1/media", body=self.png_bytes, headers={"Content-Type": "image/png"})
