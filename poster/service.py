@@ -3227,13 +3227,14 @@ class PosterService:
                             merged_meta["finished_at"] = round(now, 3)
                             break
                 blocks_json_str = json.dumps(blocks_to_save, ensure_ascii=False)
-                slim_blocks_preview, _ = _slim_blocks_for_list(blocks_to_save)
+                slim_blocks_preview, blocks_trimmed = _slim_blocks_for_list(blocks_to_save)
                 lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
+                lite_trimmed_flag = 1 if blocks_trimmed else 0
                 conn.execute(
                     """
                     UPDATE messages SET
                         sent_key_id=?, kind=?, channel_id=?, thread=?, title=?, subtitle=?, summary=?, body=?,
-                        blocks_json=?, lite_blocks_json=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
+                        blocks_json=?, lite_blocks_json=?, lite_trimmed=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
                         url=?, copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         revision=?, expires_at=?, footer=?, raw_meta_json=?, updated_at=?, is_read=?
                     WHERE id=?
@@ -3249,6 +3250,7 @@ class PosterService:
                         p["body"],
                         blocks_json_str,
                         lite_blocks_json_str,
+                        lite_trimmed_flag,
                         json.dumps(p["actions"], ensure_ascii=False),
                         json.dumps(p["tags"], ensure_ascii=False),
                         p["icon"] or existing["icon"],
@@ -3289,16 +3291,17 @@ class PosterService:
                             break
                 conn_meta = json.dumps(new_meta, ensure_ascii=False)
                 blocks_json_str = json.dumps(p["blocks"], ensure_ascii=False)
-                slim_blocks_preview, _ = _slim_blocks_for_list(p["blocks"])
+                slim_blocks_preview, blocks_trimmed = _slim_blocks_for_list(p["blocks"])
                 lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
+                lite_trimmed_flag = 1 if blocks_trimmed else 0
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
                         owner_key_id, sent_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, body,
-                        blocks_json, lite_blocks_json, actions_json, tags_json, icon, image, images_json,
+                        blocks_json, lite_blocks_json, lite_trimmed, actions_json, tags_json, icon, image, images_json,
                         url, copy_text, auto_copy, tone, level, privacy, pinned, is_read,
                         revision, expires_at, footer, raw_meta_json, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     """,
                     (
                         owner,
@@ -3313,6 +3316,7 @@ class PosterService:
                         p["body"],
                         blocks_json_str,
                         lite_blocks_json_str,
+                        lite_trimmed_flag,
                         json.dumps(p["actions"], ensure_ascii=False),
                         json.dumps(p["tags"], ensure_ascii=False),
                         p["icon"],
@@ -3635,12 +3639,13 @@ class PosterService:
                 new_rev = int(msg["revision"]) + 1
                 blocks_json_str = json.dumps(blocks, ensure_ascii=False)
                 images_json_str = json.dumps(images, ensure_ascii=False)
-                slim_blocks_preview, _ = _slim_blocks_for_list(blocks)
+                slim_blocks_preview, blocks_trimmed = _slim_blocks_for_list(blocks)
                 lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
+                lite_trimmed_flag = 1 if blocks_trimmed else 0
                 conn.execute(
                     """
                     UPDATE messages SET
-                        sent_key_id=?, thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?, lite_blocks_json=?,
+                        sent_key_id=?, thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?, lite_blocks_json=?, lite_trimmed=?,
                         actions_json=?, tags_json=?, icon=?, image=?, images_json=?, url=?,
                         copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         footer=?, expires_at=?, raw_meta_json=?, revision=?, updated_at=?
@@ -3655,6 +3660,7 @@ class PosterService:
                         body,
                         blocks_json_str,
                         lite_blocks_json_str,
+                        lite_trimmed_flag,
                         json.dumps(actions, ensure_ascii=False),
                         json.dumps(tags, ensure_ascii=False),
                         icon,
@@ -3954,11 +3960,15 @@ class PosterService:
                     )
                     params.extend([like, like, like, like, like, like, like])
 
+        # 智能免 lite：正文 <= 600 字且无大块裁剪的短消息直接随列表返回完整内容并标 lite=False，
+        # 让绝大多数日常短通知点开即 0ms 秒开、零额外网络往返与零骨架屏。
         select_cols = (
             "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
-            "CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
+            "CASE WHEN length(body) <= 600 THEN body WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
+            "(length(body) > 600) AS _body_truncated, "
             "CASE WHEN kind != 'live_card' AND lite_blocks_json != '' THEN lite_blocks_json ELSE blocks_json END AS blocks_json, "
             "(kind != 'live_card' AND lite_blocks_json != '') AS _has_lite_blocks, "
+            "lite_trimmed AS _lite_trimmed, "
             "actions_json, tags_json, icon, image, images_json, url, copy_text, "
             "auto_copy, tone, level, privacy, pinned, starred, read_later_at, is_read, revision, expires_at, "
             "footer, raw_meta_json, created_at, updated_at"
@@ -3990,10 +4000,14 @@ class PosterService:
             items = [self.db.row_to_message(r) for r in rows]
             if lite:
                 for r, m in zip(rows, items):
-                    if not r["_has_lite_blocks"]:
-                        slim_b, _ = _slim_blocks_for_list(m.get("blocks"))
+                    body_truncated = bool(r["_body_truncated"])
+                    trimmed_flag = int(r["_lite_trimmed"]) if r["_lite_trimmed"] is not None else -1
+                    if r["_has_lite_blocks"] and trimmed_flag >= 0:
+                        blocks_trimmed = bool(trimmed_flag)
+                    else:
+                        slim_b, blocks_trimmed = _slim_blocks_for_list(m.get("blocks"))
                         m["blocks"] = slim_b
-                    m["lite"] = True
+                    m["lite"] = bool(body_truncated or blocks_trimmed)
             card_keys = [m["card_key"] for m in items if m["card_key"]]
             histories = self._load_card_histories(conn, card_keys, owner_key_id=owner_key_id)
             for m in items:
@@ -4165,6 +4179,50 @@ class PosterService:
                     conn, [msg["card_key"]], owner_key_id=owner_key_id
                 ).get(msg["card_key"], {})
             return msg
+
+    def get_messages_batch(
+        self,
+        msg_ids: list[int],
+        *,
+        owner_key_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """批量按 ID 拉取完整消息（单次 SQL + 严格信箱隔离），供客户端首屏与邻条静默预取，上限 20 条。"""
+        deduped: list[int] = []
+        seen: set[int] = set()
+        for raw_id in msg_ids:
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                deduped.append(mid)
+                if len(deduped) >= 20:
+                    break
+        if not deduped:
+            return []
+        now = time.time()
+        ph = ",".join("?" for _ in deduped)
+        owner_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
+        b_params: list[Any] = [*deduped, now] + ([] if owner_key_id is None else [owner_key_id])
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM messages WHERE id IN ({ph}) AND (expires_at=0 OR expires_at>?)" + owner_clause,
+                b_params,
+            ).fetchall()
+            by_id: dict[int, dict[str, Any]] = {}
+            card_keys: list[str] = []
+            for row in rows:
+                msg = self.db.row_to_message(row)
+                by_id[int(msg["id"])] = msg
+                if msg["card_key"]:
+                    card_keys.append(str(msg["card_key"]))
+            if card_keys:
+                histories = self._load_card_histories(conn, card_keys, owner_key_id=owner_key_id)
+                for msg in by_id.values():
+                    if msg["card_key"]:
+                        msg["history"] = histories.get(msg["card_key"], {})
+        return [by_id[mid] for mid in deduped if mid in by_id]
 
     def mutate_message(
         self,
