@@ -2322,6 +2322,20 @@ class PosterHandler(BaseHTTPRequestHandler):
                 )
                 self._respond_json(200, res, etag=True)
                 return
+            if path == "/api/app/messages/batch":
+                raw_ids = str(q.get("ids") or "").strip()
+                parsed_ids: list[int] = []
+                for part in raw_ids.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    try:
+                        parsed_ids.append(int(part))
+                    except ValueError:
+                        continue
+                items = self.svc.get_messages_batch(parsed_ids, owner_key_id=owner)
+                self._respond_json(200, {"items": items}, etag=True)
+                return
             m_msg = re.fullmatch(r"/api/app/messages/([0-9]+)", path)
             if m_msg:
                 msg = self.svc.get_message(int(m_msg.group(1)), owner_key_id=owner)

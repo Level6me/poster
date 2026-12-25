@@ -607,6 +607,8 @@ class PosterDB:
                 conn.execute("UPDATE messages SET sent_key_id = owner_key_id WHERE sent_key_id = 0")
             if "lite_blocks_json" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN lite_blocks_json TEXT NOT NULL DEFAULT ''")
+            if "lite_trimmed" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN lite_trimmed INTEGER NOT NULL DEFAULT -1")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_sent_key_channel ON messages(sent_key_id, channel_id)"
             )
