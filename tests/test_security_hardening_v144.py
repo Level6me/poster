@@ -180,12 +180,16 @@ class TestHTTPHardeningV144(unittest.TestCase):
         self.assertEqual(st_priv, 403)
         self.assertEqual(obj_priv.get("error"), "privacy_message")
 
-    def test_http_auth_exchange_requires_pkce(self) -> None:
+    def test_http_auth_exchange_removed(self) -> None:
         admin = self.svc.auth.create_user("bob", role="admin")
         bundle = self.svc.auth.issue_session(admin, auth_method="passkey")
-        code_no_pkce = self.svc.auth.create_auth_code(bundle, pkce_challenge="")
-        st, _ = self._req("POST", "/api/app/auth/exchange", body={"code": code_no_pkce})
-        self.assertEqual(st, 401)
+        st, _ = self._req(
+            "POST",
+            "/api/app/auth/exchange",
+            body={"code": "pac_test"},
+            headers={"Authorization": f"Bearer {bundle['access_token']}"},
+        )
+        self.assertEqual(st, 404)
 
 
 if __name__ == "__main__":

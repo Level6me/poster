@@ -12,7 +12,7 @@ from pathlib import Path
 from poster.db import PosterDB
 from poster.server import PosterHTTPServer
 from poster.service import PosterService
-from poster.webauthn import CBORDecodeError, cbor_decode, sanitize_redirect_uri
+from poster.webauthn import CBORDecodeError, cbor_decode
 
 
 class CommSecurityHardeningTests(unittest.TestCase):
@@ -55,60 +55,16 @@ class CommSecurityHardeningTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_passkey_page_escapes_script_context_and_sets_csp_nonce(self) -> None:
-        status, hdrs, raw = self._raw_req(
-            "GET",
-            "/auth/passkey?mode=login&state=%3C%2Fscript%3E%3Cimg%20src%3Dx%3E&device_name=a%26b%3Cc%3E",
+    def test_web_passkey_fallback_endpoints_removed(self) -> None:
+        st_pk, _, _ = self._raw_req("GET", "/auth/passkey?mode=login")
+        self.assertEqual(st_pk, 404)
+        st_ex, _, _ = self._raw_req(
+            "POST",
+            "/api/app/auth/exchange",
+            body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
         )
-        self.assertEqual(status, 200)
-        html_text = raw.decode("utf-8")
-        self.assertNotIn("</script><img", html_text)
-        self.assertIn("\\u003c/script\\u003e", html_text)
-        self.assertIn('id="pk-cfg" type="application/json"', html_text)
-        csp = hdrs.get("content-security-policy", "")
-        self.assertIn("default-src 'self'", csp)
-        self.assertIn("'nonce-", csp)
-        self.assertIn("frame-ancestors 'none'", csp)
-        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
-
-    def test_redirect_uri_strict_allowlist_blocks_hijacking(self) -> None:
-        self.assertEqual(sanitize_redirect_uri(""), "poster://auth-callback")
-        self.assertEqual(sanitize_redirect_uri("poster://auth-callback"), "poster://auth-callback")
-        for bad in (
-            "https://attacker.example/steal",
-            "http://attacker.example/steal",
-            "javascript:alert(1)",
-            "poster://other-host",
-            "poster://auth-callback?extra=1",
-        ):
-            with self.assertRaises(ValueError):
-                sanitize_redirect_uri(bad)
-            st, _, _ = self._raw_req("GET", f"/auth/passkey?redirect_uri={bad}")
-            self.assertEqual(st, 400, f"Expected 400 for redirect_uri={bad}")
-
-    def test_auth_code_wipes_bundle_after_exchange_and_verifies_redirect_uri(self) -> None:
-        user = self.svc.auth.create_user("alice", role="admin")
-        bundle = self.svc.auth.issue_session(user, device_name="iPhone")
-        code = self.svc.auth.create_auth_code(
-            bundle,
-            pkce_challenge="",
-            redirect_uri="poster://auth-callback",
-        )
-        # Mismatched redirect_uri fails without consuming
-        self.assertIsNone(
-            self.svc.auth.exchange_auth_code(code, redirect_uri="https://attacker.example")
-        )
-        exchanged = self.svc.auth.exchange_auth_code(code, redirect_uri="poster://auth-callback")
-        self.assertIsNotNone(exchanged)
-        assert exchanged is not None
-        self.assertEqual(exchanged["session_id"], bundle["session_id"])
-        # Replay fails and stored bundle_json is wiped
-        self.assertIsNone(self.svc.auth.exchange_auth_code(code))
-        with self.db.tx(write=False) as conn:
-            row = conn.execute("SELECT bundle_json, used_at FROM auth_codes").fetchone()
-            self.assertIsNotNone(row)
-            self.assertEqual(str(row["bundle_json"]), "")
-            self.assertGreater(float(row["used_at"]), 0)
+        self.assertEqual(st_ex, 404)
 
     def test_untrusted_x_forwarded_host_ignored_and_trusted_proxy_hsts(self) -> None:
         # Untrusted peer: X-Forwarded-Host must NOT poison rp_id
@@ -306,23 +262,15 @@ class CommSecurityHardeningTests(unittest.TestCase):
         self.assertEqual(st_429, 429)
         self.assertEqual(json.loads(raw_429.decode("utf-8")).get("error"), "rate_limited")
 
-    def test_exchange_and_refresh_are_rate_limited(self) -> None:
+    def test_refresh_is_rate_limited(self) -> None:
         for _ in range(15):
             st, _, _ = self._raw_req(
                 "POST",
-                "/api/app/auth/exchange",
-                body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
+                "/api/app/auth/refresh",
+                body=json.dumps({"refresh_token": "prt_wrong"}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
             )
             self.assertEqual(st, 401)
-        st_ex_429, _, _ = self._raw_req(
-            "POST",
-            "/api/app/auth/exchange",
-            body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        self.assertEqual(st_ex_429, 429)
-
         st_rf_429, _, _ = self._raw_req(
             "POST",
             "/api/app/auth/refresh",
