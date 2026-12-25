@@ -103,15 +103,8 @@ class TestAdminConsole(unittest.TestCase):
         self.assertIn("runAdminPasskeyLogin(true)", raw_admin)
         self.assertNotIn('id="auth-seg"', raw_admin)
 
-        st_pk, pk_page, _ = self._req("GET", "/auth/passkey")
-        self.assertEqual(st_pk, 200)
-        raw_pk = pk_page["_raw"]
-        self.assertIn("user-scalable=no", raw_pk)
-        self.assertIn("gesturestart", raw_pk)
-        self.assertIn("runPasskeyLogin(true)", raw_pk)
-        self.assertNotIn('id="tabs-bar"', raw_pk)
-        self.assertNotIn("--accent-soft", raw_pk)
-        self.assertNotIn("--shadow-modal", raw_pk)
+        st_pk, _, _ = self._req("GET", "/auth/passkey")
+        self.assertEqual(st_pk, 404)
 
         st_css, _, css_hdrs = self._req("GET", "/admin/assets/aui.bundle.css")
         self.assertEqual(st_css, 200)

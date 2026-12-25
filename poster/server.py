@@ -29,7 +29,7 @@ from .admin_ui import render_admin_console
 from .auth import SessionPrincipal
 from .db import PosterDB
 from .service import PosterService
-from .webauthn import WebAuthnError, render_passkey_auth_page, sanitize_redirect_uri
+from .webauthn import WebAuthnError
 
 logger = logging.getLogger("poster.server")
 
@@ -2014,42 +2014,6 @@ class PosterHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/auth/passkey":
-            q = self._query_dict(parsed.query)
-            try:
-                safe_redirect = sanitize_redirect_uri(str(q.get("redirect_uri") or ""))
-            except ValueError as exc:
-                self._respond_json(400, {"error": "invalid_redirect_uri", "message": str(exc)})
-                return
-            csp_nonce = secrets.token_urlsafe(16)
-            html_page = render_passkey_auth_page(
-                mode=str(q.get("mode") or "login"),
-                invite_code=str(q.get("invite") or ""),
-                bind_ticket=str(q.get("ticket") or ""),
-                pkce_challenge=str(q.get("code_challenge") or ""),
-                state=str(q.get("state") or ""),
-                redirect_uri=safe_redirect,
-                device_name=str(q.get("device_name") or ""),
-                device_id=str(q.get("device_id") or ""),
-                rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
-                has_users=self.svc.auth.user_count() > 0,
-                allow_public_registration=self.svc.auth.allow_public_registration(),
-                csp_nonce=csp_nonce,
-            )
-            passkey_csp = (
-                "default-src 'self'; "
-                f"script-src 'self' 'nonce-{csp_nonce}'; "
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data:; "
-                "connect-src 'self'; "
-                "base-uri 'none'; "
-                "form-action 'self'; "
-                "frame-ancestors 'none'; "
-                "object-src 'none'"
-            )
-            self._respond_html(200, html_page, csp=passkey_csp)
-            return
-
         if path == "/api/app/stream":
             self._handle_sse()
             return
@@ -2602,19 +2566,11 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_id=str(body.get("device_id") or self._origin_device_id()),
                     device_name=str(body.get("device_name") or ""),
                 )
-                pkce_chg = str(body.get("pkce_challenge") or "").strip()
-                redirect_uri = sanitize_redirect_uri(str(body.get("redirect_uri") or ""))
-                if pkce_chg:
-                    auth_code = self.svc.auth.create_auth_code(
-                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri
-                    )
-                    self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
-                else:
-                    self._respond_json(
-                        200,
-                        bundle,
-                        extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
-                    )
+                self._respond_json(
+                    200,
+                    bundle,
+                    extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                )
             except (ValueError, WebAuthnError) as exc:
                 limiter.record(ip)
                 self._respond_json(400, {"error": "passkey_verify_failed", "message": str(exc)})
@@ -2666,47 +2622,14 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_id=str(body.get("device_id") or self._origin_device_id()),
                     device_name=str(body.get("device_name") or ""),
                 )
-                pkce_chg = str(body.get("pkce_challenge") or "").strip()
-                redirect_uri = sanitize_redirect_uri(str(body.get("redirect_uri") or ""))
-                if pkce_chg:
-                    auth_code = self.svc.auth.create_auth_code(
-                        bundle, pkce_challenge=pkce_chg, redirect_uri=redirect_uri
-                    )
-                    self._respond_json(200, {"ok": True, "auth_code": auth_code, "user": bundle["user"]})
-                else:
-                    self._respond_json(
-                        200,
-                        bundle,
-                        extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
-                    )
+                self._respond_json(
+                    200,
+                    bundle,
+                    extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                )
             except (ValueError, WebAuthnError) as exc:
                 limiter.record(ip)
                 self._respond_json(401, {"error": "passkey_login_failed", "message": str(exc)})
-            return
-
-        if path == "/api/app/auth/exchange":
-            ex_limiter: _RateLimiter = self.server.token_exchange_limiter  # type: ignore[attr-defined]
-            ip = self._client_ip()
-            if ex_limiter.is_limited(ip):
-                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请 1 分钟后再试"})
-                return
-            try:
-                body = self._read_json_body()
-            except ValueError as exc:
-                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
-                return
-            bundle = self.svc.auth.exchange_auth_code(
-                str(body.get("code") or ""),
-                pkce_verifier=str(body.get("code_verifier") or ""),
-                redirect_uri=str(body.get("redirect_uri") or ""),
-                require_pkce=True,
-            )
-            if not bundle:
-                ex_limiter.record(ip)
-                self._respond_json(401, {"error": "invalid_code", "message": "授权码无效或已过期"})
-                return
-            ex_limiter.clear(ip)
-            self._respond_json(200, bundle)
             return
 
         if path == "/api/app/auth/invites":

@@ -14,11 +14,9 @@ from typing import Any
 
 from .db import PosterDB
 from .webauthn import (
-    DEFAULT_REDIRECT_URI,
     WebAuthnError,
     b64url_decode,
     b64url_encode,
-    sanitize_redirect_uri,
     verify_authentication_response,
     verify_registration_response,
 )
@@ -28,7 +26,6 @@ logger = logging.getLogger("poster.auth")
 ACCESS_TOKEN_TTL_SECONDS = 1800          # 30 minutes
 REFRESH_TOKEN_TTL_SECONDS = 86400 * 90   # 90 days
 CHALLENGE_TTL_SECONDS = 180              # 3 minutes
-AUTH_CODE_TTL_SECONDS = 60               # 1 minute (PKCE ASWebAuthenticationSession handoff)
 SYNC_EVENT_RETENTION_SECONDS = 86400 * 2  # 48 hours (older gaps fall back to fast bootstrap)
 SYNC_EVENT_MAX_PER_USER = 500
 VIEW_HISTORY_MAX_ENTRIES = 120
@@ -813,82 +810,6 @@ class AuthManager:
             )
         except Exception:
             pass
-
-    # ------------------------------------------------------------------
-    # PKCE Auth Code Exchange (for iOS ASWebAuthenticationSession)
-    # ------------------------------------------------------------------
-
-    def create_auth_code(
-        self,
-        session_bundle: dict[str, Any],
-        *,
-        pkce_challenge: str = "",
-        redirect_uri: str = DEFAULT_REDIRECT_URI,
-    ) -> str:
-        safe_redirect = sanitize_redirect_uri(redirect_uri)
-        code = "pac_" + secrets.token_urlsafe(24)
-        code_hash = _sha256_hex(code)
-        now = time.time()
-        with self.db.tx(write=True) as conn:
-            conn.execute("DELETE FROM auth_codes WHERE expires_at<? OR used_at>0", (now - 300,))
-            conn.execute(
-                "INSERT INTO auth_codes(code_hash, user_id, session_id, bundle_json, pkce_challenge, redirect_uri, expires_at, used_at, created_at) "
-                "VALUES (?,?,?,?,?,?,?,0,?)",
-                (
-                    code_hash,
-                    int(session_bundle["user"]["id"]),
-                    str(session_bundle["session_id"]),
-                    json.dumps(session_bundle, ensure_ascii=False, separators=(",", ":")),
-                    str(pkce_challenge or "").strip()[:128],
-                    safe_redirect,
-                    now + AUTH_CODE_TTL_SECONDS,
-                    now,
-                ),
-            )
-        return code
-
-    def exchange_auth_code(
-        self,
-        code: str,
-        *,
-        pkce_verifier: str = "",
-        redirect_uri: str = "",
-        require_pkce: bool = False,
-    ) -> dict[str, Any] | None:
-        raw = str(code or "").strip()
-        if not raw.startswith("pac_"):
-            return None
-        code_hash = _sha256_hex(raw)
-        now = time.time()
-        with self.db.tx(write=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM auth_codes WHERE code_hash=? AND used_at=0 AND expires_at>?",
-                (code_hash, now),
-            ).fetchone()
-            if not row:
-                return None
-            if redirect_uri:
-                if str(redirect_uri).strip() != str(row["redirect_uri"] or ""):
-                    return None
-            expected_challenge = str(row["pkce_challenge"] or "")
-            if require_pkce and not expected_challenge:
-                return None
-            if expected_challenge:
-                verifier = str(pkce_verifier or "").strip()
-                if not verifier:
-                    return None
-                actual = b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
-                if not hmac.compare_digest(actual, expected_challenge):
-                    return None
-            bundle_raw = str(row["bundle_json"] or "")
-            # 消费授权码时立即擦除明文令牌载荷，避免已用授权码残留敏感会话凭据。
-            cur = conn.execute(
-                "UPDATE auth_codes SET used_at=?, bundle_json='' WHERE code_hash=? AND used_at=0",
-                (now, code_hash),
-            )
-            if cur.rowcount == 0 or not bundle_raw:
-                return None
-            return json.loads(bundle_raw)
 
     # ------------------------------------------------------------------
     # Passkey Ceremonies (WebAuthn Level 2/3)

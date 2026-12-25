@@ -174,40 +174,23 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
             cred_id=cred_id,
             cose_key=cose_key,
         )
-        verifier = b64url_encode(secrets.token_bytes(32))
-        pkce_chg = b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
-        st, reg = self._req(
+        st, bundle = self._req(
             "POST",
             "/api/app/auth/passkey/register/verify",
             {
                 "challenge_id": opt["challenge_id"],
                 "name": "Alice iPhone",
                 "credential": cred,
-                "pkce_challenge": pkce_chg,
-                "redirect_uri": "poster://auth-callback",
                 "device_name": "iPhone 16",
                 "device_id": "dev-iphone",
             },
         )
-        self.assertEqual(st, 200, reg)
-        self.assertTrue(reg["auth_code"].startswith("pac_"))
-
-        # Wrong verifier fails
-        st_bad, _ = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": "wrong"})
-        self.assertEqual(st_bad, 401)
-
-        # Correct PKCE verifier succeeds once
-        st, bundle = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": verifier})
         self.assertEqual(st, 200, bundle)
         self.assertTrue(bundle["access_token"].startswith("v2."))
         self.assertTrue(bundle["refresh_token"].startswith("prt_"))
-
-        # Replaying auth_code fails
-        st_replay, _ = self._req("POST", "/api/app/auth/exchange", {"code": reg["auth_code"], "code_verifier": verifier})
-        self.assertEqual(st_replay, 401)
         return bundle, priv, cred_id
 
-    def test_aasa_and_auth_page(self) -> None:
+    def test_aasa_and_web_passkey_fallback_removed(self) -> None:
         for aasa_path in ("/.well-known/apple-app-site-association", "/apple-app-site-association"):
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
             conn.request("GET", aasa_path, headers={"Host": "poster.example.com", "X-Forwarded-Proto": "https"})
@@ -223,9 +206,10 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
             self.assertIn("/m/*", paths)
             self.assertIn("/card/*", paths)
 
-        st_html, page = self._req("GET", "/auth/passkey?mode=login&state=xyz")
-        self.assertEqual(st_html, 200)
-        self.assertIn("navigator.credentials", page["_raw"])
+        st_html, _ = self._req("GET", "/auth/passkey?mode=login&state=xyz")
+        self.assertEqual(st_html, 404)
+        st_ex, _ = self._req("POST", "/api/app/auth/exchange", {"code": "pac_fake", "code_verifier": "abc"})
+        self.assertEqual(st_ex, 404)
 
     def test_native_ios_passkey_direct_bundle_and_bind_ticket(self) -> None:
         # Native iOS ASAuthorization flow: no Cookie, no Origin, no PKCE -> direct PosterAuthBundle
@@ -601,12 +585,9 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
         self.assertEqual(st_tk, 200, tk_res)
         self.assertTrue(tk_res["ticket"].startswith("pbt_"))
 
-        # /auth/passkey?mode=add&ticket=... renders add-passkey ceremony page with cross-platform fallback & InvalidStateError guidance
-        st_pg, pg = self._req("GET", f"/auth/passkey?mode=add&ticket={tk_res['ticket']}")
-        self.assertEqual(st_pg, 200)
-        self.assertIn("bindTicket", pg["_raw"])
-        self.assertIn("btn-reg-cross", pg["_raw"])
-        self.assertIn("InvalidStateError", pg["_raw"])
+        # Web /auth/passkey fallback page is removed
+        st_pg, _ = self._req("GET", f"/auth/passkey?mode=add&ticket={tk_res['ticket']}")
+        self.assertEqual(st_pg, 404)
 
         # cross-platform attachment option propagates into authenticatorSelection (and invalid value is ignored)
         st_opt_bad, opt_bad = self._req(
