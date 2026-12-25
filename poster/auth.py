@@ -172,18 +172,33 @@ class AuthManager:
         except Exception:
             return False
 
-    def set_user_password(self, user_id: int, new_password: str) -> None:
+    def set_user_password(
+        self,
+        user_id: int,
+        new_password: str,
+        *,
+        current_password: str | None = None,
+        except_session_id: str = "",
+    ) -> None:
         hashed = self._hash_password(new_password)
         with self.db.tx(write=True) as conn:
-            cur = conn.execute(
+            row = conn.execute(
+                "SELECT id, password_hash FROM users WHERE id=?",
+                (int(user_id),),
+            ).fetchone()
+            if not row:
+                raise ValueError("用户不存在")
+            existing_hash = str(row["password_hash"] or "")
+            if current_password is not None and existing_hash:
+                if not self._verify_password(current_password, existing_hash):
+                    raise ValueError("当前登录密码不正确")
+            conn.execute(
                 "UPDATE users SET password_hash=?, updated_at=? WHERE id=?",
                 (hashed, time.time(), int(user_id)),
             )
-            if cur.rowcount == 0:
-                raise ValueError("用户不存在")
-        self.invalidate_user_cache(int(user_id))
+        self.revoke_all_user_sessions(int(user_id), except_session_id=except_session_id)
 
-    def clear_user_password(self, user_id: int) -> None:
+    def clear_user_password(self, user_id: int, *, except_session_id: str = "") -> None:
         with self.db.tx(write=True) as conn:
             pk_cnt = int(
                 conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (int(user_id),)).fetchone()[0]
@@ -194,7 +209,7 @@ class AuthManager:
                 "UPDATE users SET password_hash='', updated_at=? WHERE id=?",
                 (time.time(), int(user_id)),
             )
-        self.invalidate_user_cache(int(user_id))
+        self.revoke_all_user_sessions(int(user_id), except_session_id=except_session_id)
 
     def login_with_password(
         self,
@@ -1015,6 +1030,7 @@ class AuthManager:
         if att in ("platform", "cross-platform"):
             auth_selection["authenticatorAttachment"] = att
 
+        meta["rp_id"] = str(rp_id or "").strip().lower()
         challenge_id, challenge = self._create_challenge("passkey_register", user_id, meta)
         return {
             "challenge_id": challenge_id,
@@ -1052,13 +1068,18 @@ class AuthManager:
         require_uv: bool = True,
     ) -> dict[str, Any]:
         chg = self._consume_challenge(challenge_id, "passkey_register")
+        bound_rp_id = str((chg.get("meta") or {}).get("rp_id") or "").strip().lower()
+        norm_expected_rp = str(expected_rp_id or "").strip().lower()
+        if bound_rp_id and norm_expected_rp and bound_rp_id != norm_expected_rp:
+            raise WebAuthnError("RP ID 与挑战签发域名不一致")
+        effective_rp_id = bound_rp_id or norm_expected_rp
         resp = credential.get("response") or {}
         verified = verify_registration_response(
             client_data_json_b64=str(resp.get("clientDataJSON") or ""),
             attestation_object_b64=str(resp.get("attestationObject") or ""),
             expected_challenge=str(chg["challenge"]),
             expected_origins=expected_origins,
-            expected_rp_id=expected_rp_id,
+            expected_rp_id=effective_rp_id,
             require_uv=require_uv,
         )
 
@@ -1213,6 +1234,11 @@ class AuthManager:
             if not user_row or str(user_row["status"]) != "active":
                 raise WebAuthnError("账号已停用或不存在")
 
+        bound_rp_id = str((chg.get("meta") or {}).get("rp_id") or "").strip().lower()
+        norm_expected_rp = str(expected_rp_id or "").strip().lower()
+        if bound_rp_id and norm_expected_rp and bound_rp_id != norm_expected_rp:
+            raise WebAuthnError("RP ID 与挑战签发域名不一致")
+        effective_rp_id = bound_rp_id or norm_expected_rp
         resp = credential.get("response") or {}
         verified = verify_authentication_response(
             client_data_json_b64=str(resp.get("clientDataJSON") or ""),
@@ -1222,7 +1248,7 @@ class AuthManager:
             stored_sign_count=int(pk_row["sign_count"] or 0),
             expected_challenge=str(chg["challenge"]),
             expected_origins=expected_origins,
-            expected_rp_id=expected_rp_id,
+            expected_rp_id=effective_rp_id,
             require_uv=require_uv,
         )
 
@@ -1276,7 +1302,7 @@ class AuthManager:
             )
             return cur.rowcount > 0
 
-    def delete_passkey(self, user_id: int, passkey_id: str) -> bool:
+    def delete_passkey(self, user_id: int, passkey_id: str, *, except_session_id: str = "") -> bool:
         with self.db.tx(write=True) as conn:
             cnt = int(conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (int(user_id),)).fetchone()[0])
             if cnt <= 1:
@@ -1285,7 +1311,10 @@ class AuthManager:
                 "DELETE FROM passkeys WHERE id=? AND user_id=?",
                 (str(passkey_id), int(user_id)),
             )
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.revoke_all_user_sessions(int(user_id), except_session_id=except_session_id)
+        return deleted
 
     # ------------------------------------------------------------------
     # Multi-Device Preferences Sync (including global Quiet Hours)

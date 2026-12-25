@@ -225,7 +225,7 @@ def cose_to_public_key(cose_bytes: bytes) -> tuple[int, Any]:
     if kty == 3 and alg == -257:
         n = cose.get(-1)
         e = cose.get(-2)
-        if not isinstance(n, bytes) or not isinstance(e, bytes) or len(n) < 128:
+        if not isinstance(n, bytes) or not isinstance(e, bytes) or len(n) < 128 or len(n) > 512:
             raise WebAuthnError("RS256 公钥参数非法")
         pub_numbers = rsa.RSAPublicNumbers(
             int.from_bytes(e, "big"),
@@ -244,7 +244,7 @@ def _origin_matches(actual_origin: str, expected_origins: set[str], rp_id: str) 
     parsed = urlsplit(actual)
     host = (parsed.hostname or "").lower()
     rp = rp_id.strip().lower()
-    if parsed.scheme == "https" and (host == rp or host.endswith("." + rp)):
+    if parsed.scheme == "https" and host == rp:
         return True
     if parsed.scheme == "http" and host in ("localhost", "127.0.0.1") and rp in ("localhost", "127.0.0.1"):
         return True
@@ -269,6 +269,8 @@ def _parse_client_data(
         raise WebAuthnError(f"clientDataJSON.type 不匹配: {data.get('type')}")
     if not hmac.compare_digest(str(data.get("challenge") or ""), expected_challenge):
         raise WebAuthnError("WebAuthn challenge 校验失败")
+    if data.get("crossOrigin") is True:
+        raise WebAuthnError("拒绝跨源 iframe 发起的 WebAuthn 认证")
     origin = str(data.get("origin") or "")
     if not _origin_matches(origin, expected_origins, expected_rp_id):
         raise WebAuthnError(f"WebAuthn origin 不匹配: {origin}")

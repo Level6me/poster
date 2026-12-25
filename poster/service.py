@@ -1132,6 +1132,13 @@ class PosterService:
                 )
                 if int(key_id) == default_id:
                     raise ValueError("不能删除默认推送密钥")
+                if key_owner_uid > 0:
+                    user_primary = conn.execute(
+                        "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC LIMIT 1",
+                        (key_owner_uid,),
+                    ).fetchone()
+                    if user_primary and int(key_id) == int(user_primary["id"]):
+                        raise ValueError("不能删除用户的默认主推送密钥，请先删除或注销该用户")
             # 删除信箱前先清理其全部数据，避免孤儿消息，以及默认 key 改指后历史泄露。
             msg_ids = [
                 int(r[0])
@@ -3807,14 +3814,18 @@ class PosterService:
                 where.append("id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
                 params.append(fts_q)
             else:
-                escaped_q = _escape_like(q)
-                like = f"%{escaped_q}%"
-                where.append(
-                    "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
-                    "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
-                    "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
-                )
-                params.extend([like, like, like, like, like, like, like])
+                # 含中文双字词或多词空格组合时，按词组拆分 AND 跨列匹配，
+                # 解决「油价 湖北」等跨标题/正文/标签的组合词在单 LIKE 下返回 0 条的问题。
+                terms = tokens if (is_pure_word_query and len(tokens) > 1) else [q]
+                for term in terms:
+                    escaped_term = _escape_like(term)
+                    like = f"%{escaped_term}%"
+                    where.append(
+                        "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
+                        "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
+                        "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like, like, like, like, like, like, like])
 
         select_cols = (
             "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
@@ -3905,14 +3916,18 @@ class PosterService:
                 where.append("id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)")
                 params.append(fts_q)
             else:
-                escaped_q = _escape_like(q)
-                like = f"%{escaped_q}%"
-                where.append(
-                    "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
-                    "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
-                    "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
-                )
-                params.extend([like, like, like, like, like, like, like])
+                # 含中文双字词或多词空格组合时，按词组拆分 AND 跨列匹配，
+                # 解决「油价 湖北」等跨标题/正文/标签的组合词在单 LIKE 下返回 0 条的问题。
+                terms = tokens if (is_pure_word_query and len(tokens) > 1) else [q]
+                for term in terms:
+                    escaped_term = _escape_like(term)
+                    like = f"%{escaped_term}%"
+                    where.append(
+                        "(title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' "
+                        "OR body LIKE ? ESCAPE '\\' OR blocks_json LIKE ? ESCAPE '\\' "
+                        "OR thread LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([like, like, like, like, like, like, like])
 
         group_expr = "CASE WHEN thread != '' THEN 'th:' || channel_id || ':' || thread ELSE 'msg:' || id END"
         with self.db.tx(write=False) as conn:

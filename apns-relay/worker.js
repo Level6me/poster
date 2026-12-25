@@ -104,8 +104,9 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-async function shortSha256Hex(value) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value || "")));
+async function shortSha256Hex(value, salt = "") {
+  const input = salt ? `${salt}:${String(value || "")}` : String(value || "");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
   const bytes = new Uint8Array(digest);
   let hex = "";
   for (let i = 0; i < 6; i++) {
@@ -1640,7 +1641,8 @@ async function handlePush(request, env, ctx) {
   const startMs = Date.now();
   const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
   const country = String(request.cf?.country || "").trim().toUpperCase();
-  const ipHash = await shortSha256Hex(clientIp);
+  const ipSalt = String(env.TELEMETRY_HASH_SALT || "poster-relay-ip-v2").trim();
+  const ipHash = await shortSha256Hex(clientIp, ipSalt);
 
   if (!isConfigured(env)) {
     recordTelemetryAsync(env, ctx, {
@@ -1756,7 +1758,7 @@ async function handlePush(request, env, ctx) {
     String(env.ENFORCE_DEVICE_QUOTA || "").trim().toLowerCase()
   );
   let quotaHitLastFree = false;
-  if (enforceQuota && pushType !== "background") {
+  if (enforceQuota) {
     const stub = getStatsStub(env);
     if (stub) {
       const qResp = await stub.fetch("https://stats.internal/quota/check", {
@@ -1823,8 +1825,20 @@ async function handlePush(request, env, ctx) {
     payload = redactPayloadZeroKnowledge(payload, pushType);
   }
 
-  // 当免费用户触达当日第 20 条上限时，在通知正文末尾温和附注提示（不超 4KB 预算时才追加）
-  if (quotaHitLastFree && pushType === "alert" && payload?.aps?.alert && typeof payload.aps.alert === "object") {
+  // 当免费用户触达当日第 20 条上限时，在通知正文末尾温和附注提示（不超 4KB 预算时才追加）；
+  // 零知识盲盒占位消息禁止篡改 aps.alert.body，避免破坏客户端 NSE 精确匹配回源。
+  const isZeroKnowledgePlaceholder =
+    strictZk ||
+    Boolean(payload?.poster?.hydrate_token) ||
+    (String(payload?.aps?.alert?.body || "").trim() === "收到一条新消息" &&
+      Number(payload?.aps?.["mutable-content"] || 0) === 1);
+  if (
+    quotaHitLastFree &&
+    !isZeroKnowledgePlaceholder &&
+    pushType === "alert" &&
+    payload?.aps?.alert &&
+    typeof payload.aps.alert === "object"
+  ) {
     const note = "\n（今日 20 条免费推送额度已用完，后续消息仍正常保存在收件箱）";
     const candidate = structuredClone(payload);
     candidate.aps.alert.body = String(candidate.aps.alert.body || "") + note;
@@ -2005,6 +2019,90 @@ const OID_P256 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03,
 const OID_P384 = new Uint8Array([0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22]);
 const OID_ECDSA_SHA256 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
 const OID_ECDSA_SHA384 = new Uint8Array([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]);
+// X.509 v3 standard & Apple App Store StoreKit 2 JWS extension OIDs (raw DER OID value hex)
+const EXT_OID_BASIC_CONSTRAINTS = "551d13"; // 2.5.29.19
+const EXT_OID_KEY_USAGE = "551d0f"; // 2.5.29.15
+const EXT_OID_APPLE_STOREKIT_LEAF = "2a864886f76364060b01"; // 1.2.840.113635.100.6.11.1
+
+function bytesToHex(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function parseX509Extensions(certBytes, start, end) {
+  let hasBasicConstraints = false;
+  let isCA = false;
+  let pathLenConstraint = null;
+  let hasKeyUsage = false;
+  let hasKeyCertSign = false;
+  const extensionOids = new Set();
+
+  let cursor = start;
+  while (cursor < end) {
+    const field = readDerElement(certBytes, cursor);
+    cursor = field.next;
+    if (field.tag !== 0xa3) continue; // [3] EXPLICIT Extensions
+    const extSeq = readDerElement(certBytes, field.start);
+    if (extSeq.tag !== 0x30) throw new Error("Invalid X.509 Extensions SEQUENCE");
+    let ep = extSeq.start;
+    while (ep < extSeq.end) {
+      const ext = readDerElement(certBytes, ep);
+      ep = ext.next;
+      if (ext.tag !== 0x30) throw new Error("Invalid X.509 Extension item");
+      const oidEl = readDerElement(certBytes, ext.start);
+      if (oidEl.tag !== 0x06) throw new Error("Missing X.509 Extension OID");
+      const oidHex = bytesToHex(certBytes.slice(oidEl.start, oidEl.end));
+      extensionOids.add(oidHex);
+
+      let nextEl = readDerElement(certBytes, oidEl.next);
+      if (nextEl.tag === 0x01) {
+        // Optional critical BOOLEAN
+        nextEl = readDerElement(certBytes, nextEl.next);
+      }
+      if (nextEl.tag !== 0x04) throw new Error("Missing X.509 Extension extnValue");
+      const valBytes = certBytes.slice(nextEl.start, nextEl.end);
+
+      if (oidHex === EXT_OID_BASIC_CONSTRAINTS) {
+        hasBasicConstraints = true;
+        const bcSeq = readDerElement(valBytes, 0);
+        if (bcSeq.tag !== 0x30) throw new Error("Invalid BasicConstraints SEQUENCE");
+        let bp = bcSeq.start;
+        if (bp < bcSeq.end) {
+          const first = readDerElement(valBytes, bp);
+          if (first.tag === 0x01) {
+            isCA = first.end > first.start && valBytes[first.start] !== 0x00;
+            bp = first.next;
+          }
+          if (bp < bcSeq.end) {
+            const plEl = readDerElement(valBytes, bp);
+            if (plEl.tag === 0x02 && plEl.end > plEl.start && (plEl.end - plEl.start) <= 4) {
+              let pl = 0;
+              for (let k = plEl.start; k < plEl.end; k++) {
+                pl = (pl << 8) | valBytes[k];
+              }
+              pathLenConstraint = pl;
+            }
+          }
+        }
+      } else if (oidHex === EXT_OID_KEY_USAGE) {
+        hasKeyUsage = true;
+        const kuBit = readDerElement(valBytes, 0);
+        if (kuBit.tag !== 0x03 || kuBit.end - kuBit.start < 2) {
+          throw new Error("Invalid KeyUsage BIT STRING");
+        }
+        const unusedBits = valBytes[kuBit.start];
+        const firstOctet = valBytes[kuBit.start + 1];
+        // RFC 5280 KeyUsage bit 5 (MSB-first, mask 0x04) = keyCertSign
+        const totalBits = (kuBit.end - kuBit.start - 1) * 8 - unusedBits;
+        hasKeyCertSign = totalBits >= 6 && (firstOctet & 0x04) !== 0;
+      }
+    }
+  }
+  return { hasBasicConstraints, isCA, pathLenConstraint, hasKeyUsage, hasKeyCertSign, extensionOids };
+}
 
 function parseX509CertParts(certBytes) {
   const cert = readDerElement(certBytes, 0);
@@ -2041,7 +2139,8 @@ function parseX509CertParts(certBytes) {
   }
   if (el.tag !== 0x30) throw new Error("Missing SubjectPublicKeyInfo");
   const spki = certBytes.slice(pos, el.end);
-  return { tbsRaw, sigAlgRaw, sigDer, spki, notBeforeMs, notAfterMs };
+  const extInfo = parseX509Extensions(certBytes, el.next, tbs.end);
+  return { tbsRaw, sigAlgRaw, sigDer, spki, notBeforeMs, notAfterMs, ...extInfo };
 }
 
 function derEcdsaSigToP1363(derSig, coordLen) {
@@ -2109,6 +2208,28 @@ async function verifyAppleStoreKitJWS(jwsToken, expectedBundleId, { allowSandbox
   const rootFp = await sha256Hex(certs[certs.length - 1].raw);
   if (rootFp !== APPLE_ROOT_CA_G3_SHA256) {
     throw new Error("JWS 根证书非官方 Apple Root CA - G3");
+  }
+
+  // 1.5) Enforce X.509 v3 BasicConstraints, KeyUsage(keyCertSign), pathLenConstraint & Apple StoreKit 2 leaf OID
+  const leafCert = certs[0];
+  if (leafCert.isCA) {
+    throw new Error("StoreKit JWS 叶子证书不可为 CA 证书");
+  }
+  if (!leafCert.extensionOids.has(EXT_OID_APPLE_STOREKIT_LEAF)) {
+    throw new Error("StoreKit JWS 叶子证书缺少 Apple App Store 官方签名扩展 OID");
+  }
+  for (let i = 1; i < certs.length; i++) {
+    const caCert = certs[i];
+    if (!caCert.hasBasicConstraints || !caCert.isCA) {
+      throw new Error(`Apple 证书链第 ${i} 级缺少合法 CA BasicConstraints 约束`);
+    }
+    if (caCert.hasKeyUsage && !caCert.hasKeyCertSign) {
+      throw new Error(`Apple 证书链第 ${i} 级缺少 keyCertSign 权限`);
+    }
+    const intermediateBelow = i - 1; // number of non-leaf CA certs below certs[i]
+    if (caCert.pathLenConstraint !== null && intermediateBelow > caCert.pathLenConstraint) {
+      throw new Error(`Apple 证书链第 ${i} 级超出 pathLenConstraint 限制`);
+    }
   }
 
   // 2) Cryptographically verify every link in the X.509 chain (cert[i] signed by cert[i+1])
@@ -2235,7 +2356,7 @@ async function handleEntitlementBind(request, env) {
 }
 
 function checkStatsAuth(request, env) {
-  const token = String(env.RELAY_STATS_TOKEN || env.RELAY_AUTH_TOKEN || "").trim();
+  const token = String(env.RELAY_STATS_TOKEN || "").trim();
   if (!token) return false;
   const auth = request.headers.get("authorization") || "";
   const provided = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
