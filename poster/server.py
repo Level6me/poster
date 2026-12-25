@@ -36,6 +36,23 @@ logger = logging.getLogger("poster.server")
 _FALLBACK_SESSION_SECRET = secrets.token_bytes(32)
 
 
+def _normalize_rate_limit_key(key: str) -> str:
+    """对非回环 IPv6 地址按 /64 网段归一，防止单子网无限换地址绕过限流。"""
+    raw = str(key or "").strip()
+    if ":" not in raw:
+        return raw
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        if not addr.is_loopback:
+            return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return raw
+
+
 class _RateLimiter:
     """Thread-safe sliding-window rate limiter with bounded key memory."""
 
@@ -47,6 +64,7 @@ class _RateLimiter:
         self._hits: dict[str, deque[float]] = {}
 
     def is_limited(self, key: str) -> bool:
+        key = _normalize_rate_limit_key(key)
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
@@ -61,6 +79,7 @@ class _RateLimiter:
             return len(dq) >= self._max
 
     def record(self, key: str) -> None:
+        key = _normalize_rate_limit_key(key)
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
@@ -83,6 +102,7 @@ class _RateLimiter:
             dq.append(now)
 
     def clear(self, key: str) -> None:
+        key = _normalize_rate_limit_key(key)
         with self._lock:
             self._hits.pop(key, None)
 
@@ -794,7 +814,16 @@ class PosterHandler(BaseHTTPRequestHandler):
                 # 个人 App 接口严格锁定在当前登录用户的自有密钥集合内，禁止管理员借 X-Poster-Key 横向切入他人信箱。
                 if key_rec and int(key_rec["id"]) in principal.owned_key_ids:
                     return (self.svc.resolve_mailbox_owner_id(key_rec), principal.is_admin)
-            owner_id = principal.primary_key_id if principal.primary_key_id > 0 else None
+            if principal.primary_key_id > 0:
+                owner_id: int | None = principal.primary_key_id
+            elif principal.is_admin:
+                owner_id = None
+            else:
+                self._respond_json(
+                    403,
+                    {"error": "mailbox_unavailable", "message": "当前账号未绑定有效信箱密钥"},
+                )
+                return None
             return (owner_id, principal.is_admin)
 
         # 若客户端显式携带了 Passkey v2 Bearer 令牌，但已过期或被吊销，严禁静默降级到 X-Poster-Key 返回 200：
@@ -2480,7 +2509,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                     ip=ip,
                     user_agent=self.headers.get("User-Agent", ""),
                 )
-                limiter.clear(ip)
                 self._sync_app_session_device_from_bundle(
                     bundle,
                     device_id=str(body.get("device_id") or self._origin_device_id()),
@@ -2569,7 +2597,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                     ip=ip,
                     user_agent=self.headers.get("User-Agent", ""),
                 )
-                limiter.clear(ip)
                 self._sync_app_session_device_from_bundle(
                     bundle,
                     device_id=str(body.get("device_id") or self._origin_device_id()),
@@ -2634,7 +2661,6 @@ class PosterHandler(BaseHTTPRequestHandler):
                     ip=ip,
                     user_agent=self.headers.get("User-Agent", ""),
                 )
-                limiter.clear(ip)
                 self._sync_app_session_device_from_bundle(
                     bundle,
                     device_id=str(body.get("device_id") or self._origin_device_id()),
@@ -2764,14 +2790,12 @@ class PosterHandler(BaseHTTPRequestHandler):
                     rf_limiter.record(ip)
                     self._respond_json(401, {"error": "invalid_refresh_token", "message": "会话已失效，请重新使用通行密钥登录"})
                     return
-                rf_limiter.clear(ip)
                 self._respond_json(200, refreshed)
                 return
             if not self._is_app_authed():
                 rf_limiter.record(ip)
                 self._respond_json(401, {"error": "unauthorized", "message": "请先登录"})
                 return
-            rf_limiter.clear(ip)
             expected = getattr(self.server, "admin_password", "")
             if not expected:
                 self._respond_json(200, {"ok": True, "token": "", "expires_at": 0})
@@ -3120,7 +3144,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body()
-                self.svc.auth.set_user_password(principal.user_id, str(body.get("password") or ""))
+                cur_pwd = str(body["current_password"]) if "current_password" in body else None
+                self.svc.auth.set_user_password(
+                    principal.user_id,
+                    str(body.get("password") or ""),
+                    current_password=cur_pwd,
+                    except_session_id=principal.session_id,
+                )
                 self._respond_json(200, {"ok": True, "has_password": True})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
@@ -3366,7 +3396,10 @@ class PosterHandler(BaseHTTPRequestHandler):
             if principal is None:
                 return
             try:
-                self.svc.auth.clear_user_password(principal.user_id)
+                self.svc.auth.clear_user_password(
+                    principal.user_id,
+                    except_session_id=principal.session_id,
+                )
                 self._respond_json(200, {"ok": True, "has_password": False})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})
@@ -3378,7 +3411,11 @@ class PosterHandler(BaseHTTPRequestHandler):
             if principal is None:
                 return
             try:
-                deleted = self.svc.auth.delete_passkey(principal.user_id, unquote(m_pk_del.group(1)))
+                deleted = self.svc.auth.delete_passkey(
+                    principal.user_id,
+                    unquote(m_pk_del.group(1)),
+                    except_session_id=principal.session_id,
+                )
                 self._respond_json(200 if deleted else 404, {"ok": deleted})
             except ValueError as exc:
                 self._respond_json(400, {"error": "validation_error", "message": str(exc)})

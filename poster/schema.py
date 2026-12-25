@@ -939,6 +939,13 @@ def safe_sandbox_link(url: Any) -> str:
     return u
 
 
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_EXTRA_DANGEROUS_CSS_RE = re.compile(
+    r"(?:url|image-set|cross-fade|element|expression)\s*\(|\\|/\*",
+    re.IGNORECASE,
+)
+
+
 def _sanitize_inline_style(style_raw: str) -> str:
     if not style_raw:
         return ""
@@ -948,10 +955,16 @@ def _sanitize_inline_style(style_raw: str) -> str:
             continue
         prop, val = part.split(":", 1)
         p = prop.strip().lower()
-        v = _WS_COLLAPSE_RE.sub(" ", val).strip()
+        # 剥离合法 CSS 注释后再校验，并直接拒绝含反斜杠转义（如 \75rl(...)）或未闭合注释的值。
+        if "\\" in val:
+            continue
+        stripped_val = _CSS_COMMENT_RE.sub("", val)
+        if "/*" in stripped_val or "*/" in stripped_val:
+            continue
+        v = _WS_COLLAPSE_RE.sub(" ", stripped_val).strip()
         if not p or not v or p not in _SAFE_CSS_PROPS:
             continue
-        if len(v) > 200 or _DANGEROUS_CSS_RE.search(v):
+        if len(v) > 200 or _DANGEROUS_CSS_RE.search(v) or _EXTRA_DANGEROUS_CSS_RE.search(v):
             continue
         if p == "display" and v.lower() not in _SAFE_DISPLAY_VALUES:
             continue

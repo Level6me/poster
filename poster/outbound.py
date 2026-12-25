@@ -41,9 +41,25 @@ def validate_outbound_port(port: int, *, allow_private: bool = False) -> None:
         raise ValueError(f"禁止请求非允许的出站端口: {port}")
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
+
+
 def _forbidden(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return not ip.ipv4_mapped.is_global
+        if ip.sixtofour is not None:
+            return not ip.sixtofour.is_global
+        if ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            return (not server_ip.is_global) or (not client_ip.is_global)
+        if ip in _NAT64_WELL_KNOWN_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            return not embedded_v4.is_global
+        if ip in _NAT64_LOCAL_NET or ip in _IPV4_COMPAT_NET:
+            return True
     return not ip.is_global
 
 
