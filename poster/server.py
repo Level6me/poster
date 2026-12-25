@@ -23,6 +23,7 @@ import time
 import traceback
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlsplit
+import zlib
 
 from . import __version__
 from .admin_ui import render_admin_console
@@ -347,6 +348,8 @@ class PosterHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Poster/1.1"
     timeout = 15
+    # 开启 TCP_NODELAY：消除 Linux Nagle 算法与客户端 Delayed ACK 叠加带来的 40ms 响应/SSE 帧延迟。
+    disable_nagle_algorithm = True
 
     def setup(self) -> None:
         super().setup()
@@ -537,10 +540,32 @@ class PosterHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
         *,
         cache_control: str = "no-store",
+        etag: bool = False,
     ) -> None:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        use_gz = len(raw) >= 1024 and self._accepts_gzip()
-        wire = gzip.compress(raw, compresslevel=5) if use_gz else raw
+        etag_val = ""
+        if etag and status == 200 and self.command in ("GET", "HEAD"):
+            etag_val = f'W/"{hashlib.blake2b(raw, digest_size=12).hexdigest()}"'
+            inm = self.headers.get("If-None-Match", "").strip()
+            if inm and (inm == etag_val or inm == "*" or etag_val in [p.strip() for p in inm.split(",")]):
+                self.send_response(304)
+                self.send_header("ETag", etag_val)
+                self.send_header("Cache-Control", cache_control)
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+                self._send_hsts_header_if_https()
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.send_header("Content-Length", "0")
+                self._send_connection_headers()
+                self.end_headers()
+                return
+        # compresslevel=1 在 JSON 载荷上压缩率与 level=5 接近（差 ~3%），但 CPU 耗时降低 3~4 倍。
+        use_gz = len(raw) >= 512 and self._accepts_gzip()
+        wire = gzip.compress(raw, compresslevel=1) if use_gz else raw
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", cache_control)
@@ -548,6 +573,8 @@ class PosterHandler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self._send_hsts_header_if_https()
+        if etag_val:
+            self.send_header("ETag", etag_val)
         if use_gz:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
@@ -579,6 +606,23 @@ class PosterHandler(BaseHTTPRequestHandler):
         if len(raw) != length:
             raise ValueError("请求体不完整")
         self._body_consumed = True
+        cenc = self.headers.get("Content-Encoding", "").strip().lower()
+        if cenc == "gzip":
+            try:
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                raw = decomp.decompress(raw, max_bytes + 1)
+                if len(raw) > max_bytes or decomp.unconsumed_tail:
+                    raise ValueError("解压后请求体过大")
+                tail = decomp.flush()
+                if len(raw) + len(tail) > max_bytes:
+                    raise ValueError("解压后请求体过大")
+                raw += tail
+            except ValueError:
+                raise
+            except (zlib.error, EOFError) as exc:
+                raise ValueError("无效的 gzip 请求体") from exc
+        elif cenc and cenc != "identity":
+            raise ValueError(f"不支持的请求压缩编码: {cenc}")
         ctype = self.headers.get("Content-Type", "").lower()
         if "application/x-www-form-urlencoded" in ctype:
             try:
@@ -2176,13 +2220,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if principal is None:
                     self._respond_json(401, {"error": "unauthorized", "message": "请使用通行密钥登录"})
                     return
-                self._respond_json(200, self.svc.auth.get_preferences(principal.user_id))
+                self._respond_json(200, self.svc.auth.get_preferences(principal.user_id), etag=True)
                 return
             if path == "/api/app/history":
                 if principal is None:
                     self._respond_json(401, {"error": "unauthorized", "message": "请使用通行密钥登录"})
                     return
-                self._respond_json(200, {"items": self.svc.auth.list_view_history(principal.user_id)})
+                self._respond_json(200, {"items": self.svc.auth.list_view_history(principal.user_id)}, etag=True)
                 return
             if path == "/api/app/bootstrap":
                 apns_st = self.svc.apns_status()
@@ -2231,7 +2275,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     payload_out["cards"] = self.svc.list_messages(
                         kind="live_card", limit=100, lite=False, owner_key_id=owner
                     )
-                self._respond_json(200, payload_out)
+                self._respond_json(200, payload_out, etag=True)
                 return
             if path == "/api/app/messages":
                 try:
@@ -2255,7 +2299,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     lite=str(q.get("lite") or "") in {"1", "true"},
                     owner_key_id=owner,
                 )
-                self._respond_json(200, res)
+                self._respond_json(200, res, etag=True)
                 return
             if path == "/api/app/threads":
                 try:
@@ -2276,7 +2320,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     offset=offset_val,
                     owner_key_id=owner,
                 )
-                self._respond_json(200, res)
+                self._respond_json(200, res, etag=True)
                 return
             m_msg = re.fullmatch(r"/api/app/messages/([0-9]+)", path)
             if m_msg:
@@ -2284,14 +2328,14 @@ class PosterHandler(BaseHTTPRequestHandler):
                 if not msg:
                     self._respond_json(404, {"error": "not_found"})
                     return
-                self._respond_json(200, msg)
+                self._respond_json(200, msg, etag=True)
                 return
             if path == "/api/app/cards":
                 res = self.svc.list_messages(kind="live_card", limit=100, owner_key_id=owner)
-                self._respond_json(200, res)
+                self._respond_json(200, res, etag=True)
                 return
             if path == "/api/app/channels":
-                self._respond_json(200, {"items": self.svc.list_channels(owner_key_id=owner)})
+                self._respond_json(200, {"items": self.svc.list_channels(owner_key_id=owner)}, etag=True)
                 return
             if path == "/api/app/devices":
                 devices_out = (
@@ -2299,10 +2343,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                     if principal is not None
                     else (self.svc.list_devices() if is_admin else [])
                 )
-                self._respond_json(200, {"items": devices_out})
+                self._respond_json(200, {"items": devices_out}, etag=True)
                 return
             if path == "/api/app/keys":
-                self._respond_json(200, {"items": self._visible_push_keys(owner, is_admin)})
+                self._respond_json(200, {"items": self._visible_push_keys(owner, is_admin)}, etag=True)
                 return
 
         self._respond_json(404, {"error": "not_found"})
