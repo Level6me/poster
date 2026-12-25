@@ -312,26 +312,19 @@ class PosterHTTPServer(ThreadingHTTPServer):
             "POSTER_REQUIRE_PASSWORD_FOR_REGISTER", ""
         ).strip().lower() in ("1", "true", "yes", "on")
         self._req_sem = threading.BoundedSemaphore(max(8, max_concurrent_requests))
+        # Keep-Alive 空闲等待不占用活跃请求槽位，外层连接池允许 4 倍并发连接以杜绝 15s 空闲保活饿死新请求。
+        self._conn_sem = threading.BoundedSemaphore(max(64, max_concurrent_requests * 4))
         self._req_local = threading.local()
         super().__init__(server_address, PosterHandler)
 
     def process_request_thread(self, request, client_address) -> None:
-        released = [False]
-
-        def release_once() -> None:
-            if not released[0]:
-                released[0] = True
-                self._req_sem.release()
-
-        self._req_local.release_sem = release_once
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._req_local.release_sem = None
-            release_once()
+            self._conn_sem.release()
 
     def process_request(self, request, client_address) -> None:
-        if not self._req_sem.acquire(timeout=5.0):
+        if not self._conn_sem.acquire(timeout=5.0):
             try:
                 request.sendall(
                     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -346,7 +339,7 @@ class PosterHTTPServer(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except Exception:
-            self._req_sem.release()
+            self._conn_sem.release()
             raise
 
 
@@ -497,22 +490,45 @@ class PosterHandler(BaseHTTPRequestHandler):
     def _safe_dispatch(self, fn: Callable[[], None]) -> None:
         self._response_started = False
         self._body_consumed = False
-        if self._csrf_rejected():
-            self._respond_json(403, {"error": "csrf_rejected", "message": "跨站请求被拒绝"})
-            return
+        srv = getattr(self, "server", None)
+        req_sem = getattr(srv, "_req_sem", None)
+        req_local = getattr(srv, "_req_local", None)
+        acquired = False
+        released = [False]
+
+        def release_once() -> None:
+            if acquired and not released[0] and req_sem is not None:
+                released[0] = True
+                req_sem.release()
+
+        if req_sem is not None:
+            if not req_sem.acquire(timeout=5.0):
+                self._respond_json(503, {"error": "server_busy", "message": "Server busy"})
+                return
+            acquired = True
+            if req_local is not None:
+                req_local.release_sem = release_once
         try:
-            fn()
-        except Exception:
-            # 异常日志与访问日志共用脱敏路径，路径/查询串中的密钥绝不外泄。
-            logger.error(
-                "Unhandled error while processing %s %s: %s",
-                self.command, _sanitize_log_text(self.path), _sanitize_log_text(traceback.format_exc()),
-            )
-            if not self._response_started:
-                try:
-                    self._respond_json(500, {"error": "internal_error", "message": "服务器内部错误"})
-                except OSError:
-                    pass
+            if self._csrf_rejected():
+                self._respond_json(403, {"error": "csrf_rejected", "message": "跨站请求被拒绝"})
+                return
+            try:
+                fn()
+            except Exception:
+                # 异常日志与访问日志共用脱敏路径，路径/查询串中的密钥绝不外泄。
+                logger.error(
+                    "Unhandled error while processing %s %s: %s",
+                    self.command, _sanitize_log_text(self.path), _sanitize_log_text(traceback.format_exc()),
+                )
+                if not self._response_started:
+                    try:
+                        self._respond_json(500, {"error": "internal_error", "message": "服务器内部错误"})
+                    except OSError:
+                        pass
+        finally:
+            if req_local is not None:
+                req_local.release_sem = None
+            release_once()
 
     def _respond_json(
         self,

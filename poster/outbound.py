@@ -6,9 +6,15 @@ import ipaddress
 import os
 import socket
 import ssl
+import threading
+import time
 import urllib.parse
 
 DEFAULT_ALLOWED_OUTBOUND_PORTS: frozenset[int] = frozenset({80, 443, 8080, 8443})
+_DEFAULT_SSL_CTX = ssl.create_default_context()
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[tuple[str, int, bool], tuple[float, str]] = {}
+_DNS_CACHE_TTL = 60.0
 
 
 def allowed_outbound_ports() -> frozenset[int] | None:
@@ -75,8 +81,24 @@ def _resolve(url: str, allow_private: bool) -> tuple[urllib.parse.SplitResult, s
         literal = ipaddress.ip_address(host)
         addresses = [str(literal)]
     except ValueError:
+        cache_key = (host.lower(), port, bool(allow_private))
+        now = time.monotonic()
+        with _DNS_CACHE_LOCK:
+            cached = _DNS_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _DNS_CACHE_TTL:
+            return parsed, host, port, cached[1]
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         addresses = list(dict.fromkeys(info[4][0] for info in infos))
+        if not addresses:
+            raise ValueError("目标域名无法解析")
+        for address in addresses:
+            if not allow_private and _forbidden(ipaddress.ip_address(address)):
+                raise ValueError("禁止请求内网或保留地址")
+        with _DNS_CACHE_LOCK:
+            if len(_DNS_CACHE) > 256:
+                _DNS_CACHE.clear()
+            _DNS_CACHE[cache_key] = (now, addresses[0])
+        return parsed, host, port, addresses[0]
     if not addresses:
         raise ValueError("目标域名无法解析")
     for address in addresses:
@@ -101,7 +123,7 @@ def request_pinned(url: str, *, method: str, data: bytes | None = None,
             self.sock = self._context.wrap_socket(raw, server_hostname=host)
 
     conn_cls = PinnedHTTPS if parsed.scheme.lower() == "https" else PinnedHTTP
-    conn = conn_cls(host, port, timeout=timeout, context=ssl.create_default_context()) if parsed.scheme.lower() == "https" else conn_cls(host, port, timeout=timeout)
+    conn = conn_cls(host, port, timeout=timeout, context=_DEFAULT_SSL_CTX) if parsed.scheme.lower() == "https" else conn_cls(host, port, timeout=timeout)
     wire_host = host if ":" in host else host.encode("idna").decode("ascii")
     authority_host = f"[{wire_host}]" if ":" in wire_host else wire_host
     default_port = 443 if parsed.scheme.lower() == "https" else 80
