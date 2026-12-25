@@ -618,6 +618,8 @@ class PosterService:
         self._keys_lock = threading.Lock()
         self._keys_cache: dict[str, dict[str, Any]] | None = None
         self._key_last_flushed: dict[int, float] = {}
+        self._device_seen_lock = threading.Lock()
+        self._device_seen_flushed: dict[str, float] = {}
         self._stop = threading.Event()
         self._bg_cond = threading.Condition()
         self._bg_gen = 0
@@ -1177,25 +1179,38 @@ class PosterService:
                 (str(filename), int(owner_key_id), time.time()),
             )
 
-    def _record_message_media_owners_tx(self, conn, msg: dict[str, Any], owner_key_id: int) -> None:
-        if owner_key_id <= 0:
-            return
+    def _record_message_media_owners_tx(
+        self,
+        conn,
+        msg: dict[str, Any],
+        owner_key_id: int,
+        *,
+        images_json: str | None = None,
+        blocks_json: str | None = None,
+    ) -> None:
+        mid = int(msg.get("id") or 0)
         parts = [
             str(msg.get("icon") or ""),
             str(msg.get("image") or ""),
             str(msg.get("body") or ""),
-            json.dumps(msg.get("images") or [], ensure_ascii=False),
-            json.dumps(msg.get("blocks") or [], ensure_ascii=False),
+            images_json if images_json is not None else json.dumps(msg.get("images") or [], ensure_ascii=False),
+            blocks_json if blocks_json is not None else json.dumps(msg.get("blocks") or [], ensure_ascii=False),
         ]
-        fnames = set(self._MEDIA_URL_RE.findall("\n".join(parts)))
-        if not fnames:
+        fnames = set(_MEDIA_REF_RE.findall("\n".join(parts)))
+        if mid > 0:
+            conn.execute("DELETE FROM message_media WHERE message_id=?", (mid,))
+            if fnames:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO message_media(filename, message_id) VALUES (?,?)",
+                    [(fn, mid) for fn in fnames],
+                )
+        if owner_key_id <= 0 or not fnames:
             return
         now = time.time()
-        for fname in fnames:
-            conn.execute(
-                "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
-                (fname, int(owner_key_id), now),
-            )
+        conn.executemany(
+            "INSERT OR IGNORE INTO media_owners(filename, owner_key_id, created_at) VALUES (?,?,?)",
+            [(fn, int(owner_key_id), now) for fn in fnames],
+        )
 
     def can_access_media(
         self,
@@ -1520,6 +1535,9 @@ class PosterService:
 
     def default_owner_key_id(self) -> int:
         """Mailbox owner used for admin-originated pushes and anonymous reads."""
+        cache = self._load_keys_cache()
+        if cache:
+            return min(int(rec["id"]) for rec in cache.values())
         with self.db.tx(write=False) as conn:
             row = conn.execute("SELECT id FROM push_keys ORDER BY id ASC LIMIT 1").fetchone()
         return int(row[0]) if row else 0
@@ -1693,6 +1711,59 @@ class PosterService:
             self._channels_cache[owner_key_id] = (now, cached_list)
             self._channels_cache.pop(None, None)
             return [dict(it) for it in cached_list]
+
+    def _bump_channels_cache_on_read_toggle(
+        self,
+        owner_key_id: int,
+        channel_id: str,
+        *,
+        level: str,
+        delta: int,
+    ) -> list[dict[str, Any]] | None:
+        """O(depth<=3) in-memory unread rollup for read/unread mutations without full SQL GROUP BY."""
+        if delta == 0:
+            return None
+        now = time.time()
+        is_active = level != "passive"
+        with self._channels_cache_lock:
+            entry = self._channels_cache.get(owner_key_id)
+            if not entry or (now - entry[0]) > 30.0:
+                self._channels_cache.pop(None, None)
+                return None
+            cached_list = entry[1]
+            by_id = {str(it["id"]): it for it in cached_list}
+            if channel_id not in by_id:
+                self._channels_cache.pop(owner_key_id, None)
+                self._channels_cache.pop(None, None)
+                return None
+            target = by_id[channel_id]
+            target["direct_unread"] = max(0, int(target.get("direct_unread") or 0) + delta)
+            if is_active:
+                target["direct_active_unread"] = max(0, int(target.get("direct_active_unread") or 0) + delta)
+            seen: set[str] = set()
+            cur_id = channel_id
+            while cur_id and cur_id in by_id and cur_id not in seen:
+                seen.add(cur_id)
+                node = by_id[cur_id]
+                node["unread"] = max(0, int(node.get("unread") or 0) + delta)
+                if is_active:
+                    node["active_unread"] = max(0, int(node.get("active_unread") or 0) + delta)
+                cur_id = str(node.get("parent_id") or "")
+            self._channels_cache[owner_key_id] = (now, cached_list)
+            self._channels_cache.pop(None, None)
+            return [dict(it) for it in cached_list]
+
+    def _cached_unread_count(self, owner_key_id: int) -> int | None:
+        now = time.time()
+        with self._channels_cache_lock:
+            entry = self._channels_cache.get(owner_key_id)
+            if not entry or (now - entry[0]) > 30.0:
+                return None
+            return sum(
+                int(c.get("direct_active_unread") or 0)
+                for c in entry[1]
+                if int(c.get("show_in_inbox", 1)) == 1
+            )
 
     @staticmethod
     def _slim_message_for_sync(msg: dict[str, Any]) -> dict[str, Any]:
@@ -2746,21 +2817,45 @@ class PosterService:
             sent = failed = gone = skipped = 0
             gone_tokens: list[str] = []
             updated_ids: list[tuple[str, float, str]] = []
+            to_send: list[dict[str, Any]] = []
             for row in tokens:
                 if event == "update" and not is_terminal:
                     if str(row.get("last_state_hash") or "") == state_hash:
                         skipped += 1
                         continue
-                result = self._send_apns_push(
-                    device_token=str(row["apns_token"]),
+                to_send.append(row)
+
+            def _send_one_la(r: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+                res = self._send_apns_push(
+                    device_token=str(r["apns_token"]),
                     payload=payload,
                     config=self._apns_config,
-                    apns_env=str(row.get("apns_env") or self._apns_config.default_env),
-                    bundle_id=str(row.get("bundle_id") or ""),
+                    apns_env=str(r.get("apns_env") or self._apns_config.default_env),
+                    bundle_id=str(r.get("bundle_id") or ""),
                     push_type="liveactivity",
                     priority=priority,
                     collapse_id=f"la-{card_key}",
                 )
+                return r, res
+
+            la_outcomes: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            if len(to_send) <= 1:
+                for row in to_send:
+                    la_outcomes.append(_send_one_la(row))
+            else:
+                fut_map = {self._http_pool.submit(_send_one_la, row): row for row in to_send}
+                done_futs, not_done_futs = wait(fut_map.keys(), timeout=15.0)
+                for fut in done_futs:
+                    row = fut_map[fut]
+                    try:
+                        la_outcomes.append(fut.result())
+                    except Exception as exc:
+                        la_outcomes.append((row, {"ok": False, "gone": False, "error": str(exc)}))
+                for fut in not_done_futs:
+                    fut.cancel()
+                    la_outcomes.append((fut_map[fut], {"ok": False, "gone": False, "error": "timeout"}))
+
+            for row, result in la_outcomes:
                 if result.get("ok"):
                     sent += 1
                     if not use_start_tokens:
@@ -3064,6 +3159,13 @@ class PosterService:
             return {"ok": True, "archived": False, "delivery": delivery}
 
         is_privileged_channel_owner = (owner_key_id is None) or (owner == self.default_owner_key_id())
+        # 在进入 SQLite 写锁前预查用户偏好与时区（走内存缓存），避免在 BEGIN IMMEDIATE 内触发嵌套 SAVEPOINT。
+        uid = self.auth.user_id_for_owner_key(owner)
+        user_tz = self.auth.get_user_timezone(uid) if uid else ""
+        g_quiet_enabled, g_quiet_start, g_quiet_end = (
+            self.auth.get_global_quiet_hours(uid) if uid else (False, "", "")
+        )
+        deferred_sync: tuple[int, dict[str, Any], int, int] | None = None
         with self.db.tx(write=True) as conn:
             ch = self.ensure_channel(
                 conn,
@@ -3084,12 +3186,8 @@ class PosterService:
             effective_level = p["level"]
             q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
             q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
-            uid = self.auth.user_id_for_owner_key(owner)
-            user_tz = self.auth.get_user_timezone(uid) if uid else ""
-            if not q_start and not q_end and uid:
-                g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
-                if g_enabled and g_start and g_end:
-                    q_start, q_end = g_start, g_end
+            if not q_start and not q_end and g_quiet_enabled and g_quiet_start and g_quiet_end:
+                q_start, q_end = g_quiet_start, g_quiet_end
             if effective_level == "active" and _in_quiet_window(q_start, q_end, now, tz_name=user_tz):
                 effective_level = "passive"
 
@@ -3102,6 +3200,7 @@ class PosterService:
                 if existing and channel_scope and not self.scope_allows_channel_tx(conn, channel_scope, str(existing["channel_id"] or "")):
                     raise PermissionError("密钥无权修改其他频道的卡片或消息")
 
+            images_json_str = json.dumps(p["images"], ensure_ascii=False)
             if existing:
                 existing_msg = self.db.row_to_message(existing)
                 new_rev = int(existing["revision"]) + 1
@@ -3127,11 +3226,14 @@ class PosterService:
                             merged_meta["card_state"] = "completed"
                             merged_meta["finished_at"] = round(now, 3)
                             break
+                blocks_json_str = json.dumps(blocks_to_save, ensure_ascii=False)
+                slim_blocks_preview, _ = _slim_blocks_for_list(blocks_to_save)
+                lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
                 conn.execute(
                     """
                     UPDATE messages SET
                         sent_key_id=?, kind=?, channel_id=?, thread=?, title=?, subtitle=?, summary=?, body=?,
-                        blocks_json=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
+                        blocks_json=?, lite_blocks_json=?, actions_json=?, tags_json=?, icon=?, image=?, images_json=?,
                         url=?, copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         revision=?, expires_at=?, footer=?, raw_meta_json=?, updated_at=?, is_read=?
                     WHERE id=?
@@ -3145,12 +3247,13 @@ class PosterService:
                         p["subtitle"],
                         p["summary"],
                         p["body"],
-                        json.dumps(blocks_to_save, ensure_ascii=False),
+                        blocks_json_str,
+                        lite_blocks_json_str,
                         json.dumps(p["actions"], ensure_ascii=False),
                         json.dumps(p["tags"], ensure_ascii=False),
                         p["icon"] or existing["icon"],
                         p["image"],
-                        json.dumps(p["images"], ensure_ascii=False),
+                        images_json_str,
                         p["url"],
                         p["copy"],
                         int(p["auto_copy"]),
@@ -3185,14 +3288,17 @@ class PosterService:
                             new_meta["finished_at"] = round(now, 3)
                             break
                 conn_meta = json.dumps(new_meta, ensure_ascii=False)
+                blocks_json_str = json.dumps(p["blocks"], ensure_ascii=False)
+                slim_blocks_preview, _ = _slim_blocks_for_list(p["blocks"])
+                lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
                 cur = conn.execute(
                     """
                     INSERT INTO messages(
                         owner_key_id, sent_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, body,
-                        blocks_json, actions_json, tags_json, icon, image, images_json,
+                        blocks_json, lite_blocks_json, actions_json, tags_json, icon, image, images_json,
                         url, copy_text, auto_copy, tone, level, privacy, pinned, is_read,
                         revision, expires_at, footer, raw_meta_json, created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
                     """,
                     (
                         owner,
@@ -3205,12 +3311,13 @@ class PosterService:
                         p["subtitle"],
                         p["summary"],
                         p["body"],
-                        json.dumps(p["blocks"], ensure_ascii=False),
+                        blocks_json_str,
+                        lite_blocks_json_str,
                         json.dumps(p["actions"], ensure_ascii=False),
                         json.dumps(p["tags"], ensure_ascii=False),
                         p["icon"],
                         p["image"],
-                        json.dumps(p["images"], ensure_ascii=False),
+                        images_json_str,
                         p["url"],
                         p["copy"],
                         int(p["auto_copy"]),
@@ -3230,7 +3337,9 @@ class PosterService:
                 event_name = "card_patch" if p["kind"] == "live_card" else "message_new"
 
             msg = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
-            self._record_message_media_owners_tx(conn, msg, owner)
+            self._record_message_media_owners_tx(
+                conn, msg, owner, images_json=images_json_str, blocks_json=blocks_json_str
+            )
             self.db.sync_fts(conn, msg_id, msg)
             if msg["card_key"]:
                 self._record_card_metrics(conn, msg["card_key"], msg["blocks"], now, owner_key_id=owner)
@@ -3238,6 +3347,20 @@ class PosterService:
                     conn, [msg["card_key"]], owner_key_id=owner
                 ).get(msg["card_key"], {})
             unread = self.unread_count(conn, owner_key_id=owner)
+            broadcast_msg = self._slim_message_for_sync(msg)
+            try:
+                deferred_sync = self.auth.append_sync_event(
+                    user_id=int(uid or 0),
+                    owner_key_id=int(owner or 0),
+                    entity_type="live_card" if p["kind"] == "live_card" else "message",
+                    entity_id=str(msg.get("card_key") or msg_id),
+                    op="upsert",
+                    payload={"message": broadcast_msg, "unread": unread, "channel": str(msg.get("channel") or p["channel"])},
+                    conn=conn,
+                    defer_publish=True,
+                )
+            except Exception as exc:
+                logger.debug("inline sync_event skipped: %s", exc)
 
         if expires_at > 0 or ch.get("retention_days", 0) > 0:
             self._wake_bg()
@@ -3255,20 +3378,14 @@ class PosterService:
             self._invalidate_channels_cache(owner)
             channels_snap = self.list_channels(owner_key_id=owner)
 
-        broadcast_msg = self._slim_message_for_sync(msg)
         self.hub.publish(
             event_name,
             {"message": broadcast_msg, "unread": unread, "channels": channels_snap},
             owner_key_id=owner,
         )
-        # sync_events 仅持久化轻量摘要消息与未读数（不再每条冗余复制全量 channels 列表），单条体积从 ~38KB 压至 <1KB。
-        self._emit_sync_event(
-            owner_key_id=owner,
-            entity_type="live_card" if p["kind"] == "live_card" else "message",
-            entity_id=str(msg.get("card_key") or msg_id),
-            op="upsert",
-            payload={"message": broadcast_msg, "unread": unread, "channel": str(msg.get("channel") or p["channel"])},
-        )
+        if deferred_sync is not None:
+            _, sync_ev_obj, sync_uid, sync_oid = deferred_sync
+            self.auth.publish_sync_event(sync_ev_obj, user_id=sync_uid, owner_key_id=sync_oid)
         should_notify = p["notify"] and effective_level != "passive"
         delivery = {"dispatched": 0}
         if should_notify:
@@ -3516,10 +3633,14 @@ class PosterService:
                     expires_at = now + int(merged_meta["complete_ttl"])
                     merged_meta["_complete_ttl_applied"] = True
                 new_rev = int(msg["revision"]) + 1
+                blocks_json_str = json.dumps(blocks, ensure_ascii=False)
+                images_json_str = json.dumps(images, ensure_ascii=False)
+                slim_blocks_preview, _ = _slim_blocks_for_list(blocks)
+                lite_blocks_json_str = json.dumps(slim_blocks_preview, ensure_ascii=False, separators=(",", ":"))
                 conn.execute(
                     """
                     UPDATE messages SET
-                        sent_key_id=?, thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?,
+                        sent_key_id=?, thread=?, title=?, subtitle=?, summary=?, body=?, blocks_json=?, lite_blocks_json=?,
                         actions_json=?, tags_json=?, icon=?, image=?, images_json=?, url=?,
                         copy_text=?, auto_copy=?, tone=?, level=?, privacy=?, pinned=?,
                         footer=?, expires_at=?, raw_meta_json=?, revision=?, updated_at=?
@@ -3532,12 +3653,13 @@ class PosterService:
                         subtitle,
                         summary,
                         body,
-                        json.dumps(blocks, ensure_ascii=False),
+                        blocks_json_str,
+                        lite_blocks_json_str,
                         json.dumps(actions, ensure_ascii=False),
                         json.dumps(tags, ensure_ascii=False),
                         icon,
                         image,
-                        json.dumps(images, ensure_ascii=False),
+                        images_json_str,
                         url_val,
                         copy_val,
                         int(auto_copy),
@@ -3555,14 +3677,17 @@ class PosterService:
                 )
                 updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg["id"],)).fetchone())
                 if full_blocks_replaced:
-                    self._record_message_media_owners_tx(conn, updated, owner)
+                    self._record_message_media_owners_tx(
+                        conn, updated, owner, images_json=images_json_str, blocks_json=blocks_json_str
+                    )
                 # 1Hz 高频指标/图表增量刷新未改动可检索文本时跳过 FTS5 trigram 重建，避免无谓写放大与 WAL 锁竞争。
+                # 注意：自动从数值指标派生的 summary 变化不应触发 FTS5 全文索引重建，仅显式传入 summary 变更时才重建。
                 fts_dirty = (
                     full_blocks_replaced
                     or title != msg["title"]
                     or subtitle != msg["subtitle"]
                     or body != msg["body"]
-                    or summary != msg["summary"]
+                    or (has_summary and summary != msg["summary"])
                     or tags != msg["tags"]
                     or thread != msg["thread"]
                     or updated["channel"] != msg["channel"]
@@ -3585,7 +3710,8 @@ class PosterService:
                     if has_metrics_block
                     else {}
                 )
-                unread = self.unread_count(conn, owner_key_id=owner)
+                cached_u = self._cached_unread_count(owner)
+                unread = cached_u if cached_u is not None else self.unread_count(conn, owner_key_id=owner)
 
         # Call push() outside the write transaction so SSE/WebPush never fire pre-COMMIT
         if need_create:
@@ -3634,23 +3760,24 @@ class PosterService:
                 op="upsert",
                 payload=sync_payload,
             )
+        should_notify = False
         effective_level = _normalize_level(
             raw_patch.get("level"),
             silent=raw_patch.get("silent", False),
             default=updated["level"] or "active",
         )
-        q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
-        q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
-        uid = self.auth.user_id_for_owner_key(owner)
-        user_tz = self.auth.get_user_timezone(uid) if uid else ""
-        if not q_start and not q_end and uid:
-            g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
-            if g_enabled and g_start and g_end:
-                q_start, q_end = g_start, g_end
-        if effective_level == "active" and _in_quiet_window(q_start, q_end, now, tz_name=user_tz):
-            effective_level = "passive"
-
-        should_notify = notify_flag and effective_level != "passive"
+        if notify_flag:
+            q_start = ch.get("effective_quiet_start", ch.get("quiet_start", ""))
+            q_end = ch.get("effective_quiet_end", ch.get("quiet_end", ""))
+            uid = self.auth.user_id_for_owner_key(owner)
+            user_tz = self.auth.get_user_timezone(uid) if uid else ""
+            if not q_start and not q_end and uid:
+                g_enabled, g_start, g_end = self.auth.get_global_quiet_hours(uid)
+                if g_enabled and g_start and g_end:
+                    q_start, q_end = g_start, g_end
+            if effective_level == "active" and _in_quiet_window(q_start, q_end, now, tz_name=user_tz):
+                effective_level = "passive"
+            should_notify = effective_level != "passive"
         delivery = {"dispatched": 0}
         if should_notify:
             push_msg = dict(updated)
@@ -3830,7 +3957,9 @@ class PosterService:
         select_cols = (
             "id, owner_key_id, kind, card_key, channel_id, thread, title, subtitle, summary, "
             "CASE WHEN summary='' THEN substr(body, 1, 200) ELSE '' END AS body, "
-            "blocks_json, actions_json, tags_json, icon, image, images_json, url, copy_text, "
+            "CASE WHEN kind != 'live_card' AND lite_blocks_json != '' THEN lite_blocks_json ELSE blocks_json END AS blocks_json, "
+            "(kind != 'live_card' AND lite_blocks_json != '') AS _has_lite_blocks, "
+            "actions_json, tags_json, icon, image, images_json, url, copy_text, "
             "auto_copy, tone, level, privacy, pinned, starred, read_later_at, is_read, revision, expires_at, "
             "footer, raw_meta_json, created_at, updated_at"
             if lite
@@ -3860,9 +3989,10 @@ class PosterService:
                 total = int(conn.execute(f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params).fetchone()[0])
             items = [self.db.row_to_message(r) for r in rows]
             if lite:
-                for m in items:
-                    slim_b, _ = _slim_blocks_for_list(m.get("blocks"))
-                    m["blocks"] = slim_b
+                for r, m in zip(rows, items):
+                    if not r["_has_lite_blocks"]:
+                        slim_b, _ = _slim_blocks_for_list(m.get("blocks"))
+                        m["blocks"] = slim_b
                     m["lite"] = True
             card_keys = [m["card_key"] for m in items if m["card_key"]]
             histories = self._load_card_histories(conn, card_keys, owner_key_id=owner_key_id)
@@ -4048,6 +4178,11 @@ class PosterService:
         now = time.time()
         m_clause = "" if owner_key_id is None else " AND owner_key_id = ?"
         m_params: list[Any] = [msg_id, now] + ([] if owner_key_id is None else [owner_key_id])
+        deferred_sync: tuple[int, dict[str, Any], int, int] | None = None
+        read_delta = 0
+        row_kind = "message"
+        row_channel = "default"
+        row_level = "active"
         with self.db.tx(write=True) as conn:
             row = conn.execute(
                 "SELECT * FROM messages WHERE id=? AND (expires_at=0 OR expires_at>?)" + m_clause,
@@ -4055,12 +4190,20 @@ class PosterService:
             ).fetchone()
             if not row:
                 return None
+            was_read = bool(row["is_read"])
+            row_kind = str(row["kind"] or "message")
+            row_channel = str(row["channel_id"] or "default")
+            row_level = str(row["level"] or "active")
             if action == "read":
                 conn.execute("UPDATE messages SET is_read=1, read_at=? WHERE id=?", (now, msg_id))
                 with self._read_grace_lock:
                     self._read_grace[msg_id] = now
+                if not was_read and row_kind == "message":
+                    read_delta = -1
             elif action == "unread":
                 conn.execute("UPDATE messages SET is_read=0, read_at=0 WHERE id=?", (msg_id,))
+                if was_read and row_kind == "message":
+                    read_delta = 1
             elif action == "star":
                 conn.execute("UPDATE messages SET starred=? WHERE id=?", (0 if row["starred"] else 1, msg_id))
             elif action == "pin":
@@ -4074,22 +4217,47 @@ class PosterService:
             updated = self.db.row_to_message(conn.execute("SELECT * FROM messages WHERE id=?", (msg_id,)).fetchone())
             eff_owner = owner_key_id if owner_key_id is not None else int(row["owner_key_id"] or 0)
             unread = self.unread_count(conn, owner_key_id=eff_owner)
-        self._invalidate_channels_cache(eff_owner)
-        channels_snap = self.list_channels(owner_key_id=eff_owner)
-        slim_updated = self._slim_message_for_sync(updated)
+            slim_updated = self._slim_message_for_sync(updated)
+            try:
+                deferred_sync = self.auth.append_sync_event(
+                    owner_key_id=int(eff_owner or 0),
+                    entity_type="live_card" if updated.get("kind") == "live_card" else "message",
+                    entity_id=str(updated.get("card_key") or msg_id),
+                    op="upsert",
+                    payload={"message": slim_updated, "unread": unread, "action": action},
+                    origin_device_id=origin_device_id,
+                    conn=conn,
+                    defer_publish=True,
+                )
+            except Exception as exc:
+                logger.debug("inline mutate sync_event skipped: %s", exc)
+        channels_snap: list[dict[str, Any]] | None = None
+        if action in ("read", "unread"):
+            if read_delta != 0:
+                channels_snap = self._bump_channels_cache_on_read_toggle(
+                    eff_owner, row_channel, level=row_level, delta=read_delta
+                )
+            else:
+                with self._channels_cache_lock:
+                    entry = self._channels_cache.get(eff_owner)
+                    if entry and (now - entry[0]) <= 30.0:
+                        channels_snap = [dict(it) for it in entry[1]]
+        elif action in ("star", "read_later", "read-later"):
+            with self._channels_cache_lock:
+                entry = self._channels_cache.get(eff_owner)
+                if entry and (now - entry[0]) <= 30.0:
+                    channels_snap = [dict(it) for it in entry[1]]
+        if channels_snap is None:
+            self._invalidate_channels_cache(eff_owner)
+            channels_snap = self.list_channels(owner_key_id=eff_owner)
         self.hub.publish(
             "message_update",
             {"message": slim_updated, "unread": unread, "channels": channels_snap},
             owner_key_id=eff_owner,
         )
-        self._emit_sync_event(
-            owner_key_id=eff_owner,
-            entity_type="live_card" if updated.get("kind") == "live_card" else "message",
-            entity_id=str(updated.get("card_key") or msg_id),
-            op="upsert",
-            payload={"message": slim_updated, "unread": unread, "action": action},
-            origin_device_id=origin_device_id,
-        )
+        if deferred_sync is not None:
+            _, sync_ev_obj, sync_uid, sync_oid = deferred_sync
+            self.auth.publish_sync_event(sync_ev_obj, user_id=sync_uid, owner_key_id=sync_oid)
         if action in ("read", "unread"):
             self._dispatch_silent_badge_sync(eff_owner, unread, origin_device_id=origin_device_id)
         return {"message": updated, "unread": unread}
@@ -4199,20 +4367,38 @@ class PosterService:
                         "aps": {"content-available": 1, "badge": max(0, int(final_unread))},
                         "poster": {"sync_badge": True, "unread": max(0, int(final_unread))},
                     }
-                    for r in rows:
-                        dev_id = str(r["device_id"] or "")
-                        if origin_dev and dev_id and dev_id == origin_dev:
-                            continue
-                        self._send_apns_push(
-                            str(r["apns_token"]),
-                            payload,
-                            config=self._apns_config,
-                            apns_env=str(r["apns_env"] or ""),
-                            bundle_id=str(r["bundle_id"] or ""),
-                            push_type="background",
-                            priority=5,
-                            collapse_id=f"badge-sync-{oid}",
-                        )
+                    targets = [
+                        r for r in rows
+                        if not (origin_dev and str(r["device_id"] or "") == origin_dev)
+                    ]
+                    if len(targets) <= 1:
+                        for r in targets:
+                            self._send_apns_push(
+                                str(r["apns_token"]),
+                                payload,
+                                config=self._apns_config,
+                                apns_env=str(r["apns_env"] or ""),
+                                bundle_id=str(r["bundle_id"] or ""),
+                                push_type="background",
+                                priority=5,
+                                collapse_id=f"badge-sync-{oid}",
+                            )
+                    else:
+                        futs = [
+                            self._http_pool.submit(
+                                self._send_apns_push,
+                                str(r["apns_token"]),
+                                payload,
+                                config=self._apns_config,
+                                apns_env=str(r["apns_env"] or ""),
+                                bundle_id=str(r["bundle_id"] or ""),
+                                push_type="background",
+                                priority=5,
+                                collapse_id=f"badge-sync-{oid}",
+                            )
+                            for r in targets
+                        ]
+                        wait(futs, timeout=15.0)
                 except Exception as exc:
                     logger.debug("silent badge sync failed: %s", exc)
 
@@ -4475,36 +4661,51 @@ class PosterService:
             msg_id_log = int(msg.get("id") or 0)
             msg_ch_log = str(msg.get("channel") or "default")
             msg_lvl_log = str(msg.get("level") or "active")
-            with self.db.tx(write=True) as conn:
-                for dev_id, res in outcomes:
-                    if res["ok"]:
-                        sent += 1
-                        conn.execute("UPDATE devices SET last_seen_at=?, last_error='' WHERE id=?", (now, dev_id))
-                    else:
-                        failed += 1
-                        err_msg = str(res.get("error") or "")[:240]
-                        logger.warning(
-                            "Push delivery failed: msg_id=%s channel=%s level=%s dev=%s status=%s gone=%s reason=%s error=%s",
-                            msg_id_log,
-                            msg_ch_log,
-                            msg_lvl_log,
-                            str(dev_id)[:12],
-                            res.get("status"),
-                            bool(res.get("gone")),
-                            res.get("reason") or "",
-                            err_msg,
-                        )
-                        if res.get("gone"):
-                            pruned += 1
-                            conn.execute(
-                                "UPDATE devices SET active=0, last_error=? WHERE id=?",
-                                (err_msg, dev_id),
-                            )
+            dev_by_id = {str(d["id"]): d for d in matched_devices}
+            db_updates: list[tuple[str, dict[str, Any]]] = []
+            for dev_id, res in outcomes:
+                if res["ok"]:
+                    sent += 1
+                    had_err = bool(str((dev_by_id.get(str(dev_id)) or {}).get("last_error") or "").strip())
+                    with self._device_seen_lock:
+                        last_ts = self._device_seen_flushed.get(str(dev_id), 0.0)
+                        need_flush = had_err or (now - last_ts >= 60.0)
+                        if need_flush:
+                            self._device_seen_flushed[str(dev_id)] = now
+                    if need_flush:
+                        db_updates.append((dev_id, res))
+                else:
+                    failed += 1
+                    db_updates.append((dev_id, res))
+            if db_updates:
+                with self.db.tx(write=True) as conn:
+                    for dev_id, res in db_updates:
+                        if res["ok"]:
+                            conn.execute("UPDATE devices SET last_seen_at=?, last_error='' WHERE id=?", (now, dev_id))
                         else:
-                            conn.execute(
-                                "UPDATE devices SET last_error=? WHERE id=?",
-                                (err_msg, dev_id),
+                            err_msg = str(res.get("error") or "")[:240]
+                            logger.warning(
+                                "Push delivery failed: msg_id=%s channel=%s level=%s dev=%s status=%s gone=%s reason=%s error=%s",
+                                msg_id_log,
+                                msg_ch_log,
+                                msg_lvl_log,
+                                str(dev_id)[:12],
+                                res.get("status"),
+                                bool(res.get("gone")),
+                                res.get("reason") or "",
+                                err_msg,
                             )
+                            if res.get("gone"):
+                                pruned += 1
+                                conn.execute(
+                                    "UPDATE devices SET active=0, last_error=? WHERE id=?",
+                                    (err_msg, dev_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE devices SET last_error=? WHERE id=?",
+                                    (err_msg, dev_id),
+                                )
             if has_apns and sent > 0:
                 logger.info(
                     "Push delivery completed: msg_id=%s channel=%s level=%s sent=%d failed=%d pruned=%d",
@@ -4603,9 +4804,38 @@ class PosterService:
         protected: set[str] = set()
         read_burn_ready: set[str] = set()
         read_blocked: set[str] = set()
+        index_ready = str(self.db.get_setting("media_index_ready", "0") or "0") == "1"
+        if not index_ready:
+            # 一次性将存量消息的媒体引用回填至索引表 message_media，之后所有 GC 永不再全表扫描 body/blocks_json。
+            backfill_pairs: list[tuple[str, int]] = []
+            with self.db.tx(write=False) as conn:
+                for r in conn.execute("SELECT id, icon, image, images_json, body, blocks_json FROM messages"):
+                    mid = int(r["id"])
+                    found_bf: set[str] = set()
+                    for col_val in (r["icon"], r["image"], r["images_json"], r["body"], r["blocks_json"]):
+                        if col_val:
+                            found_bf.update(_MEDIA_REF_RE.findall(str(col_val)))
+                    for fn in found_bf:
+                        backfill_pairs.append((fn, mid))
+            with self.db.tx(write=True) as conn:
+                if backfill_pairs:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO message_media(filename, message_id) VALUES (?,?)",
+                        backfill_pairs,
+                    )
+                conn.execute(
+                    "INSERT INTO settings(key, value, updated_at) VALUES ('media_index_ready', '1', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at",
+                    (now,),
+                )
+
         with self.db.tx(write=False) as conn:
-            for r in conn.execute("SELECT id, is_read, read_at, pinned, starred, read_later_at, updated_at, icon, image, images_json, body, blocks_json FROM messages"):
+            for r in conn.execute(
+                "SELECT mm.filename, m.id, m.is_read, m.read_at, m.pinned, m.starred, m.read_later_at "
+                "FROM message_media mm JOIN messages m ON m.id = mm.message_id"
+            ):
                 mid = int(r["id"])
+                fname = str(r["filename"])
                 is_prot = bool(r["pinned"]) or bool(r["starred"]) or (float(r["read_later_at"] or 0) > 0)
                 is_unread = not bool(r["is_read"])
                 with self._read_grace_lock:
@@ -4613,18 +4843,13 @@ class PosterService:
                 db_read_at = float(r["read_at"] or 0.0)
                 grace_start = mem_grace if mem_grace is not None else (db_read_at if db_read_at > 0.0 else None)
                 in_read_grace = (grace_start is not None) and ((now - grace_start) < burn_after_read_seconds)
-                found: set[str] = set()
-                for col_val in (r["icon"], r["image"], r["images_json"], r["body"], r["blocks_json"]):
-                    if col_val:
-                        found.update(_MEDIA_REF_RE.findall(str(col_val)))
-                for fname in found:
-                    referenced.add(fname)
-                    if is_prot:
-                        protected.add(fname)
-                    if is_unread or in_read_grace:
-                        read_blocked.add(fname)
-                    else:
-                        read_burn_ready.add(fname)
+                referenced.add(fname)
+                if is_prot:
+                    protected.add(fname)
+                if is_unread or in_read_grace:
+                    read_blocked.add(fname)
+                else:
+                    read_burn_ready.add(fname)
             for sr in conn.execute("SELECT payload_json FROM scheduled_pushes WHERE status IN ('pending', 'processing')"):
                 if sr[0]:
                     for fname in _MEDIA_REF_RE.findall(str(sr[0])):
@@ -4733,6 +4958,7 @@ class PosterService:
             ph = ",".join("?" for _ in chunk)
             conn.execute(f"DELETE FROM messages WHERE id IN ({ph})", tuple(chunk))
             conn.execute(f"DELETE FROM messages_fts WHERE rowid IN ({ph})", tuple(chunk))
+            conn.execute(f"DELETE FROM message_media WHERE message_id IN ({ph})", tuple(chunk))
 
         for owner, keys in owned_card_keys.items():
             uniq_keys = list(dict.fromkeys(keys))
@@ -4953,7 +5179,7 @@ class PosterService:
                     payload={"id": msg_id, "card_key": ck, "unread": own_unread, "channels": own_chs},
                 )
             self._publish_owner_scoped("badge_sync")
-        if purged or (now - self._last_media_gc >= 600.0):
+        if (purged and (now - self._last_media_gc >= 60.0)) or (now - self._last_media_gc >= 600.0):
             self._last_media_gc = now
             self.gc_orphan_media()
         return {"dispatched": dispatched, "purged": purged}

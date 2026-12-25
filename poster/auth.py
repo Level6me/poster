@@ -95,15 +95,23 @@ class AuthManager:
         self.session_secret = session_secret
         self.hub = hub
         self._on_keys_changed = on_keys_changed
-        # 热路径内存缓存：消除每次 HTTP 请求对 users / user_sessions / push_keys 的 3 次 SQLite 读。
+        # 热路径内存缓存：消除每次 HTTP 请求对 users / user_sessions / push_keys / user_preferences 的重复 SQLite 读。
         self._cache_lock = threading.Lock()
         self._user_cache: dict[int, tuple[float, dict[str, Any], tuple[int, ...]]] = {}
         self._session_cache: dict[str, tuple[float, int, float]] = {}
+        self._user_count_cache: tuple[float, int] | None = None
+        self._prefs_cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._owner_uid_cache: dict[int, tuple[float, int | None]] = {}
         self._cache_ttl = 60.0
 
     def invalidate_user_cache(self, user_id: int) -> None:
         with self._cache_lock:
             self._user_cache.pop(int(user_id), None)
+            self._prefs_cache.pop(int(user_id), None)
+            self._user_count_cache = None
+            dead_owners = [oid for oid, (_, uid) in self._owner_uid_cache.items() if uid == int(user_id)]
+            for oid in dead_owners:
+                self._owner_uid_cache.pop(oid, None)
             dead_sids = [sid for sid, (_, uid, _) in self._session_cache.items() if uid == int(user_id)]
             for sid in dead_sids:
                 self._session_cache.pop(sid, None)
@@ -115,6 +123,8 @@ class AuthManager:
     def assign_push_key_to_user(self, key_id: int, user_id: int) -> None:
         with self.db.tx(write=True) as conn:
             conn.execute("UPDATE push_keys SET user_id=? WHERE id=?", (int(user_id), int(key_id)))
+        with self._cache_lock:
+            self._owner_uid_cache.pop(int(key_id), None)
         self.invalidate_user_cache(int(user_id))
 
     # ------------------------------------------------------------------
@@ -122,8 +132,16 @@ class AuthManager:
     # ------------------------------------------------------------------
 
     def user_count(self) -> int:
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._user_count_cache
+            if cached is not None and (now - cached[0]) < self._cache_ttl:
+                return cached[1]
         with self.db.tx(write=False) as conn:
-            return int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+            cnt = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        with self._cache_lock:
+            self._user_count_cache = (now, cnt)
+        return cnt
 
     def allow_public_registration(self) -> bool:
         val = str(self.db.get_setting("allow_public_registration", "0") or "").strip().lower()
@@ -272,15 +290,24 @@ class AuthManager:
     def user_id_for_owner_key(self, owner_key_id: int | None) -> int | None:
         if owner_key_id is None or int(owner_key_id) <= 0:
             return None
+        oid = int(owner_key_id)
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._owner_uid_cache.get(oid)
+            if cached is not None and (now - cached[0]) < self._cache_ttl:
+                return cached[1]
         with self.db.tx(write=False) as conn:
             row = conn.execute(
                 "SELECT user_id FROM push_keys WHERE id=?",
-                (int(owner_key_id),),
+                (oid,),
             ).fetchone()
-            if not row:
-                return None
-            uid = int(row["user_id"] or 0)
-            return uid if uid > 0 else None
+            uid = int(row["user_id"] or 0) if row else 0
+            resolved = uid if uid > 0 else None
+        with self._cache_lock:
+            if len(self._owner_uid_cache) > 512:
+                self._owner_uid_cache.clear()
+            self._owner_uid_cache[oid] = (now, resolved)
+        return resolved
 
     def _ensure_user_primary_key(self, conn, user_id: int, username: str, *, adopt_unowned: bool = False) -> int:
         existing = conn.execute(
@@ -330,7 +357,11 @@ class AuthManager:
             uid = int(cur.lastrowid)
             self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=adopt_unowned_keys)
             row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-            return self._user_row_to_dict(row)
+            created = self._user_row_to_dict(row)
+        with self._cache_lock:
+            self._user_count_cache = None
+            self._owner_uid_cache.clear()
+        return created
 
     @staticmethod
     def _user_row_to_dict(row) -> dict[str, Any]:
@@ -1055,6 +1086,9 @@ class AuthManager:
                 )
                 uid = int(cur.lastrowid)
                 self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=is_first_user)
+                with self._cache_lock:
+                    self._user_count_cache = None
+                    self._owner_uid_cache.clear()
             elif flow == "recover":
                 invite_id = str(meta.get("invite_id") or "")
                 if not self._consume_invite_tx(conn, invite_id):
@@ -1242,10 +1276,16 @@ class AuthManager:
     # ------------------------------------------------------------------
 
     def get_preferences(self, user_id: int) -> dict[str, Any]:
+        uid = int(user_id)
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._prefs_cache.get(uid)
+            if cached is not None and (now - cached[0]) < self._cache_ttl:
+                return {"preferences": dict(cached[1]["preferences"]), "revs": dict(cached[1]["revs"])}
         with self.db.tx(write=False) as conn:
             rows = conn.execute(
                 "SELECT pref_key, value_json, rev, updated_at FROM user_preferences WHERE user_id=?",
-                (int(user_id),),
+                (uid,),
             ).fetchall()
             prefs: dict[str, Any] = {}
             revs: dict[str, int] = {}
@@ -1255,7 +1295,12 @@ class AuthManager:
                 except Exception:
                     continue
                 revs[str(r["pref_key"])] = int(r["rev"] or 1)
-            return {"preferences": prefs, "revs": revs}
+            snap = {"preferences": prefs, "revs": revs}
+        with self._cache_lock:
+            if len(self._prefs_cache) > 256:
+                self._prefs_cache.clear()
+            self._prefs_cache[uid] = (now, snap)
+        return {"preferences": dict(prefs), "revs": dict(revs)}
 
     def patch_preferences(
         self,
@@ -1297,6 +1342,8 @@ class AuthManager:
                 changed[key] = val
 
         if changed:
+            with self._cache_lock:
+                self._prefs_cache.pop(int(user_id), None)
             self.append_sync_event(
                 user_id=int(user_id),
                 owner_key_id=0,
@@ -1573,6 +1620,29 @@ class AuthManager:
                 row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM sync_events").fetchone()
             return int(row[0] if row else 0)
 
+    def publish_sync_event(
+        self,
+        event_obj: dict[str, Any],
+        *,
+        user_id: int = 0,
+        owner_key_id: int = 0,
+    ) -> None:
+        if self.hub is None or not event_obj:
+            return
+        uid = int(user_id or 0)
+        oid = int(owner_key_id or 0)
+        try:
+            is_global_channel = (str(event_obj.get("entity_type") or "") == "channel" and uid == 0 and oid == 0)
+            self.hub.publish(
+                "sync_delta",
+                event_obj,
+                owner_key_id=(oid if oid > 0 else None),
+                user_id=(uid if uid > 0 else None),
+                broadcast=is_global_channel,
+            )
+        except Exception:
+            pass
+
     def append_sync_event(
         self,
         *,
@@ -1583,15 +1653,18 @@ class AuthManager:
         op: str,
         payload: dict[str, Any],
         origin_device_id: str = "",
-    ) -> int:
+        conn: Any = None,
+        defer_publish: bool = False,
+    ) -> Any:
         uid = int(user_id or 0)
         oid = int(owner_key_id or 0)
         if uid == 0 and oid > 0:
             uid = int(self.user_id_for_owner_key(oid) or 0)
         now = time.time()
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with self.db.tx(write=True) as conn:
-            cur = conn.execute(
+
+        def _insert(c: Any) -> int:
+            cur = c.execute(
                 "INSERT INTO sync_events(user_id, owner_key_id, entity_type, entity_id, op, payload_json, origin_device_id, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (
@@ -1605,25 +1678,31 @@ class AuthManager:
                     now,
                 ),
             )
-            seq = int(cur.lastrowid)
-            # Periodic lightweight pruning (every 50 events)
-            if seq % 50 == 0:
-                conn.execute(
+            s = int(cur.lastrowid)
+            if s % 50 == 0:
+                c.execute(
                     "DELETE FROM sync_events WHERE created_at<?",
                     (now - SYNC_EVENT_RETENTION_SECONDS,),
                 )
                 if uid > 0:
-                    conn.execute(
+                    c.execute(
                         "DELETE FROM sync_events WHERE user_id=? AND seq NOT IN ("
                         "SELECT seq FROM sync_events WHERE user_id=? ORDER BY seq DESC LIMIT ?)",
                         (uid, uid, SYNC_EVENT_MAX_PER_USER),
                     )
                 elif oid > 0:
-                    conn.execute(
+                    c.execute(
                         "DELETE FROM sync_events WHERE user_id=0 AND owner_key_id=? AND seq NOT IN ("
                         "SELECT seq FROM sync_events WHERE user_id=0 AND owner_key_id=? ORDER BY seq DESC LIMIT ?)",
                         (oid, oid, SYNC_EVENT_MAX_PER_USER),
                     )
+            return s
+
+        if conn is not None:
+            seq = _insert(conn)
+        else:
+            with self.db.tx(write=True) as c:
+                seq = _insert(c)
 
         event_obj = {
             "seq": seq,
@@ -1634,18 +1713,9 @@ class AuthManager:
             "origin_device_id": str(origin_device_id or ""),
             "created_at": now,
         }
-        if self.hub is not None:
-            try:
-                is_global_channel = (str(entity_type) == "channel" and uid == 0 and oid == 0)
-                self.hub.publish(
-                    "sync_delta",
-                    event_obj,
-                    owner_key_id=(oid if oid > 0 else None),
-                    user_id=(uid if uid > 0 else None),
-                    broadcast=is_global_channel,
-                )
-            except Exception:
-                pass
+        if defer_publish:
+            return seq, event_obj, uid, oid
+        self.publish_sync_event(event_obj, user_id=uid, owner_key_id=oid)
         return seq
 
     def get_sync_delta(

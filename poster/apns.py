@@ -357,6 +357,7 @@ def _get_relay_httpx_client() -> Any:
         client = _CLIENTS.get("relay")
         if client is None:
             client = _httpx.Client(
+                http2=_HAS_HTTP2,
                 follow_redirects=False,
                 limits=_httpx.Limits(
                     max_connections=16,

@@ -605,8 +605,13 @@ class PosterDB:
             if "sent_key_id" not in msg_cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN sent_key_id INTEGER NOT NULL DEFAULT 0")
                 conn.execute("UPDATE messages SET sent_key_id = owner_key_id WHERE sent_key_id = 0")
+            if "lite_blocks_json" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN lite_blocks_json TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_sent_key_channel ON messages(sent_key_id, channel_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_sent_key_cov ON messages(sent_key_id, channel_id, expires_at, kind, is_read, level, updated_at)"
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_read_later ON messages(owner_key_id, read_later_at DESC)"
@@ -616,6 +621,36 @@ class PosterDB:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_owner_unread ON messages(owner_key_id, kind, is_read, level, expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_unread_cov ON messages(owner_key_id, kind, is_read, channel_id, level, expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_ch_stats ON messages(channel_id, owner_key_id, kind, is_read, level, expires_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_kind_sort ON messages(owner_key_id, kind, pinned DESC, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_ch_sort ON messages(owner_key_id, channel_id, pinned DESC, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_starred ON messages(owner_key_id, pinned DESC, updated_at DESC, id DESC) WHERE starred=1"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_owner_inbox_cov ON messages(owner_key_id, channel_id, expires_at)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS message_media (
+                    filename TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    PRIMARY KEY (filename, message_id)
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_message_media_msg ON message_media(message_id)"
             )
             conn.execute(
                 """
@@ -933,6 +968,9 @@ class PosterDB:
             )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sync_events_owner_seq ON sync_events(owner_key_id, seq)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_created ON sync_events(created_at)"
             )
 
             self._ensure_fts_trigram(conn)
