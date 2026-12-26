@@ -27,6 +27,8 @@ import zlib
 
 from . import __version__
 from .admin_ui import render_admin_console
+from .app_passkey_page import APP_PASSKEY_REDIRECT_URI, render_app_passkey_page
+from .apple_auth import AppleAuthError
 from .auth import SessionPrincipal
 from .db import PosterDB
 from .service import PosterService
@@ -1984,6 +1986,42 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_html(200, html_page, csp=admin_csp)
             return
 
+        if path in ("/auth/app-passkey", "/auth/app-passkey/"):
+            qs = parse_qs(parsed.query, keep_blank_values=False)
+            mode = str((qs.get("mode") or ["login"])[0]).strip().lower()
+            state = str((qs.get("state") or [""])[0]).strip()[:128]
+            code_challenge = str((qs.get("code_challenge") or [""])[0]).strip()[:128]
+            redirect_uri = str((qs.get("redirect_uri") or [APP_PASSKEY_REDIRECT_URI])[0]).strip()
+            if redirect_uri != APP_PASSKEY_REDIRECT_URI:
+                self._respond_json(400, {"error": "invalid_redirect_uri", "message": "不支持的回调地址"})
+                return
+            if not self.svc.auth._is_valid_pkce_challenge(code_challenge):
+                self._respond_json(400, {"error": "invalid_pkce", "message": "缺少或无效的 code_challenge"})
+                return
+            bridge_html = render_app_passkey_page(
+                mode=mode,
+                state=state,
+                code_challenge=code_challenge,
+                rp_name=str(getattr(self.server, "passkey_rp_name", "Poster")),
+                username=str((qs.get("username") or [""])[0]).strip()[:48],
+                invite_code=str((qs.get("invite_code") or [""])[0]).strip()[:128],
+                bind_ticket=str((qs.get("bind_ticket") or [""])[0]).strip()[:128],
+                device_name=str((qs.get("device_name") or [""])[0]).strip()[:80],
+                device_id=str((qs.get("device_id") or [""])[0]).strip()[:80],
+            )
+            bridge_csp = (
+                "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "connect-src 'self'; "
+                "base-uri 'none'; "
+                "form-action 'self'; "
+                "frame-ancestors 'none'; "
+                "object-src 'none'"
+            )
+            self._respond_html(200, bridge_html, csp=bridge_csp)
+            return
+
         if path.startswith("/api/admin/"):
             ok_adm, _actor_uid = self._require_admin_actor()
             if not ok_adm:
@@ -2100,6 +2138,10 @@ class PosterHandler(BaseHTTPRequestHandler):
                         "rp_id": self._effective_rp_id(),
                         "rp_name": str(getattr(self.server, "passkey_rp_name", "Poster")),
                         "native_associated_domains": bool(getattr(self.server, "apple_app_ids", [])),
+                        "web_auth_bridge": True,
+                    },
+                    "apple_signin": {
+                        "enabled": self.svc.auth.apple_signin_enabled(),
                     },
                     "user": (
                         {
@@ -2131,6 +2173,7 @@ class PosterHandler(BaseHTTPRequestHandler):
                     "session_id": principal.session_id,
                     "allow_password_login": self.svc.auth.allow_password_login(),
                     "passkeys": self.svc.auth.list_passkeys(principal.user_id),
+                    "apple_identities": self.svc.auth.list_apple_identities(principal.user_id),
                     "sessions": self.svc.auth.list_sessions(principal.user_id, current_session_id=principal.session_id),
                     "keys": self._visible_push_keys(principal.primary_key_id, principal.is_admin),
                 },
@@ -2142,6 +2185,13 @@ class PosterHandler(BaseHTTPRequestHandler):
             if principal is None:
                 return
             self._respond_json(200, {"items": self.svc.auth.list_passkeys(principal.user_id)})
+            return
+
+        if path == "/api/app/auth/apple":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            self._respond_json(200, {"items": self.svc.auth.list_apple_identities(principal.user_id)})
             return
 
         if path == "/api/app/auth/sessions":
@@ -2640,6 +2690,14 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_id=str(body.get("device_id") or self._origin_device_id()),
                     device_name=str(body.get("device_name") or ""),
                 )
+                app_cc = str(body.get("app_code_challenge") or "").strip()
+                if app_cc:
+                    app_redir = str(body.get("app_redirect_uri") or APP_PASSKEY_REDIRECT_URI).strip()
+                    bundle["app_auth_code"] = self.svc.auth.issue_app_auth_code(
+                        bundle,
+                        pkce_challenge=app_cc,
+                        redirect_uri=app_redir,
+                    )
                 self._respond_json(
                     200,
                     bundle,
@@ -2696,6 +2754,14 @@ class PosterHandler(BaseHTTPRequestHandler):
                     device_id=str(body.get("device_id") or self._origin_device_id()),
                     device_name=str(body.get("device_name") or ""),
                 )
+                app_cc = str(body.get("app_code_challenge") or "").strip()
+                if app_cc:
+                    app_redir = str(body.get("app_redirect_uri") or APP_PASSKEY_REDIRECT_URI).strip()
+                    bundle["app_auth_code"] = self.svc.auth.issue_app_auth_code(
+                        bundle,
+                        pkce_challenge=app_cc,
+                        redirect_uri=app_redir,
+                    )
                 self._respond_json(
                     200,
                     bundle,
@@ -2704,6 +2770,82 @@ class PosterHandler(BaseHTTPRequestHandler):
             except (ValueError, WebAuthnError) as exc:
                 limiter.record(ip)
                 self._respond_json(401, {"error": "passkey_login_failed", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/exchange":
+            ex_limiter: _RateLimiter = self.server.token_exchange_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if ex_limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "请求过于频繁，请稍后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            try:
+                bundle = self.svc.auth.exchange_app_auth_code(
+                    str(body.get("code") or ""),
+                    code_verifier=str(body.get("code_verifier") or ""),
+                    redirect_uri=str(body.get("redirect_uri") or APP_PASSKEY_REDIRECT_URI),
+                )
+                self._respond_json(
+                    200,
+                    bundle,
+                    extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                )
+            except ValueError as exc:
+                ex_limiter.record(ip)
+                self._respond_json(400, {"error": "exchange_failed", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/apple/verify":
+            limiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "登录尝试过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            bind_mode = bool(body.get("bind"))
+            bind_uid: int | None = None
+            if bind_mode:
+                principal = self._require_user_principal()
+                if principal is None:
+                    return
+                bind_uid = principal.user_id
+            try:
+                result = self.svc.auth.authenticate_apple_id(
+                    identity_token=str(body.get("identity_token") or ""),
+                    raw_nonce=str(body.get("raw_nonce") or ""),
+                    username=str(body.get("username") or ""),
+                    display_name=str(body.get("display_name") or ""),
+                    invite_code=str(body.get("invite_code") or ""),
+                    bind_user_id=bind_uid,
+                    device_name=str(body.get("device_name") or ""),
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    ip=ip,
+                    user_agent=self.headers.get("User-Agent", ""),
+                )
+                if bind_mode:
+                    self._respond_json(200, result)
+                else:
+                    self._sync_app_session_device_from_bundle(
+                        result,
+                        device_id=str(body.get("device_id") or self._origin_device_id()),
+                        device_name=str(body.get("device_name") or ""),
+                    )
+                    self._respond_json(
+                        200,
+                        result,
+                        extra_headers=self._passkey_session_cookie_header(result["access_token"]),
+                    )
+            except (ValueError, AppleAuthError) as exc:
+                limiter.record(ip)
+                self._respond_json(400 if bind_mode else 401, {"error": "apple_auth_failed", "message": str(exc)})
             return
 
         if path == "/api/app/auth/invites":
@@ -3422,6 +3564,22 @@ class PosterHandler(BaseHTTPRequestHandler):
                 deleted = self.svc.auth.delete_passkey(
                     principal.user_id,
                     unquote(m_pk_del.group(1)),
+                    except_session_id=principal.session_id,
+                )
+                self._respond_json(200 if deleted else 404, {"ok": deleted})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
+        m_apple_del = re.fullmatch(r"/api/app/auth/apple/(\d+)", path)
+        if m_apple_del:
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                deleted = self.svc.auth.delete_apple_identity(
+                    principal.user_id,
+                    int(m_apple_del.group(1)),
                     except_session_id=principal.session_id,
                 )
                 self._respond_json(200 if deleted else 404, {"ok": deleted})
