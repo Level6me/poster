@@ -2825,12 +2825,13 @@ class PosterHandler(BaseHTTPRequestHandler):
                     display_name=str(body.get("display_name") or ""),
                     invite_code=str(body.get("invite_code") or ""),
                     bind_user_id=bind_uid,
+                    require_username=bool(body.get("require_username")),
                     device_name=str(body.get("device_name") or ""),
                     device_id=str(body.get("device_id") or self._origin_device_id()),
                     ip=ip,
                     user_agent=self.headers.get("User-Agent", ""),
                 )
-                if bind_mode:
+                if bind_mode or bool(result.get("needs_username")):
                     self._respond_json(200, result)
                 else:
                     self._sync_app_session_device_from_bundle(
@@ -2846,6 +2847,42 @@ class PosterHandler(BaseHTTPRequestHandler):
             except (ValueError, AppleAuthError) as exc:
                 limiter.record(ip)
                 self._respond_json(400 if bind_mode else 401, {"error": "apple_auth_failed", "message": str(exc)})
+            return
+
+        if path == "/api/app/auth/apple/complete":
+            limiter = self.server.login_limiter  # type: ignore[attr-defined]
+            ip = self._client_ip()
+            if limiter.is_limited(ip):
+                self._respond_json(429, {"error": "rate_limited", "message": "操作过于频繁，请 1 分钟后再试"})
+                return
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._respond_json(400, {"error": "invalid_body", "message": str(exc)})
+                return
+            try:
+                bundle = self.svc.auth.complete_apple_signup(
+                    signup_token=str(body.get("signup_token") or ""),
+                    username=str(body.get("username") or ""),
+                    display_name=str(body.get("display_name") or ""),
+                    device_name=str(body.get("device_name") or ""),
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    ip=ip,
+                    user_agent=self.headers.get("User-Agent", ""),
+                )
+                self._sync_app_session_device_from_bundle(
+                    bundle,
+                    device_id=str(body.get("device_id") or self._origin_device_id()),
+                    device_name=str(body.get("device_name") or ""),
+                )
+                self._respond_json(
+                    200,
+                    bundle,
+                    extra_headers=self._passkey_session_cookie_header(bundle["access_token"]),
+                )
+            except ValueError as exc:
+                limiter.record(ip)
+                self._respond_json(400, {"error": "apple_signup_failed", "message": str(exc)})
             return
 
         if path == "/api/app/auth/invites":
