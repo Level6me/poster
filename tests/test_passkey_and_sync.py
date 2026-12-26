@@ -208,8 +208,9 @@ class TestPasskeyAndMultiDeviceSync(unittest.TestCase):
 
         st_html, _ = self._req("GET", "/auth/passkey?mode=login&state=xyz")
         self.assertEqual(st_html, 404)
+        # v1.5.0: /api/app/auth/exchange is re-enabled with strict PKCE validation; invalid code/verifier returns 400
         st_ex, _ = self._req("POST", "/api/app/auth/exchange", {"code": "pac_fake", "code_verifier": "abc"})
-        self.assertEqual(st_ex, 404)
+        self.assertEqual(st_ex, 400)
 
     def test_native_ios_passkey_direct_bundle_and_bind_ticket(self) -> None:
         # Native iOS ASAuthorization flow: no Cookie, no Origin, no PKCE -> direct PosterAuthBundle

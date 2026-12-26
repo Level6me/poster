@@ -189,7 +189,7 @@ class TestHTTPHardeningV144(unittest.TestCase):
             body={"code": "pac_test"},
             headers={"Authorization": f"Bearer {bundle['access_token']}"},
         )
-        self.assertEqual(st, 404)
+        self.assertEqual(st, 400)
 
 
 if __name__ == "__main__":

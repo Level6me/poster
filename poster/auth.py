@@ -6,12 +6,14 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
 import threading
 import time
 from typing import Any
 
+from .apple_auth import AppleAuthError, verify_apple_identity_token
 from .db import PosterDB
 from .webauthn import (
     WebAuthnError,
@@ -1260,8 +1262,11 @@ class AuthManager:
     def delete_passkey(self, user_id: int, passkey_id: str, *, except_session_id: str = "") -> bool:
         with self.db.tx(write=True) as conn:
             cnt = int(conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (int(user_id),)).fetchone()[0])
-            if cnt <= 1:
-                raise ValueError("至少需要保留一把通行密钥，防止账号无法登录")
+            apple_cnt = int(
+                conn.execute("SELECT COUNT(*) FROM apple_identities WHERE user_id=?", (int(user_id),)).fetchone()[0]
+            )
+            if cnt <= 1 and apple_cnt <= 0:
+                raise ValueError("至少需要保留一把通行密钥或已绑定的 Apple ID，防止账号无法登录")
             cur = conn.execute(
                 "DELETE FROM passkeys WHERE id=? AND user_id=?",
                 (str(passkey_id), int(user_id)),
@@ -1270,6 +1275,333 @@ class AuthManager:
         if deleted:
             self.revoke_all_user_sessions(int(user_id), except_session_id=except_session_id)
         return deleted
+
+    # ------------------------------------------------------------------
+    # Universal App Passkey Bridge (PKCE One-Time Auth Codes)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_valid_pkce_challenge(challenge: str) -> bool:
+        c = str(challenge or "").strip()
+        return 43 <= len(c) <= 128 and bool(re.fullmatch(r"[A-Za-z0-9_-]+", c))
+
+    def issue_app_auth_code(
+        self,
+        bundle: dict[str, Any],
+        *,
+        pkce_challenge: str,
+        redirect_uri: str = "poster://auth/callback",
+        ttl_seconds: int = 60,
+    ) -> str:
+        """Issue a single-use PKCE-bound auth code for ASWebAuthenticationSession callback."""
+        clean_challenge = str(pkce_challenge or "").strip()
+        if not self._is_valid_pkce_challenge(clean_challenge):
+            raise ValueError("无效的 PKCE code_challenge")
+        clean_redirect = str(redirect_uri or "").strip()
+        if clean_redirect != "poster://auth/callback":
+            raise ValueError("不支持的回调地址")
+        user_obj = bundle.get("user") if isinstance(bundle, dict) else None
+        uid = int((user_obj or {}).get("id") or 0)
+        sid = str((bundle or {}).get("session_id") or "").strip()
+        if uid <= 0 or not sid:
+            raise ValueError("无效的会话数据，无法签发授权码")
+        raw_code = "pac_" + secrets.token_urlsafe(32)
+        code_hash = _sha256_hex(raw_code)
+        now = time.time()
+        exp = now + max(15, min(int(ttl_seconds), 180))
+        bundle_json = json.dumps(bundle, ensure_ascii=False)
+        with self.db.tx(write=True) as conn:
+            conn.execute("DELETE FROM auth_codes WHERE expires_at < ? OR used_at > 0", (now - 300,))
+            conn.execute(
+                "INSERT INTO auth_codes(code_hash, user_id, session_id, bundle_json, pkce_challenge, redirect_uri, expires_at, used_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?,0,?)",
+                (code_hash, uid, sid, bundle_json, clean_challenge, clean_redirect, exp, now),
+            )
+        return raw_code
+
+    def exchange_app_auth_code(
+        self,
+        code: str,
+        *,
+        code_verifier: str,
+        redirect_uri: str = "poster://auth/callback",
+    ) -> dict[str, Any]:
+        """Atomically redeem a PKCE one-time auth code into its full PosterAuthBundle."""
+        clean_code = str(code or "").strip()
+        clean_verifier = str(code_verifier or "").strip()
+        clean_redirect = str(redirect_uri or "poster://auth/callback").strip()
+        if not clean_code or not (43 <= len(clean_verifier) <= 128):
+            raise ValueError("授权码或 PKCE 校验参数无效")
+        expected_challenge = b64url_encode(hashlib.sha256(clean_verifier.encode("ascii")).digest())
+        code_hash = _sha256_hex(clean_code)
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT user_id, session_id, bundle_json, pkce_challenge, redirect_uri, expires_at, used_at "
+                "FROM auth_codes WHERE code_hash=?",
+                (code_hash,),
+            ).fetchone()
+            if not row:
+                raise ValueError("一次性授权码无效或已失效")
+            if float(row["used_at"] or 0) > 0:
+                raise ValueError("一次性授权码已被使用")
+            if float(row["expires_at"] or 0) <= now:
+                conn.execute("DELETE FROM auth_codes WHERE code_hash=?", (code_hash,))
+                raise ValueError("一次性授权码已过期，请重新验证")
+            if str(row["redirect_uri"] or "") != clean_redirect:
+                raise ValueError("回调地址不匹配")
+            if not hmac.compare_digest(str(row["pkce_challenge"] or ""), expected_challenge):
+                raise ValueError("PKCE 校验失败")
+            conn.execute("UPDATE auth_codes SET used_at=? WHERE code_hash=?", (now, code_hash))
+            bundle_raw = str(row["bundle_json"] or "")
+        try:
+            bundle = json.loads(bundle_raw)
+        except Exception as exc:
+            raise ValueError("授权会话数据损坏") from exc
+        if not isinstance(bundle, dict):
+            raise ValueError("授权会话数据无效")
+        return bundle
+
+    # ------------------------------------------------------------------
+    # Zero-Config Sign in with Apple (RS256 JWKS)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def apple_signin_enabled() -> bool:
+        raw = os.getenv("POSTER_APPLE_SIGNIN_ENABLED", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off", "disabled"}
+
+    def list_apple_identities(self, user_id: int) -> list[dict[str, Any]]:
+        with self.db.tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id, apple_sub, email, display_name, created_at, last_used_at "
+                "FROM apple_identities WHERE user_id=? ORDER BY id ASC",
+                (int(user_id),),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            sub = str(r["apple_sub"] or "")
+            masked_sub = (sub[:6] + "..." + sub[-4:]) if len(sub) > 12 else sub
+            result.append({
+                "id": int(r["id"]),
+                "apple_sub_hint": masked_sub,
+                "email": str(r["email"] or ""),
+                "display_name": str(r["display_name"] or ""),
+                "created_at": float(r["created_at"] or 0),
+                "last_used_at": float(r["last_used_at"] or 0),
+            })
+        return result
+
+    def delete_apple_identity(self, user_id: int, identity_id: int, *, except_session_id: str = "") -> bool:
+        uid = int(user_id)
+        with self.db.tx(write=True) as conn:
+            apple_cnt = int(conn.execute("SELECT COUNT(*) FROM apple_identities WHERE user_id=?", (uid,)).fetchone()[0])
+            pk_cnt = int(conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id=?", (uid,)).fetchone()[0])
+            row = conn.execute("SELECT password_hash FROM users WHERE id=?", (uid,)).fetchone()
+            has_pwd = bool(row and str(row["password_hash"] or "").strip()) and self.allow_password_login()
+            if apple_cnt <= 1 and pk_cnt <= 0 and not has_pwd:
+                raise ValueError("解绑 Apple ID 前请先绑定一把通行密钥，防止账号无法登录")
+            cur = conn.execute(
+                "DELETE FROM apple_identities WHERE id=? AND user_id=?",
+                (int(identity_id), uid),
+            )
+            deleted = cur.rowcount > 0
+        if deleted:
+            self.revoke_all_user_sessions(uid, except_session_id=except_session_id)
+        return deleted
+
+    def _derive_unique_apple_username_tx(self, conn, preferred_username: str, email: str) -> str:
+        raw_pref = _normalize_username(preferred_username)
+        if raw_pref:
+            if not _USERNAME_RE.fullmatch(raw_pref):
+                raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
+            if conn.execute("SELECT 1 FROM users WHERE username=?", (raw_pref,)).fetchone():
+                raise ValueError(f"用户名已存在: {raw_pref}")
+            return raw_pref
+        base = ""
+        if email and "@" in email:
+            local = email.split("@", 1)[0].lower()
+            cleaned = re.sub(r"[^a-z0-9._-]+", "", local).strip("._-")
+            if len(cleaned) >= 2 and cleaned[0].isalnum():
+                base = cleaned[:24]
+        if not base:
+            base = "apple_" + secrets.token_hex(3)
+        candidate = base[:32]
+        for idx in range(1, 50):
+            if _USERNAME_RE.fullmatch(candidate) and not conn.execute("SELECT 1 FROM users WHERE username=?", (candidate,)).fetchone():
+                return candidate
+            suffix = f"_{secrets.token_hex(2)}" if idx > 1 else f"_{secrets.token_hex(2)}"
+            candidate = (base[: 32 - len(suffix)] + suffix)
+        return "apple_" + secrets.token_hex(6)
+
+    def authenticate_apple_id(
+        self,
+        *,
+        identity_token: str,
+        raw_nonce: str,
+        username: str = "",
+        display_name: str = "",
+        invite_code: str = "",
+        bind_user_id: int | None = None,
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        if not self.apple_signin_enabled():
+            raise ValueError("当前服务端已关闭 Apple 登录")
+        claims = verify_apple_identity_token(identity_token, raw_nonce=raw_nonce)
+        apple_sub = str(claims["sub"])
+        email = str(claims.get("email") or "").strip()[:160]
+        clean_dname = str(display_name or "").strip()[:48]
+        now = time.time()
+
+        # 已登录用户主动绑定 Apple ID
+        if bind_user_id is not None:
+            uid = int(bind_user_id)
+            with self.db.tx(write=True) as conn:
+                user_row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+                if not user_row or str(user_row["status"]) != "active":
+                    raise ValueError("当前账号不可用")
+                existing = conn.execute(
+                    "SELECT id, user_id FROM apple_identities WHERE apple_sub=?",
+                    (apple_sub,),
+                ).fetchone()
+                if existing:
+                    if int(existing["user_id"]) != uid:
+                        raise ValueError("该 Apple ID 已绑定其他账号")
+                    conn.execute(
+                        "UPDATE apple_identities SET email=CASE WHEN ?!='' THEN ? ELSE email END, "
+                        "display_name=CASE WHEN ?!='' THEN ? ELSE display_name END, last_used_at=? WHERE id=?",
+                        (email, email, clean_dname, clean_dname, now, int(existing["id"])),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (uid, apple_sub, email, clean_dname, now, now),
+                    )
+            return {
+                "ok": True,
+                "bound": True,
+                "apple_identities": self.list_apple_identities(uid),
+            }
+
+        # 检查是否已绑定现有账号 → 直接登录
+        with self.db.tx(write=True) as conn:
+            ident = conn.execute(
+                "SELECT id, user_id FROM apple_identities WHERE apple_sub=?",
+                (apple_sub,),
+            ).fetchone()
+            if ident:
+                user_row = conn.execute("SELECT * FROM users WHERE id=?", (int(ident["user_id"]),)).fetchone()
+                if not user_row or str(user_row["status"]) != "active":
+                    raise ValueError("该账号已被停用或不存在")
+                conn.execute(
+                    "UPDATE apple_identities SET email=CASE WHEN ?!='' THEN ? ELSE email END, last_used_at=? WHERE id=?",
+                    (email, email, now, int(ident["id"])),
+                )
+                user_dict = self._user_row_to_dict(user_row)
+            else:
+                user_dict = None
+
+        if user_dict is not None:
+            bundle = self.issue_session(
+                user_dict,
+                auth_method="apple",
+                device_name=device_name,
+                device_id=device_id,
+                ip=ip,
+                user_agent=user_agent,
+            )
+            bundle["is_new_user"] = False
+            return bundle
+
+        # 未绑定的 Apple ID：按服务端注册准入规则创建或恢复账号
+        raw_invite = str(invite_code or "").strip()
+        with self.db.tx(write=True) as conn:
+            if raw_invite:
+                inv = conn.execute(
+                    "SELECT * FROM auth_invites WHERE code_hash=? AND used_at=0 AND expires_at>?",
+                    (_sha256_hex(raw_invite), now),
+                ).fetchone()
+                if not inv or str(inv["purpose"]) == "bind_passkey":
+                    raise ValueError("邀请码无效或已过期")
+                if not self._consume_invite_tx(conn, str(inv["id"])):
+                    raise ValueError("邀请码已被使用或已过期")
+                if str(inv["purpose"]) == "recover_user":
+                    target = conn.execute("SELECT * FROM users WHERE id=?", (int(inv["target_user_id"]),)).fetchone()
+                    if not target or str(target["status"]) != "active":
+                        raise ValueError("待恢复账号不可用")
+                    target_uid = int(target["id"])
+                    conn.execute(
+                        "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (target_uid, apple_sub, email, clean_dname, now, now),
+                    )
+                    user_dict = self._user_row_to_dict(target)
+                    is_new_user = False
+                else:
+                    role = "admin" if str(inv["role"]) == "admin" else "member"
+                    uname = self._derive_unique_apple_username_tx(conn, username, email)
+                    eff_dname = clean_dname or uname
+                    handle = b64url_encode(secrets.token_bytes(32))
+                    cur = conn.execute(
+                        "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
+                        "VALUES (?,?,?,'active',?,1,?,?)",
+                        (uname, eff_dname, role, handle, now, now),
+                    )
+                    new_uid = int(cur.lastrowid)
+                    self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=(role == "admin"))
+                    conn.execute(
+                        "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
+                        "VALUES (?,?,?,?,?,?)",
+                        (new_uid, apple_sub, email, eff_dname, now, now),
+                    )
+                    user_dict = self._user_row_to_dict(
+                        conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()
+                    )
+                    is_new_user = True
+            else:
+                existing_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+                if existing_users == 0:
+                    role = "admin"
+                    adopt_unowned = True
+                elif self.allow_public_registration():
+                    role = "member"
+                    adopt_unowned = False
+                else:
+                    raise ValueError("该 Apple ID 尚未绑定账号，请提供邀请码或在已有账号设置中绑定")
+                uname = self._derive_unique_apple_username_tx(conn, username, email)
+                eff_dname = clean_dname or uname
+                handle = b64url_encode(secrets.token_bytes(32))
+                cur = conn.execute(
+                    "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
+                    "VALUES (?,?,?,'active',?,1,?,?)",
+                    (uname, eff_dname, role, handle, now, now),
+                )
+                new_uid = int(cur.lastrowid)
+                self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned)
+                conn.execute(
+                    "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (new_uid, apple_sub, email, eff_dname, now, now),
+                )
+                user_dict = self._user_row_to_dict(
+                    conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()
+                )
+                is_new_user = True
+
+        bundle = self.issue_session(
+            user_dict,
+            auth_method="apple",
+            device_name=device_name,
+            device_id=device_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+        bundle["is_new_user"] = is_new_user
+        return bundle
 
     # ------------------------------------------------------------------
     # Multi-Device Preferences Sync (including global Quiet Hours)
@@ -1973,6 +2305,7 @@ class AuthManager:
                 for r in conn.execute("SELECT id FROM push_keys WHERE user_id=?", (uid,)).fetchall()
             ]
             conn.execute("DELETE FROM passkeys WHERE user_id=?", (uid,))
+            conn.execute("DELETE FROM apple_identities WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_sessions WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_preferences WHERE user_id=?", (uid,))
             conn.execute("DELETE FROM user_view_history WHERE user_id=?", (uid,))

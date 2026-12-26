@@ -58,13 +58,14 @@ class CommSecurityHardeningTests(unittest.TestCase):
     def test_web_passkey_fallback_endpoints_removed(self) -> None:
         st_pk, _, _ = self._raw_req("GET", "/auth/passkey?mode=login")
         self.assertEqual(st_pk, 404)
+        # v1.5.0: /api/app/auth/exchange requires valid PKCE code_verifier & one-time code
         st_ex, _, _ = self._raw_req(
             "POST",
             "/api/app/auth/exchange",
             body=json.dumps({"code": "pac_wrong", "code_verifier": "v"}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        self.assertEqual(st_ex, 404)
+        self.assertEqual(st_ex, 400)
 
     def test_untrusted_x_forwarded_host_ignored_and_trusted_proxy_hsts(self) -> None:
         # Untrusted peer: X-Forwarded-Host must NOT poison rp_id

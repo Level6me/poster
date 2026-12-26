@@ -835,6 +835,22 @@ class PosterDB:
             )
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS apple_identities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    apple_sub TEXT UNIQUE NOT NULL,
+                    email TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_used_at REAL NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_apple_identities_user ON apple_identities(user_id)"
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS auth_challenges (
                     id TEXT PRIMARY KEY,
                     purpose TEXT NOT NULL,
