@@ -311,7 +311,22 @@ class AuthManager:
             self._owner_uid_cache[oid] = (now, resolved)
         return resolved
 
-    def _ensure_user_primary_key(self, conn, user_id: int, username: str, *, adopt_unowned: bool = False) -> int:
+    def _notify_keys_changed(self) -> None:
+        if callable(self._on_keys_changed):
+            try:
+                self._on_keys_changed()
+            except Exception:
+                pass
+
+    def _ensure_user_primary_key(
+        self,
+        conn,
+        user_id: int,
+        username: str,
+        *,
+        adopt_unowned: bool = False,
+        mutated: list[bool] | None = None,
+    ) -> int:
         existing = conn.execute(
             "SELECT id FROM push_keys WHERE user_id=? ORDER BY id ASC LIMIT 1",
             (int(user_id),),
@@ -324,6 +339,8 @@ class AuthManager:
             ).fetchall()
             if unowned:
                 conn.execute("UPDATE push_keys SET user_id=? WHERE user_id=0", (int(user_id),))
+                if mutated is not None:
+                    mutated.append(True)
                 return int(unowned[0]["id"])
         token = "pst_" + secrets.token_urlsafe(18)
         init_secret_hash = _sha256_hex(secrets.token_urlsafe(32))
@@ -331,6 +348,8 @@ class AuthManager:
             "INSERT INTO push_keys(name, token, channel_scope, device_secret_hash, created_at, user_id) VALUES (?,?,?,?,?,?)",
             (f"{username} 默认密钥", token, "", init_secret_hash, time.time(), int(user_id)),
         )
+        if mutated is not None:
+            mutated.append(True)
         return int(cur.lastrowid)
 
     def create_user(
@@ -348,6 +367,7 @@ class AuthManager:
         clean_display = str(display_name or uname).strip()[:48] or uname
         handle = b64url_encode(secrets.token_bytes(32))
         now = time.time()
+        key_mutated: list[bool] = []
         with self.db.tx(write=True) as conn:
             if conn.execute("SELECT 1 FROM users WHERE username=?", (uname,)).fetchone():
                 raise ValueError(f"用户名已存在: {uname}")
@@ -357,12 +377,16 @@ class AuthManager:
                 (uname, clean_display, clean_role, "active", handle, 1, now, now),
             )
             uid = int(cur.lastrowid)
-            self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=adopt_unowned_keys)
+            self._ensure_user_primary_key(
+                conn, uid, uname, adopt_unowned=adopt_unowned_keys, mutated=key_mutated
+            )
             row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
             created = self._user_row_to_dict(row)
         with self._cache_lock:
             self._user_count_cache = None
             self._owner_uid_cache.clear()
+        if key_mutated:
+            self._notify_keys_changed()
         return created
 
     @staticmethod
@@ -614,9 +638,10 @@ class AuthManager:
         clean_ip = str(ip or "").strip()[:64]
         clean_ua = str(user_agent or "").strip()[:180]
         replaced_sids: list[str] = []
+        key_mutated: list[bool] = []
 
         with self.db.tx(write=True) as conn:
-            self._ensure_user_primary_key(conn, int(user["id"]), str(user["username"]))
+            self._ensure_user_primary_key(conn, int(user["id"]), str(user["username"]), mutated=key_mutated)
             # 同设备重登去重：相同 (user_id, device_id) 仅保留最新会话；
             # 若 Web 端旧客户端未传 device_id，则按 (user_id, device_name, ip, user_agent) 合并旧会话，防止重复堆积。
             if clean_dev_id:
@@ -668,6 +693,9 @@ class AuthManager:
 
         for old_sid in replaced_sids:
             self.invalidate_session_cache(old_sid)
+        if key_mutated:
+            self.invalidate_user_cache(int(user["id"]))
+            self._notify_keys_changed()
 
         access_token, access_exp = self._sign_access_token(user, sid, auth_method)
         return {
@@ -1046,6 +1074,7 @@ class AuthManager:
         if not isinstance(transports, list):
             transports = ["internal"]
         transports_json = json.dumps([str(t)[:24] for t in transports[:6]])
+        reg_key_mutated: list[bool] = []
 
         with self.db.tx(write=True) as conn:
             if conn.execute("SELECT 1 FROM passkeys WHERE credential_id=?", (verified["credential_id"],)).fetchone():
@@ -1087,10 +1116,7 @@ class AuthManager:
                     (uname, dname, role, "active", handle, 1, now, now),
                 )
                 uid = int(cur.lastrowid)
-                self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=is_first_user)
-                with self._cache_lock:
-                    self._user_count_cache = None
-                    self._owner_uid_cache.clear()
+                self._ensure_user_primary_key(conn, uid, uname, adopt_unowned=is_first_user, mutated=reg_key_mutated)
             elif flow == "recover":
                 invite_id = str(meta.get("invite_id") or "")
                 if not self._consume_invite_tx(conn, invite_id):
@@ -1124,6 +1150,12 @@ class AuthManager:
             )
             user_row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
             user = self._user_row_to_dict(user_row)
+
+        if reg_key_mutated:
+            with self._cache_lock:
+                self._user_count_cache = None
+                self._owner_uid_cache.clear()
+            self._notify_keys_changed()
 
         if flow == "recover":
             self.revoke_all_user_sessions(user["id"])
@@ -1521,6 +1553,7 @@ class AuthManager:
         # 未绑定的 Apple ID：按服务端注册准入规则创建、签发待起名票据或恢复账号
         raw_invite = str(invite_code or "").strip()
         clean_username_input = _normalize_username(username)
+        apple_key_mutated: list[bool] = []
         with self.db.tx(write=True) as conn:
             if raw_invite:
                 inv = conn.execute(
@@ -1583,7 +1616,7 @@ class AuthManager:
                         (uname, eff_dname, role, handle, now, now),
                     )
                     new_uid = int(cur.lastrowid)
-                    self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=(role == "admin"))
+                    self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=(role == "admin"), mutated=apple_key_mutated)
                     conn.execute(
                         "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
                         "VALUES (?,?,?,?,?,?)",
@@ -1642,7 +1675,7 @@ class AuthManager:
                     (uname, eff_dname, role, handle, now, now),
                 )
                 new_uid = int(cur.lastrowid)
-                self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned)
+                self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned, mutated=apple_key_mutated)
                 conn.execute(
                     "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
                     "VALUES (?,?,?,?,?,?)",
@@ -1652,6 +1685,12 @@ class AuthManager:
                     conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()
                 )
                 is_new_user = True
+
+        if is_new_user or apple_key_mutated:
+            with self._cache_lock:
+                self._user_count_cache = None
+                self._owner_uid_cache.clear()
+            self._notify_keys_changed()
 
         bundle = self.issue_session(
             user_dict,
@@ -1685,6 +1724,7 @@ class AuthManager:
         if not _USERNAME_RE.fullmatch(uname):
             raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
         now = time.time()
+        signup_key_mutated: list[bool] = []
         with self.db.tx(write=True) as conn:
             row = conn.execute(
                 "SELECT id, meta_json, expires_at FROM auth_challenges WHERE id=? AND purpose='apple_signup'",
@@ -1739,7 +1779,7 @@ class AuthManager:
                 (uname, eff_dname, role, handle, now, now),
             )
             new_uid = int(cur.lastrowid)
-            self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned)
+            self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned, mutated=signup_key_mutated)
             conn.execute(
                 "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
                 "VALUES (?,?,?,?,?,?)",
@@ -1749,6 +1789,12 @@ class AuthManager:
             user_dict = self._user_row_to_dict(
                 conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()
             )
+
+        with self._cache_lock:
+            self._user_count_cache = None
+            self._owner_uid_cache.clear()
+        if signup_key_mutated:
+            self._notify_keys_changed()
 
         bundle = self.issue_session(
             user_dict,
@@ -2485,11 +2531,7 @@ class AuthManager:
                 conn.execute("DELETE FROM push_keys WHERE id=?", (kid,))
             conn.execute("DELETE FROM users WHERE id=?", (uid,))
         self.invalidate_user_cache(uid)
-        if callable(self._on_keys_changed):
-            try:
-                self._on_keys_changed()
-            except Exception:
-                pass
+        self._notify_keys_changed()
         for sid in sids:
             self._notify_session_revoked(uid, sid)
         return True
