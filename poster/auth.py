@@ -1942,11 +1942,23 @@ class AuthManager:
         uid = int(user_id)
         if actor_user_id is not None and int(actor_user_id) == uid:
             raise ValueError("不能删除当前登录的管理员账号")
+        return self._purge_user(uid)
+
+    def delete_self_account(self, user_id: int) -> bool:
+        """账号持有人自助注销：删除本人账号及其全部数据。
+
+        与管理员删除不同：允许删除自己，也允许删除服务器上最后一名管理员
+        （删空后服务器回到「尚未初始化」状态，可重新注册）。
+        """
+        return self._purge_user(int(user_id), allow_last_admin=True)
+
+    def _purge_user(self, uid: int, *, allow_last_admin: bool = False) -> bool:
+        uid = int(uid)
         with self.db.tx(write=True) as conn:
             row = conn.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
             if not row:
                 return False
-            if str(row["role"]) == "admin" and str(row["status"]) == "active":
+            if not allow_last_admin and str(row["role"]) == "admin" and str(row["status"]) == "active":
                 active_admins = int(
                     conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND status='active'").fetchone()[0]
                 )

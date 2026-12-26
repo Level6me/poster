@@ -3388,6 +3388,17 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_json(404, {"error": "not_found"})
             return
 
+        if path == "/api/app/auth/account":
+            principal = self._require_user_principal()
+            if principal is None:
+                return
+            try:
+                deleted = self.svc.auth.delete_self_account(principal.user_id)
+                self._respond_json(200 if deleted else 404, {"ok": deleted})
+            except ValueError as exc:
+                self._respond_json(400, {"error": "validation_error", "message": str(exc)})
+            return
+
         if path == "/api/app/auth/password":
             principal = self._require_user_principal()
             if principal is None:
