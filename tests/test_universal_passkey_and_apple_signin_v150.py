@@ -221,6 +221,68 @@ class TestUniversalPasskeyAndAppleSignInV150(unittest.TestCase):
         self.assertTrue(self.svc.auth.delete_self_account(bob_id))
         self.assertEqual(self.svc.auth.list_apple_identities(bob_id), [])
 
+    def test_apple_two_step_username_selection_flow(self) -> None:
+        # 1. Fresh server + require_username=True -> returns needs_username + signup_token without creating user yet
+        nonce1 = "nonce_twostep_001"
+        tok1 = self._valid_apple_token(sub="apple.sub.twostep1", raw_nonce=nonce1, email="jiang@example.com")
+        step1 = self.svc.auth.authenticate_apple_id(
+            identity_token=tok1,
+            raw_nonce=nonce1,
+            display_name="Jiang",
+            require_username=True,
+        )
+        self.assertTrue(step1["ok"])
+        self.assertTrue(step1["needs_username"])
+        self.assertTrue(step1["is_first_admin"])
+        self.assertTrue(step1["signup_token"].startswith("ast_"))
+        self.assertEqual(step1["suggested_username"], "jiang")
+        self.assertEqual(self.svc.auth.user_count(), 0)
+
+        # 2. Invalid username rejected without consuming signup_token
+        with self.assertRaises(ValueError):
+            self.svc.auth.complete_apple_signup(signup_token=step1["signup_token"], username="!")
+
+        # 3. Valid username completes signup as admin and consumes token
+        bundle = self.svc.auth.complete_apple_signup(
+            signup_token=step1["signup_token"],
+            username="myadmin",
+            device_name="iPhone",
+            device_id="ins_two_1",
+        )
+        self.assertTrue(bundle["ok"])
+        self.assertTrue(bundle["is_new_user"])
+        self.assertEqual(bundle["user"]["username"], "myadmin")
+        self.assertEqual(bundle["user"]["role"], "admin")
+
+        # 4. Reusing signup_token is rejected
+        with self.assertRaises(ValueError):
+            self.svc.auth.complete_apple_signup(signup_token=step1["signup_token"], username="another")
+
+        # 5. Next login with same Apple ID enters directly without asking username again
+        nonce2 = "nonce_twostep_002"
+        tok2 = self._valid_apple_token(sub="apple.sub.twostep1", raw_nonce=nonce2, email="jiang@example.com")
+        direct = self.svc.auth.authenticate_apple_id(
+            identity_token=tok2,
+            raw_nonce=nonce2,
+            require_username=True,
+        )
+        self.assertFalse(direct.get("needs_username", False))
+        self.assertEqual(direct["user"]["username"], "myadmin")
+
+        # 6. Public registration enabled -> second Apple user gets duplicate check without burning token
+        self.svc.auth.set_allow_public_registration(True)
+        nonce3 = "nonce_twostep_003"
+        tok3 = self._valid_apple_token(sub="apple.sub.twostep2", raw_nonce=nonce3, email="second@example.com")
+        step2 = self.svc.auth.authenticate_apple_id(identity_token=tok3, raw_nonce=nonce3, require_username=True)
+        self.assertTrue(step2["needs_username"])
+        self.assertFalse(step2["is_first_admin"])
+        # Duplicate username fails but preserves signup_token
+        with self.assertRaises(ValueError):
+            self.svc.auth.complete_apple_signup(signup_token=step2["signup_token"], username="myadmin")
+        bundle2 = self.svc.auth.complete_apple_signup(signup_token=step2["signup_token"], username="member2")
+        self.assertEqual(bundle2["user"]["username"], "member2")
+        self.assertEqual(bundle2["user"]["role"], "member")
+
 
 if __name__ == "__main__":
     unittest.main()

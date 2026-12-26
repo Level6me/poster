@@ -1443,6 +1443,7 @@ class AuthManager:
         display_name: str = "",
         invite_code: str = "",
         bind_user_id: int | None = None,
+        require_username: bool = False,
         device_name: str = "",
         device_id: str = "",
         ip: str = "",
@@ -1517,8 +1518,9 @@ class AuthManager:
             bundle["is_new_user"] = False
             return bundle
 
-        # 未绑定的 Apple ID：按服务端注册准入规则创建或恢复账号
+        # 未绑定的 Apple ID：按服务端注册准入规则创建、签发待起名票据或恢复账号
         raw_invite = str(invite_code or "").strip()
+        clean_username_input = _normalize_username(username)
         with self.db.tx(write=True) as conn:
             if raw_invite:
                 inv = conn.execute(
@@ -1527,9 +1529,9 @@ class AuthManager:
                 ).fetchone()
                 if not inv or str(inv["purpose"]) == "bind_passkey":
                     raise ValueError("邀请码无效或已过期")
-                if not self._consume_invite_tx(conn, str(inv["id"])):
-                    raise ValueError("邀请码已被使用或已过期")
                 if str(inv["purpose"]) == "recover_user":
+                    if not self._consume_invite_tx(conn, str(inv["id"])):
+                        raise ValueError("邀请码已被使用或已过期")
                     target = conn.execute("SELECT * FROM users WHERE id=?", (int(inv["target_user_id"]),)).fetchone()
                     if not target or str(target["status"]) != "active":
                         raise ValueError("待恢复账号不可用")
@@ -1541,7 +1543,36 @@ class AuthManager:
                     )
                     user_dict = self._user_row_to_dict(target)
                     is_new_user = False
+                elif require_username and not clean_username_input:
+                    role = "admin" if str(inv["role"]) == "admin" else "member"
+                    suggested = self._derive_unique_apple_username_tx(conn, "", email)
+                    signup_token = "ast_" + secrets.token_urlsafe(24)
+                    meta = {
+                        "apple_sub": apple_sub,
+                        "email": email,
+                        "display_name": clean_dname,
+                        "role": role,
+                        "adopt_unowned": (role == "admin"),
+                        "is_first_admin": False,
+                        "invite_id": str(inv["id"]),
+                    }
+                    conn.execute("DELETE FROM auth_challenges WHERE purpose='apple_signup' AND expires_at<=?", (now,))
+                    conn.execute(
+                        "INSERT INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (signup_token, "apple_signup", 0, _sha256_hex(signup_token), json.dumps(meta, ensure_ascii=False), now + 300.0, now),
+                    )
+                    return {
+                        "ok": True,
+                        "needs_username": True,
+                        "signup_token": signup_token,
+                        "suggested_username": suggested,
+                        "display_name": clean_dname,
+                        "is_first_admin": False,
+                    }
                 else:
+                    if not self._consume_invite_tx(conn, str(inv["id"])):
+                        raise ValueError("邀请码已被使用或已过期")
                     role = "admin" if str(inv["role"]) == "admin" else "member"
                     uname = self._derive_unique_apple_username_tx(conn, username, email)
                     eff_dname = clean_dname or uname
@@ -1567,11 +1598,41 @@ class AuthManager:
                 if existing_users == 0:
                     role = "admin"
                     adopt_unowned = True
+                    is_first_admin = True
                 elif self.allow_public_registration():
                     role = "member"
                     adopt_unowned = False
+                    is_first_admin = False
                 else:
-                    raise ValueError("该 Apple ID 尚未绑定账号，请提供邀请码或在已有账号设置中绑定")
+                    raise ValueError("该 Apple ID 尚未绑定账号，请联系管理员或先在账号设置中绑定")
+
+                if require_username and not clean_username_input:
+                    suggested = self._derive_unique_apple_username_tx(conn, "", email)
+                    signup_token = "ast_" + secrets.token_urlsafe(24)
+                    meta = {
+                        "apple_sub": apple_sub,
+                        "email": email,
+                        "display_name": clean_dname,
+                        "role": role,
+                        "adopt_unowned": adopt_unowned,
+                        "is_first_admin": is_first_admin,
+                        "invite_id": "",
+                    }
+                    conn.execute("DELETE FROM auth_challenges WHERE purpose='apple_signup' AND expires_at<=?", (now,))
+                    conn.execute(
+                        "INSERT INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (signup_token, "apple_signup", 0, _sha256_hex(signup_token), json.dumps(meta, ensure_ascii=False), now + 300.0, now),
+                    )
+                    return {
+                        "ok": True,
+                        "needs_username": True,
+                        "signup_token": signup_token,
+                        "suggested_username": suggested,
+                        "display_name": clean_dname,
+                        "is_first_admin": is_first_admin,
+                    }
+
                 uname = self._derive_unique_apple_username_tx(conn, username, email)
                 eff_dname = clean_dname or uname
                 handle = b64url_encode(secrets.token_bytes(32))
@@ -1601,6 +1662,103 @@ class AuthManager:
             user_agent=user_agent,
         )
         bundle["is_new_user"] = is_new_user
+        return bundle
+
+    def complete_apple_signup(
+        self,
+        *,
+        signup_token: str,
+        username: str,
+        display_name: str = "",
+        device_name: str = "",
+        device_id: str = "",
+        ip: str = "",
+        user_agent: str = "",
+    ) -> dict[str, Any]:
+        """Finish two-step Apple Sign In registration after the user picks a username."""
+        if not self.apple_signin_enabled():
+            raise ValueError("当前服务端已关闭 Apple 登录")
+        clean_token = str(signup_token or "").strip()
+        if not clean_token:
+            raise ValueError("缺少注册票据，请重新通过 Apple 登录")
+        uname = _normalize_username(username)
+        if not _USERNAME_RE.fullmatch(uname):
+            raise ValueError("用户名需为 2-32 位小写字母、数字或 ._- 且以字母或数字开头")
+        now = time.time()
+        with self.db.tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT id, meta_json, expires_at FROM auth_challenges WHERE id=? AND purpose='apple_signup'",
+                (clean_token,),
+            ).fetchone()
+            if not row:
+                raise ValueError("注册票据无效或已使用，请重新通过 Apple 登录")
+            if float(row["expires_at"] or 0) <= now:
+                conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+                raise ValueError("注册票据已过期，请重新通过 Apple 登录")
+            meta = json.loads(str(row["meta_json"] or "{}"))
+            apple_sub = str(meta.get("apple_sub") or "").strip()
+            email = str(meta.get("email") or "").strip()[:160]
+            saved_dname = str(meta.get("display_name") or "").strip()[:48]
+            eff_dname = str(display_name or "").strip()[:48] or saved_dname or uname
+            invite_id = str(meta.get("invite_id") or "").strip()
+            role = "admin" if str(meta.get("role") or "") == "admin" else "member"
+            adopt_unowned = bool(meta.get("adopt_unowned"))
+
+            if not apple_sub:
+                conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+                raise ValueError("注册票据损坏，请重新通过 Apple 登录")
+
+            # 用户名已被占用时不销毁票据，允许用户直接更换用户名重试
+            if conn.execute("SELECT 1 FROM users WHERE username=?", (uname,)).fetchone():
+                raise ValueError(f"用户名已存在: {uname}")
+
+            if conn.execute("SELECT 1 FROM apple_identities WHERE apple_sub=?", (apple_sub,)).fetchone():
+                conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+                raise ValueError("该 Apple ID 已完成绑定，请直接重新登录")
+
+            if invite_id:
+                if not self._consume_invite_tx(conn, invite_id):
+                    conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+                    raise ValueError("邀请码已被使用或已过期")
+            else:
+                existing_users = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+                if existing_users == 0:
+                    role = "admin"
+                    adopt_unowned = True
+                elif self.allow_public_registration():
+                    role = "member"
+                    adopt_unowned = False
+                else:
+                    conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+                    raise ValueError("服务端已关闭自助注册，请联系管理员")
+
+            handle = b64url_encode(secrets.token_bytes(32))
+            cur = conn.execute(
+                "INSERT INTO users(username, display_name, role, status, webauthn_user_handle, token_version, created_at, updated_at) "
+                "VALUES (?,?,?,'active',?,1,?,?)",
+                (uname, eff_dname, role, handle, now, now),
+            )
+            new_uid = int(cur.lastrowid)
+            self._ensure_user_primary_key(conn, new_uid, uname, adopt_unowned=adopt_unowned)
+            conn.execute(
+                "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (new_uid, apple_sub, email, eff_dname, now, now),
+            )
+            conn.execute("DELETE FROM auth_challenges WHERE id=?", (clean_token,))
+            user_dict = self._user_row_to_dict(
+                conn.execute("SELECT * FROM users WHERE id=?", (new_uid,)).fetchone()
+            )
+
+        bundle = self.issue_session(
+            user_dict,
+            auth_method="apple",
+            device_name=device_name,
+            device_id=device_id,
+            ip=ip,
+            user_agent=user_agent,
+        )
+        bundle["is_new_user"] = True
         return bundle
 
     # ------------------------------------------------------------------
