@@ -2417,9 +2417,11 @@ class PosterService:
         endpoint = f"app://{owner}/{device_id}"
         now = time.time()
         with self.db.tx(write=True) as conn:
-            # 若同一设备已登记 APNs，仅刷新在线状态与元信息，绝不降级 APNs 通道。
+            # 若同一设备已登记 APNs，仅刷新在线状态与元信息，绝不降级 APNs 通道；
+            # 若历史遗留同 device_id 多条记录，优先匹配 production，避免误绑到旧 sandbox 僵尸记录。
             existing_apns = conn.execute(
-                "SELECT id FROM devices WHERE owner_key_id=? AND channel_type='apns' AND device_id=? ORDER BY last_seen_at DESC LIMIT 1",
+                "SELECT id FROM devices WHERE owner_key_id=? AND channel_type='apns' AND device_id=? "
+                "ORDER BY CASE WHEN apns_env='production' THEN 0 ELSE 1 END, last_seen_at DESC LIMIT 1",
                 (owner, device_id),
             ).fetchone()
             if existing_apns:
@@ -2524,14 +2526,36 @@ class PosterService:
                     (name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, eff_did, eff_subs, now, dev_id),
                 )
             else:
+                eff_subs = channels_str
+                inherited_muted = 0
+                if device_id:
+                    prev_same_dev = conn.execute(
+                        "SELECT subscribed_channels, muted FROM devices "
+                        "WHERE owner_key_id=? AND channel_type='apns' AND device_id=? "
+                        "ORDER BY last_seen_at DESC LIMIT 1",
+                        (owner, device_id),
+                    ).fetchone()
+                    if prev_same_dev:
+                        if not has_subs:
+                            eff_subs = str(prev_same_dev["subscribed_channels"] or "")
+                        inherited_muted = int(prev_same_dev["muted"] or 0)
+                eff_did = device_id
                 dev_id = "apns_" + secrets.token_hex(6)
                 conn.execute(
                     "INSERT INTO devices(id, owner_key_id, name, platform, endpoint, p256dh, auth, channel_type, "
                     "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, muted, active, "
                     "created_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,'','','apns',?,?,?,?,?,?,0,1,?,?)",
+                    "VALUES (?,?,?,?,?,'','','apns',?,?,?,?,?,?,?,1,?,?)",
                     (dev_id, owner, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version,
-                     device_id, channels_str, now, now),
+                     device_id, eff_subs, inherited_muted, now, now),
+                )
+            if eff_did:
+                # 同一信箱同一物理设备（device_id）换发新 APNs 令牌或切换环境（sandbox <-> production）后，
+                # 立即清理旧 APNs 与占位 app_session 记录，防止旧令牌黑洞堆积与重复投递。
+                conn.execute(
+                    "DELETE FROM devices WHERE owner_key_id=? AND device_id=? "
+                    "AND channel_type IN ('apns', 'app_session') AND id!=?",
+                    (owner, eff_did, dev_id),
                 )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
