@@ -283,6 +283,42 @@ class TestUniversalPasskeyAndAppleSignInV150(unittest.TestCase):
         self.assertEqual(bundle2["user"]["username"], "member2")
         self.assertEqual(bundle2["user"]["role"], "member")
 
+    def test_apple_new_user_key_immediately_valid_after_warm_keys_cache(self):
+        """Regression for v1.5.2: new Apple ID / admin users' push keys must invalidate _keys_cache immediately."""
+        # 1. Pre-warm _keys_cache (simulates running server before new user signs up)
+        self.assertGreaterEqual(len(self.svc._load_keys_cache()), 1)
+        self.svc.auth.create_user("existing_admin", role="admin", adopt_unowned_keys=True)
+        self.svc.auth.set_allow_public_registration(True)
+
+        # Warm cache again so it holds existing_admin's key only
+        warm_before = self.svc._load_keys_cache()
+        self.assertGreaterEqual(len(warm_before), 1)
+
+        # 2. Register a brand-new user via two-step Apple ID signup
+        nonce = "nonce_cache_invalidation_001"
+        tok = self._valid_apple_token(sub="apple.sub.freshkey1", raw_nonce=nonce, email="fresh@example.com")
+        step1 = self.svc.auth.authenticate_apple_id(identity_token=tok, raw_nonce=nonce, require_username=True)
+        self.assertTrue(step1["needs_username"])
+        bundle = self.svc.auth.complete_apple_signup(signup_token=step1["signup_token"], username="freshuser")
+        self.assertTrue(bundle["ok"])
+        fresh_token = str(bundle.get("push_key") or "")
+        self.assertTrue(fresh_token.startswith("pst_"))
+
+        # 3. Without restarting service, verify_push_key must immediately find the new key (no 401!)
+        verified = self.svc.verify_push_key(fresh_token)
+        self.assertIsNotNone(verified)
+        self.assertEqual(int(verified["user_id"]), int(bundle["user"]["id"]))
+
+        # 4. Direct Apple signup (require_username=False) also immediately invalidates _keys_cache
+        nonce2 = "nonce_cache_invalidation_002"
+        tok2 = self._valid_apple_token(sub="apple.sub.freshkey2", raw_nonce=nonce2, email="fresh2@example.com")
+        bundle2 = self.svc.auth.authenticate_apple_id(identity_token=tok2, raw_nonce=nonce2, require_username=False)
+        fresh_token2 = str(bundle2.get("push_key") or "")
+        self.assertTrue(fresh_token2.startswith("pst_"))
+        verified2 = self.svc.verify_push_key(fresh_token2)
+        self.assertIsNotNone(verified2)
+        self.assertEqual(int(verified2["user_id"]), int(bundle2["user"]["id"]))
+
 
 if __name__ == "__main__":
     unittest.main()
