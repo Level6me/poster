@@ -3388,7 +3388,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             self._respond_json(404, {"error": "not_found"})
             return
 
-        if path == "/api/app/auth/account":
+        if path in ("/api/app/account", "/api/app/auth/account"):
             principal = self._require_user_principal()
             if principal is None:
                 return
