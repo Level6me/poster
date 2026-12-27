@@ -1,11 +1,13 @@
 # Poster Server — 自托管富文本与实时卡片推送服务端
 
 [![PyPI](https://img.shields.io/pypi/v/poster-server.svg)](https://pypi.org/project/poster-server/)
+[![TestFlight](https://img.shields.io/badge/iOS_App-TestFlight-0D96F6?logo=apple&logoColor=white)](https://testflight.apple.com/join/c26tdeeX)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 **Poster 开源服务端引擎**（采用 [Apache License 2.0](LICENSE) 协议开源），旨在全面突破传统推送工具的 4KB 字符与纯文本限制，提供 `poster.push.v1` 结构化协议、原生 APNs / SSE / Web Push 实时触达，以及极简 `/p/<key>/...` URL 推送体验。
 
-> 在线官网与完整接入文档：<https://poster.level6.me>
+> - 在线官网与完整接入文档：<https://poster.level6.me>
+> - iOS 客户端下载（TestFlight 临时下载链接）：<https://testflight.apple.com/join/c26tdeeX>
 
 ## 核心特性
 
@@ -124,6 +126,8 @@ python3 -m poster
 - **免密公开部署**：未携带密钥的匿名请求只看到默认信箱，且**默认只读**——匿名写操作一律返回 403，只有持有有效设备密钥（App）、已登录管理会话，或显式设置 `POSTER_ALLOW_PUBLIC_WRITES`（见上表）时才允许写。若需要管理全部信箱，请设置 `POSTER_ADMIN_PASSWORD`（管理会话 = 全量视图）。
 
 ## 客户端接入说明
+
+- **iOS 客户端下载（TestFlight 临时下载链接）**：<https://testflight.apple.com/join/c26tdeeX>（App Store 正式上架前可通过 TestFlight 抢先体验）
 
 1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`）。
 2. 在 Poster 客户端中添加该服务器地址，客户端将通过 `POST /api/v1/register` 自动注册独立 `pst_` 推送密钥与设备绑定证明（`device_secret`）。
