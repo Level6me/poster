@@ -2,6 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/poster-server.svg)](https://pypi.org/project/poster-server/)
 [![TestFlight](https://img.shields.io/badge/iOS_App-TestFlight-0D96F6?logo=apple&logoColor=white)](https://testflight.apple.com/join/c26tdeeX)
+[![Sign in with Apple](https://img.shields.io/badge/Auth-Sign_in_with_Apple-000000?logo=apple&logoColor=white)](#客户端接入说明)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 **Poster 开源服务端引擎**（采用 [Apache License 2.0](LICENSE) 协议开源），旨在全面突破传统推送工具的 4KB 字符与纯文本限制，提供 `poster.push.v1` 结构化协议、原生 APNs / SSE / Web Push 实时触达，以及极简 `/p/<key>/...` URL 推送体验。
@@ -66,6 +67,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
 7. **协议自描述与轻量化接入**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，并附带零依赖 Python / Node.js 单文件客户端与 iOS App 内置一键测试工具。
+8. **零配置 Apple ID 登录（Sign in with Apple）**：服务端内置 Apple 公开公钥（JWKS）拉取与 RS256 验签，任意自建域名无需申请 Apple 开发者账号、无需配置证书或回调域名，iOS 客户端即可直接通过 Apple ID 一键注册与登录。
 
 ## 文档导航（`poster.push.v1`）
 
@@ -82,7 +84,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 ### 使用 `uv` / `uvx` 一行安装与运行（推荐）
 
-已发布至 PyPI（[`poster-server`](https://pypi.org/project/poster-server/)），部署时**仅需填入服务端域名 `POSTER_DOMAIN`**，Passkey 无密码认证、反代信任网段、Web Push VAPID 与官方 APNs 中继均自动启用，无需再填任何额外配置：
+已发布至 PyPI（[`poster-server`](https://pypi.org/project/poster-server/)），部署时**仅需填入服务端域名 `POSTER_DOMAIN`**，零配置 Apple ID 登录、反代信任网段、Web Push VAPID 与官方 APNs 中继均自动启用，无需再填任何额外配置：
 
 ```bash
 # 从 PyPI 永久安装为全局命令（推荐）
@@ -90,7 +92,7 @@ uv tool install poster-server
 POSTER_DOMAIN=poster.example.com poster   # 只需传入你的域名即可启动
 
 poster --version          # 查看当前版本
-poster invite             # 生成一次性 Passkey 邀请码
+poster invite             # 生成一次性注册邀请码
 
 # 升级到最新版本
 uv tool upgrade poster-server
@@ -133,7 +135,7 @@ echo "POSTER_DOMAIN=poster.example.com" > .env
 docker compose up -d --build
 ```
 
-默认仅在本机 `127.0.0.1:8095` 发布端口（数据持久化至 `./data/poster.db`），挂好 Nginx / Caddy HTTPS 反向代理到 `127.0.0.1:8095` 即可开箱使用（自动启用 Passkey 无密码认证、反代信任与官方 APNs 中继）。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`。
+默认仅在本机 `127.0.0.1:8095` 发布端口（数据持久化至 `./data/poster.db`），挂好 Nginx / Caddy HTTPS 反向代理到 `127.0.0.1:8095` 即可开箱使用（自动启用零配置 Apple ID 登录、反代信任与官方 APNs 中继）。容器以非 root 用户（uid/gid `1000`）运行且根文件系统只读，宿主机 `./data` 目录需先执行 `sudo chown -R 1000:1000 ./data`。
 
 ### 本地源码运行
 
@@ -146,8 +148,9 @@ python3 -m poster
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `POSTER_DOMAIN` | 空 | **唯一推荐配置项**：服务端访问域名（如 `poster.example.com`）。填写后自动推导 `POSTER_PASSKEY_RP_ID`、默认启用 `passkey_only` 无密码模式、自动启用常见反代网段信任、并将 Web Push VAPID 设为 `https://<domain>` |
+| `POSTER_DOMAIN` | 空 | **唯一推荐配置项**：服务端访问域名（如 `poster.example.com`）。填写后自动启用常见反代网段信任、并将 Web Push VAPID 设为 `https://<domain>`，搭配官方 iOS 客户端即可直接使用 Apple ID 零配置登录 |
 | `POSTER_APNS_RELAY_URL` | `https://poster-apns.012343210.xyz/v1/apns` | 默认内置官方零知识 APNs 中继，无需任何苹果开发者配置即可推送至官方 iOS App；设为 `off` 可禁用，配置本地 `.p8` 时自动直连 Apple |
+| `POSTER_APPLE_CLIENT_IDS` | `me.level6.poster.ios` | Apple ID 登录允许校验的客户端 Bundle ID（逗号分隔）。官方 iOS App 零配置开箱即用；仅自编译修改 Bundle ID 时需追加 |
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
 | `POSTER_PORT` | `8095` | 监听端口 |
 | `POSTER_DB_PATH` | `./data/poster.db` | SQLite 数据库路径 |
@@ -177,9 +180,9 @@ python3 -m poster
 
 - **iOS 客户端下载（TestFlight 临时下载链接）**：<https://testflight.apple.com/join/c26tdeeX>（App Store 正式上架前可通过 TestFlight 抢先体验）
 
-1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`）。
-2. 在 Poster 客户端中添加该服务器地址，客户端将通过 `POST /api/v1/register` 自动注册独立 `pst_` 推送密钥与设备绑定证明（`device_secret`）。
-3. 如配置了 APNs `.p8` 密钥，客户端会自动上报 APNs Token 与 Live Activity Token 以接收离线推送与灵动岛实时更新；也可直接使用任意 HTTP 客户端通过 `/api/v1/stream`（SSE）与 REST API 构建自定义客户端。
+1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`；确保服务器可访问 `https://appleid.apple.com` 拉取 Apple 公开公钥）。
+2. 在 Poster iOS 客户端输入该服务器地址，直接使用 **通过 Apple 登录（Sign in with Apple）** 即可零配置完成注册或登录，并自动获取专属 `pst_` 推送密钥与设备绑定（无需配置任何 Apple 开发者密钥、证书或回调域名）。
+3. 服务端默认通过官方零知识 APNs 中继推送离线通知与灵动岛实时更新（配置本地 `.p8` 密钥时自动直连 Apple）；也可直接使用任意 HTTP 客户端通过 `/api/v1/stream`（SSE）与 REST API 构建自定义客户端。
 
 ---
 
