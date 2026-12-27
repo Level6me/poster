@@ -9,6 +9,54 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 > - 在线官网与完整接入文档：<https://poster.level6.me>
 > - iOS 客户端下载（TestFlight 临时下载链接）：<https://testflight.apple.com/join/c26tdeeX>
 
+## 界面预览
+
+### 实时数据卡与仪表盘（iPadOS）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/ipad-live-overview.jpg" alt="实时运行概览仪表盘" width="100%" /><br />
+      <sub><b>实时运行概览</b> · KPI、进度环、CPU 仪表盘与关键事件时间线</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/ipad-server-monitor.jpg" alt="服务器实时硬件监控" width="100%" /><br />
+      <sub><b>服务器实时硬件监控</b> · CPU / 内存 / 网络上下行 / 负载趋势折线</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/ipad-sunset-card.jpg" alt="气象与晚霞可视化卡片" width="100%" /><br />
+      <sub><b>气象与晚霞可视化卡片</b> · 渐变光谱、多维归因进度条与 7 天指数</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/ipad-inbox-masonry.jpg" alt="iPad 瀑布流收件箱" width="100%" /><br />
+      <sub><b>iPad 多列瀑布流收件箱</b> · 富图文资讯流、频道筛选与未读管理</sub>
+    </td>
+  </tr>
+</table>
+
+### 富文本图文阅读、统计图表与 iPhone 移动端
+
+<table>
+  <tr>
+    <td align="center" colspan="2">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/ipad-rich-article.jpg" alt="富文本图文混排详情" width="760" /><br />
+      <sub><b>无字符限制富文本详情</b> · 突破 4KB 推送上限的完整图文排版与稍后继续</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="35%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/iphone-live-cards.jpg" alt="iPhone 实时数据卡视图" width="220" /><br />
+      <sub><b>iPhone 实时数据卡</b> · 频道筛选与掌上监控</sub>
+    </td>
+    <td align="center" width="65%">
+      <img src="https://raw.githubusercontent.com/Level6me/poster/main/docs/images/card-rich-charts.jpg" alt="富媒体统计图表卡片" width="460" /><br />
+      <sub><b>富媒体统计图表详情</b> · 面积趋势图、频道占比环形图与送达率环</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心特性
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
