@@ -1105,6 +1105,11 @@ function renderDevicesTable() {{
   $('devices-empty').style.display = list.length ? 'none' : 'flex';
   $('devices-tbody').innerHTML = list.map(d => {{
     const isAppOnly = d.channel_type === 'app_session';
+    const devLabel = String(d.name || '未命名设备');
+    const platLabel = String(d.platform || d.channel_type || '');
+    const isIPad = /ipad/i.test(devLabel) || /ipados/i.test(platLabel);
+    const isIPhone = !isIPad && (/iphone/i.test(devLabel) || /\bios\b/i.test(platLabel));
+    const kindIcon = isIPad ? '📱' : (isIPhone ? '📱' : (d.channel_type === 'webpush' ? '🌐' : '💻'));
     const chanTag = d.channel_type === 'apns'
       ? '<span class="tag accent">APNs</span>'
       : (isAppOnly ? '<span class="tag neutral">应用会话</span>' : '<span class="tag neutral">WebPush</span>');
@@ -1124,7 +1129,7 @@ function renderDevicesTable() {{
     const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>
-      <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;">${{escapeHtml(d.name || '未命名设备')}}${{chanTag}}</div><div class="geo-subline">${{escapeHtml(d.platform || d.channel_type)}}</div></td>
+      <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;"><span>${{kindIcon}}</span><span>${{escapeHtml(devLabel)}}</span>${{chanTag}}</div><div class="geo-subline">${{escapeHtml(platLabel)}}</div></td>
       <td>${{tag}}</td>
       <td class="mono tabular">${{escapeHtml(d.app_version || '—')}}</td>
       <td>${{timeCell(d.last_seen_at)}}</td>

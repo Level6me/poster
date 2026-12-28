@@ -15,6 +15,7 @@ from typing import Any
 
 from .apple_auth import AppleAuthError, verify_apple_identity_token
 from .db import PosterDB
+from .device_models import normalize_device_name
 from .webauthn import (
     WebAuthnError,
     b64url_decode,
@@ -492,7 +493,12 @@ class AuthManager:
                 "FROM auth_invites WHERE used_at=0 AND expires_at>? AND purpose!='bind_passkey' ORDER BY created_at DESC LIMIT 50",
                 (now,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["device_name"] = normalize_device_name(str(item.get("device_name") or ""))
+                out.append(item)
+            return out
 
     def peek_invite(self, code: str) -> dict[str, Any] | None:
         raw = str(code or "").strip()
@@ -633,7 +639,7 @@ class AuthManager:
         refresh_hash = _sha256_hex(refresh_token)
         now = time.time()
         refresh_exp = now + REFRESH_TOKEN_TTL_SECONDS
-        clean_dev_name = str(device_name or "").strip()[:80]
+        clean_dev_name = normalize_device_name(str(device_name or ""))[:80]
         clean_dev_id = str(device_id or "").strip()[:80]
         clean_ip = str(ip or "").strip()[:64]
         clean_ua = str(user_agent or "").strip()[:180]
@@ -793,6 +799,7 @@ class AuthManager:
             out = []
             for r in rows:
                 item = dict(r)
+                item["device_name"] = normalize_device_name(str(item.get("device_name") or ""))
                 item["is_current"] = (str(r["id"]) == current_session_id)
                 out.append(item)
             return out
@@ -1274,6 +1281,7 @@ class AuthManager:
             out = []
             for r in rows:
                 item = dict(r)
+                item["device_name"] = normalize_device_name(str(item.get("device_name") or ""))
                 item["transports"] = json.loads(str(r["transports"] or "[]"))
                 item["backup_eligible"] = bool(r["backup_eligible"])
                 item["backup_state"] = bool(r["backup_state"])
@@ -1918,6 +1926,7 @@ class AuthManager:
             out = []
             for r in rows:
                 item = dict(r)
+                item["device_name"] = normalize_device_name(str(item.get("device_name") or ""))
                 item["starred"] = bool(r["starred"])
                 item["read_page"] = int(r["read_page"] or 0)
                 item["read_ratio"] = float(r["read_ratio"] or 0.0)
@@ -2552,7 +2561,12 @@ class AuthManager:
                 """,
                 (now, cap),
             ).fetchall()
-            return [dict(r) for r in rows]
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["device_name"] = normalize_device_name(str(item.get("device_name") or ""))
+                out.append(item)
+            return out
 
     def admin_revoke_session(self, session_id: str) -> bool:
         now = time.time()

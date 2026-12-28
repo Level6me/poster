@@ -31,6 +31,7 @@ from .apns import (
 )
 from .auth import AuthManager
 from .db import PosterDB
+from .device_models import is_specific_device_name, normalize_device_name
 from .outbound import request_pinned, validate_outbound_port
 from .schema import (
     HHMM_RE as _HHMM_RE,
@@ -2410,7 +2411,7 @@ class PosterService:
         device_id = str(payload.get("device_id") or "").strip()[:80]
         if not device_id:
             raise ValueError("登记应用设备缺少 device_id")
-        name = str(payload.get("name") or "Poster 设备").strip()[:60] or "Poster 设备"
+        name = normalize_device_name(str(payload.get("name") or ""), fallback="Poster 设备")[:60] or "Poster 设备"
         platform = str(payload.get("platform") or "iOS").strip()[:48] or "iOS"
         app_version = str(payload.get("app_version") or "").strip()[:48]
         bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
@@ -2455,6 +2456,11 @@ class PosterService:
                         (dev_id, owner, name, platform, endpoint, bundle_id, app_version, device_id, now, now),
                     )
             self._cleanup_stale_same_name_app_sessions_tx(conn, owner, name, device_id, dev_id, now)
+            if device_id and is_specific_device_name(name):
+                conn.execute(
+                    "UPDATE user_sessions SET device_name=? WHERE device_id=? AND revoked_at=0 AND device_name!=?",
+                    (name, device_id, name),
+                )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
 
@@ -2493,7 +2499,7 @@ class PosterService:
         apns_env = normalize_apns_env(str(payload.get("apns_env") or ""), default=self._apns_config.default_env)
         bundle_id = str(payload.get("bundle_id") or "").strip()[:120]
         app_version = str(payload.get("app_version") or "").strip()[:48]
-        name = str(payload.get("name") or "iPhone").strip()[:60] or "iPhone"
+        name = normalize_device_name(str(payload.get("name") or ""), fallback="iPhone")[:60] or "iPhone"
         platform = str(payload.get("platform") or "iOS").strip()[:48] or "iOS"
         device_id = str(payload.get("device_id") or "").strip()[:80]
         has_subs = "subscribed_channels" in payload
@@ -2557,6 +2563,11 @@ class PosterService:
                     "AND channel_type IN ('apns', 'app_session') AND id!=?",
                     (owner, eff_did, dev_id),
                 )
+                if is_specific_device_name(name):
+                    conn.execute(
+                        "UPDATE user_sessions SET device_name=? WHERE device_id=? AND revoked_at=0 AND device_name!=?",
+                        (name, eff_did, name),
+                    )
             row = dict(conn.execute("SELECT * FROM devices WHERE id=?", (dev_id,)).fetchone())
         return self._sanitize_device(row)
 
@@ -2580,7 +2591,7 @@ class PosterService:
             is_online = is_active and last_seen > 0 and (now - last_seen) <= 600
         return {
             "id": row["id"],
-            "name": row["name"],
+            "name": normalize_device_name(str(row["name"] or ""), fallback=str(row["name"] or "")),
             "platform": row["platform"],
             "channel_type": ch_type,
             "apns_env": apns_env,
