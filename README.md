@@ -62,7 +62,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
 2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2)**：内置 7 种基础块（`metrics`、`bilingual`、`gallery`、`progress`、`timeline`、`markdown`、`html`）与 **19 种通用原生仪表盘可视化扩展块**（`section`、`row` Bento 混排、`hero_kpi`、`stat_grid`、`rings` 单/分段/同心三环、`gauge`、`bar_stack`、`chart` 多系列折线/面积/柱状/阶梯图、`donut`、`heatmap`、`table`、`status_strip`、`node_grid`、`rank_bars`、`steps`、`log_tail`、`countdown`、`callout`、`divider`）以及 3 种 `actions`，严格按发送顺序混排渲染。
-3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**零线程协程 SSE 实时事件流**（单进程支持千级并发长连接，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**零线程协程 SSE 实时事件流**（默认单实例上限 512 并发，2 vCPU 实测 1,000 并发长连接线程数零增长、100% 投递，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
 4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
@@ -78,7 +78,9 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 | [README §2 标准消息推送内容规范](#2-结构化数据块-blocks7-种基础块--19-种-blocks-v2-仪表盘块) | 顶层字段表、全量块速查、各端能力差异、归一化示例 |
 | [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、渲染说明、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
 | [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
+| [跨仓 26 块黄金契约样例](docs/golden-payloads-v1.json) | 覆盖 7 基础块 + 19 Blocks v2 块的标准服务端输出快照（`tools/export_golden_payloads.py --check` 校验，iOS 端同步反序列化断言） |
 | [契约导出脚本](tools/export_push_schema.py) | `python tools/export_push_schema.py` 重新导出、`--check` 在 CI 校验一致性 |
+| [SSE 并发压测脚本](tools/bench_sse.py) | 本机一键复现 500/1,000 并发 SSE 长连接内存、线程数与广播延迟（见 [架构与性能边界](docs/wiki/核心架构与数据模型.md#5-单实例部署边界并发实测与灾备恢复)） |
 
 ## 快速启动
 

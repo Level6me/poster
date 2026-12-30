@@ -2,7 +2,7 @@
 
 Poster 服务端提供三组 HTTP API：
 - **推送与开放接口（`/api/v1/*`、`/p/*`）**：使用推送密钥鉴权（`Authorization: Bearer <PUSH_KEY>`、`X-Poster-Key: <PUSH_KEY>` 或 URL 路径携带）。
-- **客户端应用接口（`/api/app/*`）**：供 Web PWA 与 iOS 原生 App 使用，支持 `X-Poster-Key`（信箱视图）或管理会话 Cookie / Bearer（管理视图）。
+- **客户端应用接口（`/api/app/*`）**：供 iOS / iPadOS 原生 App 与兼容客户端使用，支持 `X-Poster-Key`（信箱视图）或用户会话 Cookie / Bearer（管理视图）。
 - **基础探针与契约接口（`/health`、`/api/v1/schema`）**：免鉴权开放。
 
 ---
@@ -131,7 +131,7 @@ curl -X PATCH "https://poster.example.com/api/v1/cards/oil-beijing" \
 | `POST /api/app/channels/<id>/clear` | 按 `scope`（`all` 全部 / `inbox` 仅普通消息 / `live_cards` 仅实时卡，默认兼容 `include_live_cards`）清空指定频道及其下所有多级子分类在当前信箱内的对应内容并清理 FTS 与卡片历史，返回 `{ok, channel, scope, deleted, unread, channels}` |
 | `POST /api/app/devices` / `PUT / DELETE /api/app/devices/<id>` | 注册/修改/删除 Web Push 或 APNs 设备订阅 |
 | `POST /api/app/devices/unsubscribe` / `apns/unsubscribe` | 注销 Web Push 或 APNs 设备订阅 |
-| `POST /api/app/devices/live-activity` / `live-activity/unregister` | 绑定或注销 iOS 灵动岛 ActivityKit 推送令牌 |
+| `POST /api/app/devices/live-activity` / `live-activity/unregister` | （兼容保留，默认关闭）绑定或注销远程 Live Activity 令牌；仅在显式设置 `POSTER_APNS_LIVE_ACTIVITY_ENABLED=1` 时启用 |
 | `POST /api/app/devices/<id>/test` | 向指定设备发送诊断测试推送 |
 | `POST /api/app/keys` / `DELETE /api/app/keys/<id>` | 创建（可选 `channel_scope`）或删除推送密钥 |
 | `PUT /api/app/settings` | 更新系统级配置（`vapid_subject`，仅管理员） |

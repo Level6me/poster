@@ -161,6 +161,19 @@ class TestModularSplitContract(unittest.TestCase):
         self.assertLess(auth_lines, 1000)
         self.assertLess(schema_lines, 3000)
 
+    def test_golden_payloads_snapshot_in_sync(self) -> None:
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT_DIR / "tools" / "export_golden_payloads.py"), "--check"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Golden payloads drift: {proc.stdout}\n{proc.stderr}")
+        self.assertIn("GOLDEN_OK: 26 block types verified", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,537 @@
+{
+  "expected_block_types": [
+    "metrics",
+    "progress",
+    "bilingual",
+    "timeline",
+    "markdown",
+    "gallery",
+    "html",
+    "section",
+    "row",
+    "callout",
+    "divider",
+    "hero_kpi",
+    "stat_grid",
+    "rings",
+    "gauge",
+    "bar_stack",
+    "chart",
+    "donut",
+    "heatmap",
+    "table",
+    "status_strip",
+    "node_grid",
+    "rank_bars",
+    "steps",
+    "log_tail",
+    "countdown"
+  ],
+  "messages": [
+    {
+      "actions": [
+        {
+          "label": "文档",
+          "tone": "accent",
+          "type": "open_url",
+          "url": "https://poster.level6.me"
+        },
+        {
+          "label": "复制",
+          "tone": "neutral",
+          "type": "copy",
+          "value": "GOLDEN-OK"
+        }
+      ],
+      "auto_copy": false,
+      "auto_unpin_after": 0,
+      "blocks": [
+        {
+          "id": "b_metrics",
+          "items": [
+            {
+              "delta": "-1.2%",
+              "key": "cpu",
+              "label": "CPU",
+              "tone": "success",
+              "unit": "%",
+              "value": "24.5"
+            },
+            {
+              "delta": "+0.5%",
+              "key": "mem",
+              "label": "内存",
+              "tone": "accent",
+              "unit": "%",
+              "value": "61.0"
+            }
+          ],
+          "type": "metrics"
+        },
+        {
+          "id": "b_progress",
+          "label": "同步进度",
+          "percent": 72,
+          "status": "同步中",
+          "tone": "accent",
+          "type": "progress"
+        },
+        {
+          "id": "b_bilingual",
+          "lang": "en",
+          "original": "System operational",
+          "translation": "系统运行正常",
+          "type": "bilingual"
+        },
+        {
+          "id": "b_timeline",
+          "items": [
+            {
+              "text": "全部探针通过",
+              "time": "10:00",
+              "title": "启动检查",
+              "tone": "success"
+            },
+            {
+              "text": "APNs HTTP/2 200",
+              "time": "10:05",
+              "title": "推送完成",
+              "tone": "accent"
+            }
+          ],
+          "type": "timeline"
+        },
+        {
+          "id": "b_markdown",
+          "text": "支持 **加粗**、`等宽代码` 与列表。",
+          "type": "markdown"
+        },
+        {
+          "id": "b_gallery",
+          "images": [
+            "https://poster.level6.me/og.png"
+          ],
+          "items": [
+            {
+              "caption": "预览图",
+              "url": "https://poster.level6.me/og.png"
+            }
+          ],
+          "layout": "grid",
+          "type": "gallery"
+        },
+        {
+          "html": "<p><strong>安全 HTML 块</strong></p>",
+          "id": "b_html",
+          "mode": "inline",
+          "type": "html"
+        },
+        {
+          "badge": "LIVE",
+          "icon": "gauge.with.dots.needle.67percent",
+          "id": "b_section",
+          "subtitle": "Blocks v2",
+          "title": "核心仪表盘",
+          "tone": "accent",
+          "type": "section"
+        },
+        {
+          "id": "b_row",
+          "items": [
+            {
+              "label": "CPU",
+              "max": 100.0,
+              "min": 0.0,
+              "tone": "success",
+              "type": "gauge",
+              "unit": "%",
+              "value": 42.0
+            },
+            {
+              "label": "MEM",
+              "max": 100.0,
+              "min": 0.0,
+              "tone": "warning",
+              "type": "gauge",
+              "unit": "%",
+              "value": 68.0
+            }
+          ],
+          "type": "row"
+        },
+        {
+          "id": "b_callout",
+          "text": "所有核心服务均处于健康状态。",
+          "title": "状态正常",
+          "tone": "success",
+          "type": "callout"
+        },
+        {
+          "id": "b_divider",
+          "label": "指标明细",
+          "type": "divider"
+        },
+        {
+          "delta": "+0.04%",
+          "id": "b_hero_kpi",
+          "label": "今日送达",
+          "sparkline": [
+            99.7,
+            99.8,
+            99.9,
+            99.94
+          ],
+          "tone": "success",
+          "type": "hero_kpi",
+          "unit": "%",
+          "value": "99.94"
+        },
+        {
+          "columns": 4,
+          "id": "b_stat_grid",
+          "items": [
+            {
+              "label": "在线",
+              "sub": "0 线程",
+              "tone": "accent",
+              "unit": "连接",
+              "value": "1000"
+            },
+            {
+              "label": "P99",
+              "tone": "success",
+              "unit": "ms",
+              "value": "12"
+            },
+            {
+              "label": "失败",
+              "tone": "neutral",
+              "value": "0"
+            },
+            {
+              "label": "内存",
+              "tone": "warning",
+              "unit": "MB",
+              "value": "58"
+            }
+          ],
+          "type": "stat_grid"
+        },
+        {
+          "id": "b_rings",
+          "rings": [
+            {
+              "label": "CPU",
+              "max": 100.0,
+              "tone": "success",
+              "value": 42.0
+            },
+            {
+              "label": "内存",
+              "max": 100.0,
+              "tone": "accent",
+              "value": 82.0
+            }
+          ],
+          "style": "single",
+          "type": "rings"
+        },
+        {
+          "id": "b_gauge",
+          "label": "磁盘占用",
+          "max": 100.0,
+          "min": 0.0,
+          "tone": "accent",
+          "type": "gauge",
+          "unit": "%",
+          "value": 62.0
+        },
+        {
+          "id": "b_bar_stack",
+          "segments": [
+            {
+              "label": "数据库",
+              "tone": "accent",
+              "value": 35.0
+            },
+            {
+              "label": "媒体",
+              "tone": "success",
+              "value": 25.0
+            },
+            {
+              "label": "空闲",
+              "tone": "neutral",
+              "value": 40.0
+            }
+          ],
+          "title": "存储分布",
+          "type": "bar_stack"
+        },
+        {
+          "height": 110,
+          "id": "b_chart",
+          "kind": "area",
+          "series": [
+            {
+              "key": "s0",
+              "label": "",
+              "tone": "accent",
+              "values": [
+                12.0,
+                18.0,
+                15.0,
+                24.0
+              ]
+            },
+            {
+              "key": "s1",
+              "label": "",
+              "tone": "success",
+              "values": [
+                30.0,
+                42.0,
+                38.0,
+                51.0
+              ]
+            }
+          ],
+          "show_grid": true,
+          "type": "chart",
+          "unit": "条/分"
+        },
+        {
+          "id": "b_donut",
+          "items": [
+            {
+              "display": "85%",
+              "label": "HPKE 密文",
+              "tone": "success",
+              "value": 85.0
+            },
+            {
+              "display": "15%",
+              "label": "明文兼容",
+              "tone": "warning",
+              "value": 15.0
+            }
+          ],
+          "title": "通道占比",
+          "type": "donut"
+        },
+        {
+          "columns": 7,
+          "id": "b_heatmap",
+          "levels": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            2,
+            1,
+            1,
+            3,
+            4,
+            4,
+            2,
+            1,
+            0
+          ],
+          "title": "7日活跃热力",
+          "tone": "success",
+          "type": "heatmap"
+        },
+        {
+          "columns": [
+            {
+              "align": "leading",
+              "label": "节点"
+            },
+            {
+              "align": "center",
+              "label": "延迟"
+            },
+            {
+              "align": "trailing",
+              "label": "状态"
+            }
+          ],
+          "id": "b_table",
+          "rows": [
+            [
+              {
+                "dot": true,
+                "text": "poster-core",
+                "tone": "success"
+              },
+              {
+                "mono": true,
+                "text": "11ms"
+              },
+              {
+                "badge": true,
+                "text": "正常",
+                "tone": "success"
+              }
+            ]
+          ],
+          "type": "table"
+        },
+        {
+          "end_label": "现在",
+          "id": "b_status_strip",
+          "latency": "18ms",
+          "points": [
+            "ok",
+            "ok",
+            "ok",
+            "warn",
+            "ok",
+            "ok"
+          ],
+          "start_label": "6h 前",
+          "title": "APNs 中继健康",
+          "tone": "success",
+          "type": "status_strip",
+          "uptime": "99.98%"
+        },
+        {
+          "columns": 2,
+          "id": "b_node_grid",
+          "items": [
+            {
+              "name": "KR-Core",
+              "status": "ok",
+              "sub": "8095 Direct",
+              "value": "1.7.1"
+            },
+            {
+              "name": "KR-Push",
+              "status": "ok",
+              "sub": "8097 Relay",
+              "value": "1.7.1"
+            }
+          ],
+          "type": "node_grid"
+        },
+        {
+          "id": "b_rank_bars",
+          "items": [
+            {
+              "display": "120",
+              "label": "ops",
+              "tone": "accent",
+              "value": 120.0
+            },
+            {
+              "display": "45",
+              "label": "alerts",
+              "tone": "warning",
+              "value": 45.0
+            }
+          ],
+          "title": "频道消息排行",
+          "type": "rank_bars"
+        },
+        {
+          "direction": "horizontal",
+          "id": "b_steps",
+          "items": [
+            {
+              "detail": "108MB",
+              "label": "SQLite 热备",
+              "status": "done"
+            },
+            {
+              "detail": "3.6s",
+              "label": "镜像构建",
+              "status": "done"
+            },
+            {
+              "detail": "200 OK",
+              "label": "健康验收",
+              "status": "active"
+            }
+          ],
+          "type": "steps"
+        },
+        {
+          "id": "b_log_tail",
+          "lines": [
+            {
+              "level": "info",
+              "text": "Poster server listening on http://0.0.0.0:8095",
+              "ts": "13:41:09"
+            },
+            {
+              "level": "warn",
+              "text": "E2E auto mode active",
+              "ts": "13:41:10"
+            }
+          ],
+          "max_lines": 6,
+          "title": "最近日志",
+          "type": "log_tail"
+        },
+        {
+          "finished_text": "已到期",
+          "id": "b_countdown",
+          "label": "证书续期窗口",
+          "mode": "countdown",
+          "target_ts": 1806330295.0,
+          "tone": "accent",
+          "type": "countdown"
+        }
+      ],
+      "body": "",
+      "card_key": "",
+      "card_mode": "persistent",
+      "card_state": "live",
+      "channel": "ops",
+      "copy": "GOLDEN-OK",
+      "created_at": 1798600000.0,
+      "ends_at": 0.0,
+      "expires_at": 0.0,
+      "finished_at": 0.0,
+      "footer": "",
+      "hide_after": null,
+      "icon": "",
+      "id": 1,
+      "image": "https://poster.level6.me/og.png",
+      "images": [
+        "https://poster.level6.me/og.png"
+      ],
+      "is_read": false,
+      "kind": "message",
+      "level": "active",
+      "meta": {
+        "schema_version": 1,
+        "source": "golden-export"
+      },
+      "owner_key_id": 1,
+      "pinned": false,
+      "privacy": false,
+      "read_later": false,
+      "read_later_at": 0.0,
+      "revision": 1,
+      "stale_after": 0,
+      "starred": false,
+      "started_at": 0.0,
+      "state_label": "",
+      "subtitle": "poster.push.v1 + Blocks v2",
+      "summary": "Golden fixture covering all 7 core blocks and 19 dashboard blocks",
+      "surface": null,
+      "tags": [
+        "contract",
+        "v1"
+      ],
+      "thread": "golden-contract",
+      "title": "All 26 Blocks Golden Contract",
+      "tone": "accent",
+      "updated_at": 1798600000.0,
+      "url": "https://poster.level6.me"
+    }
+  ],
+  "schema": "poster.push.v1"
+}
