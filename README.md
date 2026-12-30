@@ -62,7 +62,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
 2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2)**：内置 7 种基础块（`metrics`、`bilingual`、`gallery`、`progress`、`timeline`、`markdown`、`html`）与 **19 种通用原生仪表盘可视化扩展块**（`section`、`row` Bento 混排、`hero_kpi`、`stat_grid`、`rings` 单/分段/同心三环、`gauge`、`bar_stack`、`chart` 多系列折线/面积/柱状/阶梯图、`donut`、`heatmap`、`table`、`status_strip`、`node_grid`、`rank_bars`、`steps`、`log_tail`、`countdown`、`callout`、`divider`）以及 3 种 `actions`，严格按发送顺序混排渲染。
-3. **原生 iOS 客户端 + 多通道实时触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + 灵动岛 Live Activity + 通知服务扩展 NSE 附件）、**SSE 实时事件流**（15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+3. **原生 iOS 客户端 + 端到端加密多通道触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**SSE 实时事件流**（15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
 4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
@@ -149,10 +149,10 @@ python3 -m poster
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `POSTER_DOMAIN` | 空 | **唯一推荐配置项**：服务端访问域名（如 `poster.example.com`）。填写后自动启用常见反代网段信任、并将 Web Push VAPID 设为 `https://<domain>`，搭配官方 iOS 客户端即可直接使用 Apple ID 零配置登录 |
-| `POSTER_APNS_RELAY_URL` | `https://poster-apns.012343210.xyz/v1/apns` | 默认使用官方 APNs 中继转发通知至官方 iOS App；配合客户端上报的设备 X25519 公钥自动启用 RFC 9180 HPKE 端到端加密，中继仅盲转发密文。设为 `off` 可关闭，配置本地 `.p8` 时自动直连 Apple |
-| `POSTER_APNS_E2E_MODE` | `auto` | APNs 端到端加密策略：`auto`（默认，设备上报公钥后自动 HPKE 加密，兼容旧版 App）、`strict`（强制加密，无公钥或失败严禁明文回退）、`off`（关闭） |
-| `POSTER_APNS_LIVE_ACTIVITY_ENABLED` | `0` | 默认关闭远程灵动岛/实时活动 APNs 推送（避免不可加密的系统载荷过境中继）；App 内实时状态卡片与桌面小组件始终完整保留 |
-| `POSTER_APNS_RELAY_ZERO_KNOWLEDGE` | `0` | 对未上报公钥的旧版客户端生效：设为 `1` 时按严格白名单脱敏并由客户端回源拉取正文 |
+| `POSTER_APNS_RELAY_URL` | 内置默认官方中继（无需手填） | 默认经官方 APNs 密文中继转发至官方 iOS App；配合客户端上报的设备 X25519 公钥自动启用 RFC 9180 HPKE 端到端加密，中继仅盲转发密文。设为 `off` 可关闭，配置自有中继 URL 或本地 `.p8` 时自动切换直连 Apple |
+| `POSTER_APNS_E2E_MODE` | `auto` | APNs 端到端加密策略：`auto`（默认，设备上报公钥后自动 HPKE 加密，平滑兼容旧版 App）、`strict`（强制加密，无公钥或失败严禁明文回退）、`off`（关闭） |
+| `POSTER_APNS_LIVE_ACTIVITY_ENABLED` | `0` | 默认关闭远程灵动岛/实时活动 APNs 推送（避免 iOS 系统限制下不可加密的载荷过境中继）；App 内实时状态卡片与桌面小组件始终完整保留 |
+| `POSTER_APNS_RELAY_ZERO_KNOWLEDGE` | `0` | 仅对未上报公钥的旧版客户端生效：设为 `1` 时按严格白名单脱敏并由客户端回源拉取正文 |
 | `POSTER_BACKUP_PASSPHRASE` | 空 | 可选：`deploy.sh` 执行 SQLite 热备与媒体归档时，若配置该口令则自动使用 AES-256-CBC + PBKDF2 加密备份文件（`.enc`）并删除明文副本 |
 | `POSTER_APPLE_CLIENT_IDS` | `me.level6.poster.ios` | Apple ID 登录允许校验的客户端 Bundle ID（逗号分隔）。官方 iOS App 零配置开箱即用；仅自编译修改 Bundle ID 时需追加 |
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
@@ -186,7 +186,25 @@ python3 -m poster
 
 1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`；确保服务器可访问 `https://appleid.apple.com` 拉取 Apple 公开公钥）。
 2. 在 Poster iOS 客户端输入该服务器地址，直接使用 **通过 Apple 登录（Sign in with Apple）** 即可零配置完成注册或登录，并自动获取专属 `pst_` 推送密钥与设备绑定（无需配置任何 Apple 开发者密钥、证书或回调域名）。
-3. 服务端默认通过官方 APNs 中继推送离线通知（新版 iOS App 自动交换设备公钥启用 **RFC 9180 HPKE 端到端加密**，中继与 Apple 均无法读取通知正文，内网部署亦可本地离线解密；App 内实时卡片与桌面小组件直连自建服务器）；也可配置本地 `.p8` 密钥直连 Apple 或通过 `/api/v1/stream`（SSE）接入自定义客户端。
+3. 服务端默认通过官方 APNs 密文中继推送离线通知（新版 iOS App 自动交换设备公钥启用 **RFC 9180 HPKE 端到端加密**，中继与 Apple 均无法读取通知正文，内网部署亦可本地离线解密；App 内实时卡片与桌面小组件直连自建服务器）；也可配置本地 `.p8` 密钥直连 Apple 或通过 `/api/v1/stream`（SSE）接入自定义客户端。
+
+### 推送通知架构与端到端加密说明（脱敏）
+
+Poster 在推送链路中采用「**服务端逐设备加密 → 中继盲转发 → 手机本地离线解密**」设计：
+
+- **标准加密套件**：采用 **RFC 9180 HPKE Base Mode**（`DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-256-GCM`），`AAD` 绑定协议版本与密钥标识 `kid` 防止篡改或降级。
+- **私钥永不出手机**：iOS 17+ 客户端首次绑定 APNs 时在本地生成独立 `X25519` 密钥对，私钥仅存入主 App 与通知扩展（NSE）共享钥匙串（`AfterFirstUnlockThisDeviceOnly`，不随云备份迁移），保留最近 2 代密钥以平滑换钥；仅将 32 字节公钥上报给用户自己的服务端。
+- **中继与 Apple 不可见的内容（全部进入密文）**：通知标题、副标题、正文、频道名、`thread-id` 分组、消息 ID、卡片键 `card_key`、验证码 `copy`、标签 `tag`、链接与媒体路径。外层仅包含通用占位文案（`Poster` / `收到一条新消息`）与密文封装字段（示例脱敏）：
+  ```json
+  {
+    "aps": { "alert": { "title": "Poster", "body": "收到一条新消息" }, "mutable-content": 1, "badge": 1 },
+    "poster": { "v": 2, "e2e": 1, "alg": "hpke-x25519-sha256-aes256gcm", "kid": "k_a1b2c3d4e5f6", "enc": "<base64url-32B>", "ct": "<base64url-ciphertext>" }
+  }
+  ```
+- **外层必然可见的传输元数据（透明披露）**：为完成 Apple 推送路由，中继与 APNs 必然可见目标设备的 APNs 路由令牌（中继不记录明文日志）、推送时间/频率、未读角标数值与密文大小区间（≤ 4096 字节）。
+- **纯内网部署亦可用**：手机端 NSE 在本地 `<1ms` 离线解密，即使自建服务端位于家庭 NAS / 局域网且无公网域名，外网也能秒显完整标题与正文（仅内网托管的图片附件受物理网络可达性限制）。
+- **为何取消灵动岛 / 远程 Live Activity**：iOS 系统机制不允许 NSE 拦截解密 `liveactivity` 推送。为实现中继 **100% 零业务明文过境**，服务端与客户端均已取消远程灵动岛/实时活动推送；**App 内实时状态卡片（Live Card）**与**桌面/锁屏小组件（Widget）**均直连用户自己的服务器，100% 完整保留。
+- **策略可控**：默认 `POSTER_APNS_E2E_MODE=auto` 自动加密并兼容旧版客户端；对隐私要求极高可设为 `strict`（严禁明文回退），或配置自有 `.p8` 直连 Apple，或设 `POSTER_APNS_RELAY_URL=off` 彻底关闭 APNs。
 
 ---
 
@@ -227,7 +245,7 @@ python3 -m poster
 | `type` | 必填 / 二选一 | 可选字段 | 字段与类型别名 | 上限 | 关键行为 |
 | --- | --- | --- | --- | --- | --- |
 | `metrics` | `items` 或 `data` | — | `type:"kv"`、`items→data`；每项 `key/label/value/unit/delta/tone` | 24 项；key 48、label 64、value 120、unit 24、delta 32 字 | 同 `key` 后写覆盖前写；配顶层 `history` 出趋势火花线；PATCH 可按 key 深度合并 |
-| `progress` | `percent`（也可直接传数字 `75`） | `label`、`status`、`tone` | `percent→value` | clamp 0–100；label 80、status 48 字 | **7 种里唯一进入 Widget / 灵动岛 / Live Activity**；`content-state` 只取 `percent/status/summary` |
+| `progress` | `percent`（也可直接传数字 `75`） | `label`、`status`、`tone` | `percent→value` | clamp 0–100；label 80、status 48 字 | 同步进入桌面小组件与 App 内实时卡片展示 |
 | `bilingual` | `translation`、`original` 至少一个非空 | `lang` | `translation→zh/target`、`original→en/source` | 各 100,000 字；`lang` 16 字 | 两段皆空则整块丢弃；iOS 可折叠原文并分别复制 |
 | `timeline` | `items` | — | `text→message/desc`；字符串项当 `text`；数字时间戳转 `HH:MM:SS`；每项 `time/title/text/tone` | 30 条；time 32、title 120、text 1,000 字 | 顶层 `timeline_append` 增量前插（超 30 截断）；PATCH 整块替换或删除 |
 | `markdown` | `text` | — | `text→markdown/content` | 200,000 字 | 标题、GFM 表格、`---`、任务清单、代码块、`![图注](url)`；可在正文任意位置插入多次 |
@@ -245,7 +263,7 @@ python3 -m poster
 | `GET /api/app/messages?lite=1` | 保留 `metrics`（前 3 项）、`progress` 及最多 2 个轻量 v2 预览块（`hero_kpi` / `rings` / `stat_grid` / `status_strip` / `gauge` / `bar_stack`，自动跳过 `display:"detail"`），其余标记 `truncated=true` |
 | iOS App 详情页 / 实时卡 | 原生 SwiftUI 渲染全部 **7 种基础块 + 19 种 Blocks v2 块** + 3 动作 + 原生图片灯箱；实时卡列表支持 Bento 混排与 `display:"list"\|"detail"\|"both"` 控制；HTML 统一禁用 JS 与严格 CSP |
 | 锁屏通知（Web Push / APNs NSE） | **不渲染任何块**，只有文本、图标、主图附件、`copy` category、thread/badge；载荷 ≤ 4096 B |
-| Widget / 灵动岛 | 仅 `progress` 的 `percent/status` + `summary`；取 `pinned && !privacy` 的前 20 张实时卡 |
+| 桌面小组件（Widget） | Surface v2 统一投影（4 模板 + 迷你折线/状态色带）；取 `pinned && !privacy` 的活跃实时卡，直连自建服务器刷新 |
 
 #### 2.3 七种块的最小示例（JSON Lines，每行一个合法块对象）
 
