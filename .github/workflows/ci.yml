@@ -33,7 +33,7 @@ jobs:
 
       - name: Run full unit test suite
         run: |
-          uv run --with cryptography --with "httpx[http2]" python -m unittest discover -s tests -p "test_*.py"
+          uv run --with cryptography --with "httpx[http2]" --with starlette --with uvicorn python -m unittest discover -s tests -p "test_*.py"
 
       - name: Validate APNs Relay Worker ESM syntax
         run: |

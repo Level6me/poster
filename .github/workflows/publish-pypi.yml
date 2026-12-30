@@ -54,7 +54,7 @@ jobs:
       - name: Run unit tests
         if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'
         run: |
-          uv run --with cryptography --with "httpx[http2]" python -m unittest discover -s tests -p "test_*.py"
+          uv run --with cryptography --with "httpx[http2]" --with starlette --with uvicorn python -m unittest discover -s tests -p "test_*.py"
 
       - name: Build sdist and wheel
         if: steps.ver.outputs.pypi_exists == 'false' || github.event_name == 'workflow_dispatch'

@@ -44,7 +44,11 @@ class PushSchemaContractTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_runtime_endpoint_returns_same_object(self) -> None:
-        server_src = (ROOT / "poster" / "server.py").read_text(encoding="utf-8")
+        server_src = (
+            (ROOT / "poster" / "server.py").read_text(encoding="utf-8")
+            + "\n"
+            + (ROOT / "poster" / "handler_routes.py").read_text(encoding="utf-8")
+        )
         self.assertIn("if path == \"/api/v1/schema\":", server_src)
         self.assertIn("self._respond_json(200, PUSH_SCHEMA_V1)", server_src)
         self.assertIn("from .schema import PUSH_SCHEMA_V1", server_src)

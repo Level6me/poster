@@ -62,7 +62,7 @@ class _Harness:
                 parsed = json.loads(data.decode("utf-8"))
             except (ValueError, UnicodeDecodeError):
                 parsed = {}
-            return resp.status, parsed, dict(resp.getheaders())
+            return resp.status, parsed, resp.headers
         finally:
             conn.close()
 
