@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from poster.apns import redact_apns_payload_for_relay
+from poster.apns import APNsConfig, redact_apns_payload_for_relay
 from poster.db import PosterDB
 from poster.schema import (
     APPLE_DATE_REFERENCE_OFFSET,
@@ -212,7 +212,11 @@ class TestLiveActivityDedupeAndStartToken(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.db = PosterDB(Path(self._tmp.name) / "poster.db")
-        self.svc = PosterService(self.db, start_background=False)
+        self.svc = PosterService(
+            self.db,
+            start_background=False,
+            apns_config=APNsConfig(live_activity_enabled=True),
+        )
 
     def tearDown(self) -> None:
         self.svc.shutdown()

@@ -149,8 +149,10 @@ python3 -m poster
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `POSTER_DOMAIN` | 空 | **唯一推荐配置项**：服务端访问域名（如 `poster.example.com`）。填写后自动启用常见反代网段信任、并将 Web Push VAPID 设为 `https://<domain>`，搭配官方 iOS 客户端即可直接使用 Apple ID 零配置登录 |
-| `POSTER_APNS_RELAY_URL` | `https://poster-apns.012343210.xyz/v1/apns` | 默认使用官方共享 APNs 中继转发通知至官方 iOS App（明文载荷经 HTTPS 转发，不落盘）；设为 `off` 可关闭，配置本地 `.p8` 时自动直连 Apple |
-| `POSTER_APNS_RELAY_ZERO_KNOWLEDGE` | `0` | 设为 `1` 时，在发往 APNs 中继前于本机按严格白名单脱敏（移除标题/正文/频道/标签/卡片键等敏感字段），由 iOS 客户端回源拉取正文（要求服务端对公网可访问） |
+| `POSTER_APNS_RELAY_URL` | `https://poster-apns.012343210.xyz/v1/apns` | 默认使用官方 APNs 中继转发通知至官方 iOS App；配合客户端上报的设备 X25519 公钥自动启用 RFC 9180 HPKE 端到端加密，中继仅盲转发密文。设为 `off` 可关闭，配置本地 `.p8` 时自动直连 Apple |
+| `POSTER_APNS_E2E_MODE` | `auto` | APNs 端到端加密策略：`auto`（默认，设备上报公钥后自动 HPKE 加密，兼容旧版 App）、`strict`（强制加密，无公钥或失败严禁明文回退）、`off`（关闭） |
+| `POSTER_APNS_LIVE_ACTIVITY_ENABLED` | `0` | 默认关闭远程灵动岛/实时活动 APNs 推送（避免不可加密的系统载荷过境中继）；App 内实时状态卡片与桌面小组件始终完整保留 |
+| `POSTER_APNS_RELAY_ZERO_KNOWLEDGE` | `0` | 对未上报公钥的旧版客户端生效：设为 `1` 时按严格白名单脱敏并由客户端回源拉取正文 |
 | `POSTER_BACKUP_PASSPHRASE` | 空 | 可选：`deploy.sh` 执行 SQLite 热备与媒体归档时，若配置该口令则自动使用 AES-256-CBC + PBKDF2 加密备份文件（`.enc`）并删除明文副本 |
 | `POSTER_APPLE_CLIENT_IDS` | `me.level6.poster.ios` | Apple ID 登录允许校验的客户端 Bundle ID（逗号分隔）。官方 iOS App 零配置开箱即用；仅自编译修改 Bundle ID 时需追加 |
 | `POSTER_HOST` | `0.0.0.0` | 监听地址 |
@@ -184,7 +186,7 @@ python3 -m poster
 
 1. 使用 HTTPS 域名部署 Poster 服务端（如 Nginx / Caddy / OpenResty 反向代理至 `8095` 端口，并正确配置 `POSTER_TRUSTED_PROXIES`；确保服务器可访问 `https://appleid.apple.com` 拉取 Apple 公开公钥）。
 2. 在 Poster iOS 客户端输入该服务器地址，直接使用 **通过 Apple 登录（Sign in with Apple）** 即可零配置完成注册或登录，并自动获取专属 `pst_` 推送密钥与设备绑定（无需配置任何 Apple 开发者密钥、证书或回调域名）。
-3. 服务端默认通过官方共享 APNs 中继推送离线通知与灵动岛实时更新（对敏感内容可单条标记 `privacy=true`、全局开启 `POSTER_APNS_RELAY_ZERO_KNOWLEDGE=1`，或配置本地 `.p8` 密钥直连 Apple）；也可直接使用任意 HTTP 客户端通过 `/api/v1/stream`（SSE）与 REST API 构建自定义客户端。
+3. 服务端默认通过官方 APNs 中继推送离线通知（新版 iOS App 自动交换设备公钥启用 **RFC 9180 HPKE 端到端加密**，中继与 Apple 均无法读取通知正文，内网部署亦可本地离线解密；App 内实时卡片与桌面小组件直连自建服务器）；也可配置本地 `.p8` 密钥直连 Apple 或通过 `/api/v1/stream`（SSE）接入自定义客户端。
 
 ---
 

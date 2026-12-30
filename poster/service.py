@@ -27,11 +27,18 @@ from .apns import (
     close_apns_clients,
     normalize_apns_env,
     normalize_apns_token,
+    redact_apns_payload_for_relay,
     send_apns_push,
 )
 from .auth import AuthManager
 from .db import PosterDB
 from .device_models import is_specific_device_name, normalize_device_name
+from .hpke_crypto import (
+    HPKE_ALG_ID,
+    encrypt_apns_alert_payload,
+    normalize_e2e_key_id,
+    normalize_e2e_public_key,
+)
 from .outbound import request_pinned, validate_outbound_port
 from .schema import (
     HHMM_RE as _HHMM_RE,
@@ -2592,11 +2599,19 @@ class PosterService:
         device_id = str(payload.get("device_id") or "").strip()[:80]
         has_subs = "subscribed_channels" in payload
         channels_str = ",".join(_to_str_list(payload.get("subscribed_channels")))
+        has_enc_key = "enc_pub_key" in payload
+        enc_pub_key = normalize_e2e_public_key(str(payload.get("enc_pub_key") or "")) if has_enc_key else ""
+        enc_key_id = normalize_e2e_key_id(str(payload.get("enc_key_id") or "")) if has_enc_key else ""
+        enc_alg = str(payload.get("enc_alg") or HPKE_ALG_ID).strip()[:48] if enc_pub_key else ""
+        if enc_pub_key and not enc_key_id:
+            enc_key_id = hashlib.sha256(enc_pub_key.encode("ascii")).hexdigest()[:12]
+        if enc_pub_key and enc_alg != HPKE_ALG_ID:
+            raise ValueError(f"不支持的设备加密算法：{enc_alg}")
         endpoint = f"apns://{apns_env}/{apns_token}"
         now = time.time()
         with self.db.tx(write=True) as conn:
             existing = conn.execute(
-                "SELECT id, owner_key_id, subscribed_channels, device_id FROM devices "
+                "SELECT id, owner_key_id, subscribed_channels, device_id, enc_pub_key, enc_key_id, enc_alg FROM devices "
                 "WHERE endpoint=? OR (channel_type='apns' AND apns_token=?)",
                 (endpoint, apns_token),
             ).fetchone()
@@ -2605,7 +2620,7 @@ class PosterService:
             if not existing and device_id:
                 # 同一台设备之前仅以 app_session 在线登记过时，原地升级为 apns 通道避免产生重复记录。
                 existing = conn.execute(
-                    "SELECT id, owner_key_id, subscribed_channels, device_id FROM devices "
+                    "SELECT id, owner_key_id, subscribed_channels, device_id, enc_pub_key, enc_key_id, enc_alg FROM devices "
                     "WHERE owner_key_id=? AND channel_type='app_session' AND device_id=?",
                     (owner, device_id),
                 ).fetchone()
@@ -2613,18 +2628,27 @@ class PosterService:
                 dev_id = existing["id"]
                 eff_subs = channels_str if has_subs else existing["subscribed_channels"]
                 eff_did = device_id or str(existing["device_id"] or "")
+                eff_pub = enc_pub_key if has_enc_key else str(existing["enc_pub_key"] or "")
+                eff_kid = enc_key_id if has_enc_key else str(existing["enc_key_id"] or "")
+                eff_alg = enc_alg if has_enc_key else str(existing["enc_alg"] or "")
                 conn.execute(
                     "UPDATE devices SET name=?, platform=?, endpoint=?, p256dh='', auth='', channel_type='apns', "
                     "apns_token=?, apns_env=?, bundle_id=?, app_version=?, device_id=?, subscribed_channels=?, "
-                    "active=1, last_seen_at=?, last_error='' WHERE id=?",
-                    (name, platform, endpoint, apns_token, apns_env, bundle_id, app_version, eff_did, eff_subs, now, dev_id),
+                    "enc_pub_key=?, enc_key_id=?, enc_alg=?, active=1, last_seen_at=?, last_error='' WHERE id=?",
+                    (
+                        name, platform, endpoint, apns_token, apns_env, bundle_id, app_version,
+                        eff_did, eff_subs, eff_pub, eff_kid, eff_alg, now, dev_id,
+                    ),
                 )
             else:
                 eff_subs = channels_str
                 inherited_muted = 0
+                eff_pub = enc_pub_key
+                eff_kid = enc_key_id
+                eff_alg = enc_alg
                 if device_id:
                     prev_same_dev = conn.execute(
-                        "SELECT subscribed_channels, muted FROM devices "
+                        "SELECT subscribed_channels, muted, enc_pub_key, enc_key_id, enc_alg FROM devices "
                         "WHERE owner_key_id=? AND channel_type='apns' AND device_id=? "
                         "ORDER BY last_seen_at DESC LIMIT 1",
                         (owner, device_id),
@@ -2633,15 +2657,21 @@ class PosterService:
                         if not has_subs:
                             eff_subs = str(prev_same_dev["subscribed_channels"] or "")
                         inherited_muted = int(prev_same_dev["muted"] or 0)
+                        if not has_enc_key and prev_same_dev["enc_pub_key"]:
+                            eff_pub = str(prev_same_dev["enc_pub_key"] or "")
+                            eff_kid = str(prev_same_dev["enc_key_id"] or "")
+                            eff_alg = str(prev_same_dev["enc_alg"] or "")
                 eff_did = device_id
                 dev_id = "apns_" + secrets.token_hex(6)
                 conn.execute(
                     "INSERT INTO devices(id, owner_key_id, name, platform, endpoint, p256dh, auth, channel_type, "
-                    "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, muted, active, "
-                    "created_at, last_seen_at) "
-                    "VALUES (?,?,?,?,?,'','','apns',?,?,?,?,?,?,?,1,?,?)",
-                    (dev_id, owner, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version,
-                     device_id, eff_subs, inherited_muted, now, now),
+                    "apns_token, apns_env, bundle_id, app_version, device_id, subscribed_channels, "
+                    "enc_pub_key, enc_key_id, enc_alg, muted, active, created_at, last_seen_at) "
+                    "VALUES (?,?,?,?,?,'','','apns',?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    (
+                        dev_id, owner, name, platform, endpoint, apns_token, apns_env, bundle_id, app_version,
+                        device_id, eff_subs, eff_pub, eff_kid, eff_alg, inherited_muted, now, now,
+                    ),
                 )
             if eff_did:
                 # 同一信箱同一物理设备（device_id）换发新 APNs 令牌或切换环境（sandbox <-> production）后，
@@ -2686,6 +2716,8 @@ class PosterService:
             "app_version": str(row.get("app_version") or ""),
             "device_id": str(row.get("device_id") or ""),
             "token_suffix": apns_token[-8:] if apns_token else "",
+            "e2e_enabled": bool(row.get("enc_pub_key")) if ch_type == "apns" else False,
+            "enc_key_id": str(row.get("enc_key_id") or "") if ch_type == "apns" else "",
             "endpoint_host": endpoint_host,
             "subscribed_channels": _to_str_list(row["subscribed_channels"]),
             "muted": bool(row["muted"]),
@@ -2888,7 +2920,9 @@ class PosterService:
     def _dispatch_live_activity_updates(
         self, msg: dict[str, Any], *, sync_delivery: bool, owner_key_id: int | None = None
     ) -> dict[str, Any]:
-        """Send Live Activity start/update/end pushes with state-hash deduplication & privacy enforcement."""
+        """Send Live Activity start/update/end pushes (disabled by default to eliminate plaintext relay exposure)."""
+        if not getattr(self._apns_config, "live_activity_enabled", False):
+            return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0, "skipped": 0, "disabled": True}
         card_key = str(msg.get("card_key") or "")
         if not card_key:
             return {"dispatched": 0, "sent": 0, "failed": 0, "gone": 0, "skipped": 0}
@@ -4681,9 +4715,46 @@ class PosterService:
         apns_expiration: int | None = None,
     ) -> dict[str, Any]:
         if str(dev.get("channel_type") or "webpush") == "apns":
+            eff_payload = apns_payload if apns_payload is not None else push_payload
+            e2e_mode = str(getattr(self._apns_config, "e2e_mode", "auto") or "auto").strip().lower()
+            if apns_push_type == "alert" and e2e_mode != "off" and isinstance(eff_payload, dict):
+                dev_pub = str(dev.get("enc_pub_key") or "").strip()
+                dev_kid = str(dev.get("enc_key_id") or "").strip()
+                if dev_pub and dev_kid:
+                    try:
+                        # 端到端加密模式下无需把 hydrate_token 放进 APNs 载荷，本地即可离线解密完整内容
+                        inner_for_e2e = dict(eff_payload)
+                        if isinstance(eff_payload.get("poster"), dict) and "hydrate_token" in eff_payload["poster"]:
+                            p_copy = dict(eff_payload["poster"])
+                            p_copy.pop("hydrate_token", None)
+                            inner_for_e2e["poster"] = p_copy
+                        eff_payload = encrypt_apns_alert_payload(
+                            inner_for_e2e,
+                            recipient_pub_b64u=dev_pub,
+                            key_id=dev_kid,
+                        )
+                    except Exception as exc:
+                        logger.warning("APNs HPKE encryption failed for device %s: %s", dev.get("id"), exc)
+                        if e2e_mode == "strict":
+                            return {
+                                "ok": False,
+                                "status": 0,
+                                "gone": False,
+                                "reason": "E2EEncryptionFailed",
+                                "error": f"端到端加密失败（strict 模式禁止明文回退）：{exc}",
+                            }
+                        eff_payload = redact_apns_payload_for_relay(eff_payload, push_type="alert")
+                elif e2e_mode == "strict":
+                    return {
+                        "ok": False,
+                        "status": 0,
+                        "gone": False,
+                        "reason": "E2EPublicKeyMissing",
+                        "error": "设备尚未上报端到端加密公钥（strict 模式禁止明文回退）",
+                    }
             return self._send_apns_push(
                 device_token=str(dev.get("apns_token") or ""),
-                payload=apns_payload if apns_payload is not None else push_payload,
+                payload=eff_payload,
                 config=self._apns_config,
                 apns_env=str(dev.get("apns_env") or self._apns_config.default_env),
                 bundle_id=str(dev.get("bundle_id") or ""),

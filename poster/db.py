@@ -439,6 +439,12 @@ class PosterDB:
                 conn.execute("ALTER TABLE devices ADD COLUMN app_version TEXT NOT NULL DEFAULT ''")
             if "device_id" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+            if "enc_pub_key" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN enc_pub_key TEXT NOT NULL DEFAULT ''")
+            if "enc_key_id" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN enc_key_id TEXT NOT NULL DEFAULT ''")
+            if "enc_alg" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN enc_alg TEXT NOT NULL DEFAULT ''")
             if dev_owner_added:
                 conn.execute("UPDATE devices SET owner_key_id=? WHERE owner_key_id=0", (self._legacy_owner_id(conn),))
             conn.execute(

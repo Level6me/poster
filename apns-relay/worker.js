@@ -259,7 +259,24 @@ const LIVE_ACTIVITY_ZK_CS_KEYS = [
 ];
 const LIVE_ACTIVITY_ZK_TIMER_KEYS = ["mode", "target", "start", "end", "paused"];
 const ALERT_ZK_POSTER_KEYS = ["v", "id", "kind", "level", "privacy", "delete", "sync_badge", "hydrate_token"];
+const ALERT_E2E_POSTER_KEYS = ["v", "e2e", "alg", "kid", "enc", "ct"];
 const BACKGROUND_ZK_POSTER_KEYS = ["v", "id", "kind", "delete", "sync_badge"];
+
+function isValidE2EAlertPayload(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const p = payload.poster;
+  if (!p || typeof p !== "object") return false;
+  return (
+    Number(p.e2e) === 1 &&
+    typeof p.kid === "string" &&
+    p.kid.length > 0 &&
+    p.kid.length <= 32 &&
+    typeof p.enc === "string" &&
+    p.enc.length >= 40 &&
+    typeof p.ct === "string" &&
+    p.ct.length >= 20
+  );
+}
 
 function redactPayloadZeroKnowledge(payload, pushType) {
   if (!payload || typeof payload !== "object") {
@@ -331,8 +348,9 @@ function redactPayloadZeroKnowledge(payload, pushType) {
 
   const out = { aps: nextAps };
   if (posterExt) {
+    const keys = Number(posterExt.e2e) === 1 ? ALERT_E2E_POSTER_KEYS : ALERT_ZK_POSTER_KEYS;
     const minimalPoster = {};
-    for (const k of ALERT_ZK_POSTER_KEYS) {
+    for (const k of keys) {
       if (posterExt[k] !== undefined) minimalPoster[k] = posterExt[k];
     }
     if (Object.keys(minimalPoster).length > 0) out.poster = minimalPoster;
@@ -1782,6 +1800,23 @@ async function handlePush(request, env, ctx) {
   const deviceHash = await shortSha256Hex(deviceToken, deviceSalt ? `dev:${deviceSalt}` : "");
   const pushType = ALLOWED_PUSH_TYPES.has(body.push_type) ? body.push_type : "alert";
 
+  const allowLiveActivity = ["1", "true", "yes", "on"].includes(
+    String(env.ALLOW_LIVE_ACTIVITY || "0").trim().toLowerCase()
+  );
+  if (pushType === "liveactivity" && !allowLiveActivity) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 403,
+        gone: false,
+        reason: "LiveActivityDisabled",
+        apns_id: "",
+        error: "中继已关闭远程 Live Activity 推送，请使用 App 内实时卡片与桌面小组件",
+      },
+      403
+    );
+  }
+
   const nowMs = Date.now();
   const maxPerIp = parsePositiveInt(env.MAX_PER_IP_PER_MIN, 240);
   const maxPerToken = parsePositiveInt(env.MAX_PER_TOKEN_PER_MIN, 60);
@@ -1873,6 +1908,23 @@ async function handlePush(request, env, ctx) {
     );
   }
 
+  const strictEncryptedOnly = ["1", "true", "yes", "on"].includes(
+    String(env.STRICT_ENCRYPTED_ONLY || "0").trim().toLowerCase()
+  );
+  if (strictEncryptedOnly && pushType === "alert" && !isValidE2EAlertPayload(payload)) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 400,
+        gone: false,
+        reason: "PlaintextAlertRejected",
+        apns_id: "",
+        error: "中继已启用纯密文模式 (STRICT_ENCRYPTED_ONLY=1)，拒绝明文 alert 载荷",
+      },
+      400
+    );
+  }
+
   const strictZk = ["1", "true", "yes", "on"].includes(
     String(env.STRICT_ZERO_KNOWLEDGE || "").trim().toLowerCase()
   );
@@ -1880,10 +1932,10 @@ async function handlePush(request, env, ctx) {
     payload = redactPayloadZeroKnowledge(payload, pushType);
   }
 
-  // 当免费用户触达当日第 20 条上限时，在通知正文末尾温和附注提示（不超 4KB 预算时才追加）；
-  // 零知识盲盒占位消息禁止篡改 aps.alert.body，避免破坏客户端 NSE 精确匹配回源。
+  // 零知识盲盒占位消息或 HPKE 密文消息禁止篡改 aps.alert.body，避免破坏客户端 NSE 解密/回源。
   const isZeroKnowledgePlaceholder =
     strictZk ||
+    isValidE2EAlertPayload(payload) ||
     Boolean(payload?.poster?.hydrate_token) ||
     (String(payload?.aps?.alert?.body || "").trim() === "收到一条新消息" &&
       Number(payload?.aps?.["mutable-content"] || 0) === 1);
@@ -2429,6 +2481,12 @@ export default {
       const requireAuth = ["1", "true", "yes", "on"].includes(
         String(env.REQUIRE_RELAY_AUTH || "").trim().toLowerCase()
       );
+      const strictEncryptedOnly = ["1", "true", "yes", "on"].includes(
+        String(env.STRICT_ENCRYPTED_ONLY || "0").trim().toLowerCase()
+      );
+      const allowLiveActivity = ["1", "true", "yes", "on"].includes(
+        String(env.ALLOW_LIVE_ACTIVITY || "0").trim().toLowerCase()
+      );
       const hasCustomSalt = Boolean(String(env.TELEMETRY_HASH_SALT || "").trim());
       return jsonResponse({
         ok: true,
@@ -2438,6 +2496,8 @@ export default {
         auth_required: Boolean(String(env.RELAY_AUTH_TOKEN || "").trim()) || requireAuth,
         auth_enforced: requireAuth,
         strict_zero_knowledge: strictZk,
+        strict_encrypted_only: strictEncryptedOnly,
+        allow_live_activity: allowLiveActivity,
         telemetry_custom_salt: hasCustomSalt,
         stats_enabled: Boolean(env.RELAY_STATS),
         poster_report_configured: isPosterReportConfigured(env),

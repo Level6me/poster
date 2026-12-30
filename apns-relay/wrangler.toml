@@ -4,6 +4,10 @@ compatibility_date = "2025-12-01"
 
 [vars]
 STRICT_ZERO_KNOWLEDGE = "0"
+# 设为 "1" 时仅接受 HPKE 端到端加密的 alert 推送，拒绝任何明文 alert（私有全密文中继推荐）
+STRICT_ENCRYPTED_ONLY = "0"
+# 默认关闭远程 Live Activity（灵动岛）推送以彻底消除明文过境中继
+ALLOW_LIVE_ACTIVITY = "0"
 # 私有自建中继强烈建议设为 "1" 并通过 `wrangler secret put RELAY_AUTH_TOKEN` 配置强随机令牌；
 # 设为 "1" 但未配置 RELAY_AUTH_TOKEN 时，中继将拒绝所有推送（503 RelayAuthNotConfigured）防止误裸奔。
 REQUIRE_RELAY_AUTH = "0"

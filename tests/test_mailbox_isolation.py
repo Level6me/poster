@@ -465,6 +465,7 @@ class TestServerHardening(unittest.TestCase):
         self.assertEqual(self.wp_calls[0]["endpoint"], ep_b)
 
     def test_live_activity_tokens_are_isolated_by_owner(self) -> None:
+        from dataclasses import replace
         _, id_a = self._register_key("A")
         _, id_b = self._register_key("B")
         tok_a, tok_b = "a" * 64, "b" * 64
@@ -475,10 +476,15 @@ class TestServerHardening(unittest.TestCase):
             {"apns_token": tok_b, "card_key": "shared"}, owner_key_id=id_b
         )
         self.apns_calls.clear()
-        self.svc.push(
-            {"card_key": "shared", "kind": "live_card", "title": "A 的实时卡"},
-            sync_delivery=True, owner_key_id=id_a,
-        )
+        orig_cfg = self.svc._apns_config
+        self.svc._apns_config = replace(orig_cfg, live_activity_enabled=True)
+        try:
+            self.svc.push(
+                {"card_key": "shared", "kind": "live_card", "title": "A 的实时卡"},
+                sync_delivery=True, owner_key_id=id_a,
+            )
+        finally:
+            self.svc._apns_config = orig_cfg
         self.assertEqual(len(self.apns_calls), 1)
         self.assertEqual(self.apns_calls[0]["device_token"], tok_a)
         # 注销也不能跨信箱

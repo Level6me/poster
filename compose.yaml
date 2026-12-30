@@ -39,11 +39,12 @@ services:
       POSTER_MEDIA_TTL_SECONDS: "${POSTER_MEDIA_TTL_SECONDS:-0}"
       POSTER_MEDIA_BURN_AFTER_READ_SECONDS: "${POSTER_MEDIA_BURN_AFTER_READ_SECONDS:-0}"
       POSTER_MEDIA_MAX_MB: "${POSTER_MEDIA_MAX_MB:-1024}"
-      # APNs：默认使用官方共享中继（开箱可用，明文经 HTTPS 转发不落盘）；
-      # 对敏感通知可开启 POSTER_APNS_RELAY_ZERO_KNOWLEDGE=1（本机严格白名单脱敏后由客户端回源），
-      # 或设为 off 关闭，或填写本地 .p8 凭据直连 Apple。
+      # APNs：默认走官方中继；新版 App 自动启用 RFC 9180 HPKE 端到端加密（中继仅盲转发密文），
+      # 设为 strict 可强制拒绝未上报公钥的明文回退；远程灵动岛默认关闭（App 内实时卡与小组件不受影响）。
       POSTER_APNS_RELAY_URL: "${POSTER_APNS_RELAY_URL:-}"
       POSTER_APNS_RELAY_TOKEN: "${POSTER_APNS_RELAY_TOKEN:-}"
+      POSTER_APNS_E2E_MODE: "${POSTER_APNS_E2E_MODE:-auto}"
+      POSTER_APNS_LIVE_ACTIVITY_ENABLED: "${POSTER_APNS_LIVE_ACTIVITY_ENABLED:-0}"
       POSTER_APNS_RELAY_ZERO_KNOWLEDGE: "${POSTER_APNS_RELAY_ZERO_KNOWLEDGE:-0}"
       POSTER_APNS_KEY_PATH: "${POSTER_APNS_KEY_PATH:-/data/apns_auth_key.p8}"
       POSTER_APNS_KEY_ID: "${POSTER_APNS_KEY_ID:-}"

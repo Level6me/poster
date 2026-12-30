@@ -65,6 +65,8 @@ class APNsConfig:
     relay_url: str = ""
     relay_token: str = ""
     relay_zero_knowledge: bool = False
+    e2e_mode: str = "auto"  # auto | strict | off
+    live_activity_enabled: bool = False
 
     @property
     def is_direct_configured(self) -> bool:
@@ -120,6 +122,14 @@ class APNsConfig:
                 relay_url = cleaned_relay
         relay_token = os.getenv("POSTER_APNS_RELAY_TOKEN", "").strip()
         relay_zk = os.getenv("POSTER_APNS_RELAY_ZERO_KNOWLEDGE", "").strip().lower() in {"1", "true", "yes", "on"}
+        raw_e2e = os.getenv("POSTER_APNS_E2E_MODE", "auto").strip().lower()
+        e2e_mode = raw_e2e if raw_e2e in {"auto", "strict", "off"} else "auto"
+        live_activity_enabled = os.getenv("POSTER_APNS_LIVE_ACTIVITY_ENABLED", "0").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         return cls(
             key_id=key_id,
             team_id=team_id,
@@ -130,6 +140,8 @@ class APNsConfig:
             relay_url=relay_url,
             relay_token=relay_token,
             relay_zero_knowledge=relay_zk,
+            e2e_mode=e2e_mode,
+            live_activity_enabled=live_activity_enabled,
         )
 
 
@@ -399,6 +411,24 @@ def redact_apns_payload_for_relay(payload: dict[str, Any], *, push_type: str = "
     if push_type != "alert":
         # Default-deny for any unknown/future push types
         return {"aps": {}}
+
+    # Already HPKE end-to-end encrypted payloads carry no plaintext and must stay intact
+    if poster_ext is not None and int(poster_ext.get("e2e") or 0) == 1:
+        next_aps_e2e: dict[str, Any] = {
+            "alert": {"title": "Poster", "body": "收到一条新消息"},
+            "mutable-content": 1,
+        }
+        for key in _ALERT_ZK_APS_KEYS:
+            if key in aps:
+                next_aps_e2e[key] = aps[key]
+        return {
+            "aps": next_aps_e2e,
+            "poster": {
+                k: poster_ext[k]
+                for k in ("v", "e2e", "alg", "kid", "enc", "ct")
+                if k in poster_ext
+            },
+        }
 
     next_aps: dict[str, Any] = {
         "alert": {"title": "Poster", "body": "收到一条新消息"},

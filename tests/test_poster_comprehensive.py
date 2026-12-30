@@ -2248,8 +2248,10 @@ class TestAPNsAndMobileAuth(unittest.TestCase):
         self.assertEqual(reg["card_key"], "build-42")
         self.assertEqual(reg["apns_env"], "sandbox")
 
-        # 1. 普通实时卡更新（notify=false）也必须静默刷新灵动岛
+        # 1. 开启 live_activity_enabled 时，普通实时卡更新（notify=false）静默刷新灵动岛
+        from dataclasses import replace
         self.apns_calls.clear()
+        self.svc._apns_config = replace(self.svc._apns_config, live_activity_enabled=True)
         pushed = self.svc.push(
             {
                 "card_key": "build-42",
