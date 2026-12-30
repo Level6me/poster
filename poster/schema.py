@@ -3851,29 +3851,65 @@ def surface_state_hash(content_state: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+_LIVE_ACTIVITY_ZK_APS_KEYS = frozenset({
+    "event",
+    "timestamp",
+    "stale-date",
+    "dismissal-date",
+    "relevance-score",
+    "attributes-type",
+})
+_LIVE_ACTIVITY_ZK_CS_KEYS = frozenset({
+    "v",
+    "template",
+    "state",
+    "tone",
+    "icon",
+    "percent",
+    "updatedAt",
+})
+_LIVE_ACTIVITY_ZK_TIMER_KEYS = frozenset({
+    "mode",
+    "target",
+    "start",
+    "end",
+    "paused",
+})
+
+
 def redact_live_activity_payload_for_relay(payload: dict[str, Any]) -> dict[str, Any]:
-    """Strip plaintext fields from Live Activity content-state when zero-knowledge APNs relay is enabled."""
+    """Strictly whitelist non-plaintext Live Activity fields for zero-knowledge APNs relay."""
     if not isinstance(payload, dict):
         return payload
     aps = payload.get("aps")
     if not isinstance(aps, dict):
-        return payload
+        return {"aps": {}}
+    next_aps: dict[str, Any] = {
+        k: aps[k] for k in _LIVE_ACTIVITY_ZK_APS_KEYS if k in aps
+    }
     cs = aps.get("content-state")
-    if not isinstance(cs, dict):
-        return payload
-    redacted_cs: dict[str, Any] = {}
-    for k, v in cs.items():
-        if k in {"primary", "metrics", "compact"}:
-            continue
-        if k in {"status", "summary"}:
-            redacted_cs[k] = ""
-        else:
-            redacted_cs[k] = v
-    next_aps = dict(aps)
-    next_aps["content-state"] = redacted_cs
-    if "attributes" in next_aps and isinstance(next_aps["attributes"], dict):
+    if isinstance(cs, dict):
+        redacted_cs: dict[str, Any] = {}
+        for k in _LIVE_ACTIVITY_ZK_CS_KEYS:
+            if k in cs:
+                redacted_cs[k] = cs[k]
+        if "status" in cs:
+            redacted_cs["status"] = ""
+        if "summary" in cs:
+            redacted_cs["summary"] = ""
+        timer_val = cs.get("timer")
+        if isinstance(timer_val, dict):
+            clean_timer = {
+                tk: timer_val[tk]
+                for tk in _LIVE_ACTIVITY_ZK_TIMER_KEYS
+                if tk in timer_val
+            }
+            if clean_timer:
+                redacted_cs["timer"] = clean_timer
+        next_aps["content-state"] = redacted_cs
+    if "attributes" in aps and isinstance(aps["attributes"], dict):
         next_aps["attributes"] = {
-            "cardKey": next_aps["attributes"].get("cardKey", ""),
+            "cardKey": "",
             "title": "Poster",
             "channel": "",
         }

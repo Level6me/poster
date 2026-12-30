@@ -49,13 +49,28 @@ def env_default_push_key() -> str:
 
 
 class PosterDB:
-    def __init__(self, db_path: str | Path | None = None, *, pool_size: int = 16):
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        pool_size: int = 16,
+        max_connections: int | None = None,
+        acquire_timeout: float = 15.0,
+    ):
         self.path = Path(db_path) if db_path is not None else default_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=max(2, pool_size))
+        eff_pool_size = max(2, int(pool_size))
+        self.max_connections = max(
+            eff_pool_size,
+            int(max_connections) if max_connections is not None else max(eff_pool_size * 2, 32),
+        )
+        self._acquire_timeout = max(0.05, float(acquire_timeout))
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=eff_pool_size)
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._all_conns: set[sqlite3.Connection] = set()
+        self._checked_out_conns: set[sqlite3.Connection] = set()
         self._write_lock = threading.RLock()
         self._closed = False
         self._init_schema()
@@ -80,8 +95,12 @@ class PosterDB:
         return conn
 
     def _close_conn(self, conn: sqlite3.Connection) -> None:
+        release_slot = False
         with self._conns_lock:
             self._all_conns.discard(conn)
+            if conn in self._checked_out_conns:
+                self._checked_out_conns.discard(conn)
+                release_slot = True
         try:
             if conn.in_transaction:
                 conn.rollback()
@@ -91,14 +110,29 @@ class PosterDB:
             conn.close()
         except sqlite3.Error:
             pass
+        if release_slot:
+            self._conn_sem.release()
 
     def _acquire_conn(self) -> sqlite3.Connection:
         if self._closed:
             raise RuntimeError("PosterDB is closed")
+        if not self._conn_sem.acquire(timeout=self._acquire_timeout):
+            raise TimeoutError(
+                f"SQLite connection pool exhausted (max_connections={self.max_connections})"
+            )
         try:
-            return self._pool.get_nowait()
-        except queue.Empty:
-            return self._new_connection()
+            if self._closed:
+                raise RuntimeError("PosterDB is closed")
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                conn = self._new_connection()
+            with self._conns_lock:
+                self._checked_out_conns.add(conn)
+            return conn
+        except Exception:
+            self._conn_sem.release()
+            raise
 
     def _begin_with_retry(self, sql: str) -> sqlite3.Connection:
         conn = self._acquire_conn()
@@ -107,20 +141,32 @@ class PosterDB:
             return conn
         except sqlite3.Error:
             self._close_conn(conn)
-            conn = self._new_connection()
-            conn.execute(sql)
-            return conn
+            conn = self._acquire_conn()
+            try:
+                conn.execute(sql)
+                return conn
+            except Exception:
+                self._close_conn(conn)
+                raise
 
     def _release_conn(self, conn: sqlite3.Connection) -> None:
         if self._closed:
             self._close_conn(conn)
             return
+        release_slot = False
+        with self._conns_lock:
+            if conn in self._checked_out_conns:
+                self._checked_out_conns.discard(conn)
+                release_slot = True
         try:
             if conn.in_transaction:
                 conn.rollback()
             self._pool.put_nowait(conn)
         except (queue.Full, sqlite3.Error):
             self._close_conn(conn)
+        finally:
+            if release_slot:
+                self._conn_sem.release()
 
     def connect(self) -> sqlite3.Connection:
         """Return a standalone SQLite connection (caller owns lifecycle if used directly)."""

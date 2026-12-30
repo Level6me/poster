@@ -339,6 +339,15 @@ backup_data() {
   local db_file="$dir/data/poster.db"
   local backup_dir="$dir/data/backups"
   mkdir -p "$backup_dir"
+  chmod 700 "$backup_dir" 2>/dev/null || true
+  local backup_pass="${POSTER_BACKUP_PASSPHRASE:-}"
+  if [[ -z "$backup_pass" && -f "$dir/.env" ]]; then
+    backup_pass="$(grep -E '^POSTER_BACKUP_PASSPHRASE=' "$dir/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    backup_pass="${backup_pass#\"}"
+    backup_pass="${backup_pass%\"}"
+    backup_pass="${backup_pass#\'}"
+    backup_pass="${backup_pass%\'}"
+  fi
   local ts
   ts="$(date +%Y%m%d-%H%M%S)"
   if [[ -f "$db_file" ]]; then
@@ -352,17 +361,37 @@ backup_data() {
     else
       cp -a "$db_file" "$out_db"
     fi
-    ok "数据库已备份：$out_db"
+    chmod 600 "$out_db" 2>/dev/null || true
+    if [[ -n "$backup_pass" ]] && command -v openssl >/dev/null 2>&1; then
+      local enc_db="${out_db}.enc"
+      POSTER_BACKUP_PASSPHRASE="$backup_pass" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+        -in "$out_db" -out "$enc_db" -pass env:POSTER_BACKUP_PASSPHRASE
+      chmod 600 "$enc_db" 2>/dev/null || true
+      rm -f "$out_db"
+      ok "数据库已加密备份：$enc_db"
+    else
+      ok "数据库已备份：$out_db（权限 600；配置 POSTER_BACKUP_PASSPHRASE 可开启 AES-256 加密）"
+    fi
     while IFS= read -r old_backup; do
       [[ -n "$old_backup" ]] && rm -f "$old_backup"
-    done < <(ls -1t "$backup_dir"/poster-*.db 2>/dev/null | tail -n +6 || true)
+    done < <(ls -1t "$backup_dir"/poster-*.db "$backup_dir"/poster-*.db.enc 2>/dev/null | tail -n +6 || true)
   else
     info "未发现 $db_file，跳过数据库备份。"
   fi
   if [[ "${FULL_BACKUP:-false}" == "true" && -d "$dir/data/media" ]]; then
     local out_media="$backup_dir/media-${ts}.tar.gz"
     tar -czf "$out_media" -C "$dir/data" media
-    ok "媒体目录已归档：$out_media"
+    chmod 600 "$out_media" 2>/dev/null || true
+    if [[ -n "$backup_pass" ]] && command -v openssl >/dev/null 2>&1; then
+      local enc_media="${out_media}.enc"
+      POSTER_BACKUP_PASSPHRASE="$backup_pass" openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt \
+        -in "$out_media" -out "$enc_media" -pass env:POSTER_BACKUP_PASSPHRASE
+      chmod 600 "$enc_media" 2>/dev/null || true
+      rm -f "$out_media"
+      ok "媒体目录已加密归档：$enc_media"
+    else
+      ok "媒体目录已归档：$out_media（权限 600）"
+    fi
   fi
 }
 

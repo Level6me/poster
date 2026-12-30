@@ -580,6 +580,69 @@ def _encode_sse_frame(event: str, payload: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {wire}\n\n".encode("utf-8")
 
 
+class _BoundedThreadPool:
+    """Bounded wrapper around ThreadPoolExecutor that caps total in-flight + queued tasks."""
+
+    def __init__(self, *, max_workers: int, max_pending: int, thread_name_prefix: str):
+        self.max_workers = max(1, int(max_workers))
+        self.max_pending = max(self.max_workers, int(max_pending))
+        self._executor = ThreadPoolExecutor(
+            max_workers=self.max_workers,
+            thread_name_prefix=thread_name_prefix,
+        )
+        self._sem = threading.BoundedSemaphore(self.max_pending)
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._dropped = 0
+        self._prefix = thread_name_prefix
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        if not self._sem.acquire(blocking=False):
+            with self._lock:
+                self._dropped += 1
+                dropped_cnt = self._dropped
+            logger.warning(
+                "Thread pool %s overloaded (limit=%d, dropped=%d); rejecting background task",
+                self._prefix,
+                self.max_pending,
+                dropped_cnt,
+            )
+            fut: Future = Future()
+            fut.set_exception(RuntimeError(f"Thread pool {self._prefix} overloaded"))
+            return fut
+
+        with self._lock:
+            self._in_flight += 1
+
+        def _wrapped():
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+                self._sem.release()
+
+        try:
+            return self._executor.submit(_wrapped)
+        except Exception:
+            with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)
+            self._sem.release()
+            raise
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "max_workers": self.max_workers,
+                "max_pending": self.max_pending,
+                "in_flight": self._in_flight,
+                "dropped": self._dropped,
+            }
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
 class PosterService:
     def __init__(
         self,
@@ -603,6 +666,14 @@ class PosterService:
             hub=self.hub,
             on_keys_changed=self._invalidate_keys_cache,
         )
+        # 独立派生回源令牌签名密钥，与用户会话 Cookie / JWT 密钥密码学隔离
+        self._hydrate_secret = hmac.new(
+            self.auth.session_secret,
+            b"poster-hydrate-signing-key-v2",
+            hashlib.sha256,
+        ).digest()
+        self._hydrate_lock = threading.Lock()
+        self._consumed_hydrate_tokens: dict[str, int] = {}
         self._badge_sync_lock = threading.Lock()
         self._badge_sync_pending: dict[int, tuple[int, str]] = {}
         self._badge_sync_timers: dict[int, threading.Timer] = {}
@@ -610,8 +681,8 @@ class PosterService:
         self._send_web_push = web_push_sender or send_web_push
         self._send_apns_push = apns_sender or send_apns_push
         self._apns_config = apns_config if apns_config is not None else APNsConfig.from_env()
-        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="poster-push")
-        self._http_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="poster-http")
+        self._pool = _BoundedThreadPool(max_workers=4, max_pending=128, thread_name_prefix="poster-push")
+        self._http_pool = _BoundedThreadPool(max_workers=8, max_pending=256, thread_name_prefix="poster-http")
         self._settings_lock = threading.Lock()
         self._settings_cache: dict[str, str] = {}
         self._channels_cache_lock = threading.Lock()
@@ -1069,46 +1140,63 @@ class PosterService:
         self._invalidate_keys_cache()
         return row
 
-    def issue_hydrate_token(self, message_id: int, owner_key_id: int, *, ttl_seconds: int = 180) -> str:
-        """签发单消息短期零知识回源令牌（供 iOS NSE 在 passkey_only + 零知识模式下还原单条非私密通知正文）。"""
+    def issue_hydrate_token(self, message_id: int, owner_key_id: int, *, ttl_seconds: int = 90) -> str:
+        """签发单消息短期零知识回源令牌（使用独立派生密钥，默认 90s、上限 300s，支持单次核销）。"""
         mid = int(message_id)
         owner = int(owner_key_id)
         if mid <= 0 or owner <= 0:
             return ""
-        exp = int(time.time()) + max(30, min(600, int(ttl_seconds)))
-        body = f"{exp:x}.{mid:x}.{owner:x}"
+        exp = int(time.time()) + max(30, min(300, int(ttl_seconds)))
+        nonce = secrets.token_hex(4)
+        body = f"{exp:x}.{mid:x}.{owner:x}.{nonce}"
         sig = hmac.new(
-            self.auth.session_secret,
-            f"poster-hydrate-v1:{body}".encode("ascii"),
+            self._hydrate_secret,
+            f"poster-hydrate-v2:{body}".encode("ascii"),
             hashlib.sha256,
         ).hexdigest()[:24]
         return f"pht_{body}.{sig}"
 
-    def verify_hydrate_token(self, token: str, expected_message_id: int) -> int | None:
-        """核验单消息短期零知识回源令牌，成功返回 owner_key_id，失败返回 None。"""
+    def verify_hydrate_token(self, token: str, expected_message_id: int, *, consume: bool = False) -> int | None:
+        """核验单消息短期零知识回源令牌，成功返回 owner_key_id，失败返回 None。consume=True 时单次核销防重放。"""
         raw = str(token or "").strip()
         if not raw.startswith("pht_"):
             return None
         parts = raw[4:].split(".")
-        if len(parts) != 4:
+        if len(parts) != 5:
             return None
-        exp_hex, mid_hex, owner_hex, provided_sig = parts
+        exp_hex, mid_hex, owner_hex, nonce_hex, provided_sig = parts
+        if not nonce_hex or len(nonce_hex) > 16:
+            return None
         try:
             exp = int(exp_hex, 16)
             mid = int(mid_hex, 16)
             owner = int(owner_hex, 16)
         except ValueError:
             return None
-        if mid <= 0 or owner <= 0 or mid != int(expected_message_id) or exp < int(time.time()):
+        now_i = int(time.time())
+        if mid <= 0 or owner <= 0 or mid != int(expected_message_id) or exp < now_i:
             return None
-        body = f"{exp_hex}.{mid_hex}.{owner_hex}"
+        body = f"{exp_hex}.{mid_hex}.{owner_hex}.{nonce_hex}"
         expected_sig = hmac.new(
-            self.auth.session_secret,
-            f"poster-hydrate-v1:{body}".encode("ascii"),
+            self._hydrate_secret,
+            f"poster-hydrate-v2:{body}".encode("ascii"),
             hashlib.sha256,
         ).hexdigest()[:24]
         if not hmac.compare_digest(provided_sig, expected_sig):
             return None
+        if consume:
+            with self._hydrate_lock:
+                if len(self._consumed_hydrate_tokens) >= 4096:
+                    self._consumed_hydrate_tokens = {
+                        k: v for k, v in self._consumed_hydrate_tokens.items() if v >= now_i
+                    }
+                    if len(self._consumed_hydrate_tokens) >= 4096:
+                        # Drop oldest entries if still saturated under burst
+                        for k in list(self._consumed_hydrate_tokens.keys())[:1024]:
+                            self._consumed_hydrate_tokens.pop(k, None)
+                if raw in self._consumed_hydrate_tokens:
+                    return None
+                self._consumed_hydrate_tokens[raw] = exp
         return owner
 
     def delete_push_key(self, key_id: int, *, user_id: int | None = None) -> bool:
@@ -4689,8 +4777,15 @@ class PosterService:
             )
             msg_id_val = int(msg.get("id") or 0)
             eff_owner = int(owner_key_id) if owner_key_id is not None else int(msg.get("owner_key_id") or 0)
+            # 仅在「直连 Apple APNs」或「开启中继零知识盲盒模式」时签发短期回源令牌；
+            # 默认共享中继明文模式下不再把 bearer 回源令牌随通知一并交给中继。
+            should_attach_hydrate = (
+                self._apns_config.delivery_mode == "direct"
+                or self._apns_config.relay_zero_knowledge
+            )
             if (
-                apns_push_type == "alert"
+                should_attach_hydrate
+                and apns_push_type == "alert"
                 and msg_id_val > 0
                 and eff_owner > 0
                 and not bool(msg.get("privacy"))

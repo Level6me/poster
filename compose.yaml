@@ -39,7 +39,9 @@ services:
       POSTER_MEDIA_TTL_SECONDS: "${POSTER_MEDIA_TTL_SECONDS:-0}"
       POSTER_MEDIA_BURN_AFTER_READ_SECONDS: "${POSTER_MEDIA_BURN_AFTER_READ_SECONDS:-0}"
       POSTER_MEDIA_MAX_MB: "${POSTER_MEDIA_MAX_MB:-1024}"
-      # APNs：默认内置官方零知识中继（开箱可用，无需填写）；设为 off 可关闭，或填本地 .p8 凭据直连 Apple。
+      # APNs：默认使用官方共享中继（开箱可用，明文经 HTTPS 转发不落盘）；
+      # 对敏感通知可开启 POSTER_APNS_RELAY_ZERO_KNOWLEDGE=1（本机严格白名单脱敏后由客户端回源），
+      # 或设为 off 关闭，或填写本地 .p8 凭据直连 Apple。
       POSTER_APNS_RELAY_URL: "${POSTER_APNS_RELAY_URL:-}"
       POSTER_APNS_RELAY_TOKEN: "${POSTER_APNS_RELAY_TOKEN:-}"
       POSTER_APNS_RELAY_ZERO_KNOWLEDGE: "${POSTER_APNS_RELAY_ZERO_KNOWLEDGE:-0}"

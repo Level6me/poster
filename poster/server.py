@@ -2217,7 +2217,7 @@ class PosterHandler(BaseHTTPRequestHandler):
             hydrate_tok = self.headers.get("X-Poster-Hydrate-Token", "").strip()
             if m_msg_hydrate and hydrate_tok:
                 target_mid = int(m_msg_hydrate.group(1))
-                tok_owner = self.svc.verify_hydrate_token(hydrate_tok, target_mid)
+                tok_owner = self.svc.verify_hydrate_token(hydrate_tok, target_mid, consume=True)
                 if tok_owner is None:
                     self._respond_json(401, {"error": "invalid_hydrate_token", "message": "回源令牌无效或已过期"})
                     return

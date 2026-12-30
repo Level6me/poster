@@ -240,44 +240,88 @@ function sanitizeCollapseId(raw) {
     .slice(0, 64);
 }
 
+const LIVE_ACTIVITY_ZK_APS_KEYS = [
+  "event",
+  "timestamp",
+  "stale-date",
+  "dismissal-date",
+  "relevance-score",
+  "attributes-type",
+];
+const LIVE_ACTIVITY_ZK_CS_KEYS = [
+  "v",
+  "template",
+  "state",
+  "tone",
+  "icon",
+  "percent",
+  "updatedAt",
+];
+const LIVE_ACTIVITY_ZK_TIMER_KEYS = ["mode", "target", "start", "end", "paused"];
+const ALERT_ZK_POSTER_KEYS = ["v", "id", "kind", "level", "privacy", "delete", "sync_badge", "hydrate_token"];
+const BACKGROUND_ZK_POSTER_KEYS = ["v", "id", "kind", "delete", "sync_badge"];
+
 function redactPayloadZeroKnowledge(payload, pushType) {
   if (!payload || typeof payload !== "object") {
     return payload;
   }
   if (pushType === "liveactivity") {
     const aps = payload.aps && typeof payload.aps === "object" ? payload.aps : null;
-    if (!aps) return payload;
+    if (!aps) return { aps: {} };
+    const nextAps = {};
+    for (const k of LIVE_ACTIVITY_ZK_APS_KEYS) {
+      if (aps[k] !== undefined) nextAps[k] = aps[k];
+    }
     const cs = aps["content-state"] && typeof aps["content-state"] === "object" ? aps["content-state"] : null;
-    const nextAps = { ...aps };
     if (cs) {
       const redactedCs = {};
-      for (const [k, v] of Object.entries(cs)) {
-        if (k === "primary" || k === "metrics" || k === "compact") continue;
-        if (k === "status" || k === "summary") redactedCs[k] = "";
-        else redactedCs[k] = v;
+      for (const k of LIVE_ACTIVITY_ZK_CS_KEYS) {
+        if (cs[k] !== undefined) redactedCs[k] = cs[k];
+      }
+      if (Object.prototype.hasOwnProperty.call(cs, "status")) redactedCs.status = "";
+      if (Object.prototype.hasOwnProperty.call(cs, "summary")) redactedCs.summary = "";
+      if (cs.timer && typeof cs.timer === "object") {
+        const cleanTimer = {};
+        for (const tk of LIVE_ACTIVITY_ZK_TIMER_KEYS) {
+          if (cs.timer[tk] !== undefined) cleanTimer[tk] = cs.timer[tk];
+        }
+        if (Object.keys(cleanTimer).length > 0) redactedCs.timer = cleanTimer;
       }
       nextAps["content-state"] = redactedCs;
     }
-    if (nextAps.attributes && typeof nextAps.attributes === "object") {
+    if (aps.attributes && typeof aps.attributes === "object") {
       nextAps.attributes = {
-        cardKey: String(nextAps.attributes.cardKey || ""),
+        cardKey: "",
         title: "Poster",
         channel: "",
       };
     }
     return { aps: nextAps };
   }
-  if (pushType !== "alert") {
-    return payload;
-  }
   const aps = payload.aps && typeof payload.aps === "object" ? payload.aps : {};
+  const posterExt = payload.poster && typeof payload.poster === "object" ? payload.poster : null;
+  if (pushType === "background") {
+    const bgAps = { "content-available": 1 };
+    if (typeof aps.badge === "number") bgAps.badge = aps.badge;
+    const outBg = { aps: bgAps };
+    if (posterExt) {
+      const minimalBg = {};
+      for (const k of BACKGROUND_ZK_POSTER_KEYS) {
+        if (posterExt[k] !== undefined) minimalBg[k] = posterExt[k];
+      }
+      if (Object.keys(minimalBg).length > 0) outBg.poster = minimalBg;
+    }
+    return outBg;
+  }
+  if (pushType !== "alert") {
+    return { aps: {} };
+  }
   const nextAps = {
     alert: { title: "Poster", body: "收到一条新消息" },
     "mutable-content": 1,
   };
   if (typeof aps.badge === "number") nextAps.badge = aps.badge;
   if (aps.sound !== undefined) nextAps.sound = aps.sound;
-  if (typeof aps["thread-id"] === "string") nextAps["thread-id"] = aps["thread-id"];
   if (typeof aps["interruption-level"] === "string") {
     nextAps["interruption-level"] = aps["interruption-level"];
   }
@@ -286,13 +330,12 @@ function redactPayloadZeroKnowledge(payload, pushType) {
   }
 
   const out = { aps: nextAps };
-  if (payload.poster && typeof payload.poster === "object") {
-    const p = payload.poster;
+  if (posterExt) {
     const minimalPoster = {};
-    for (const k of ["v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge", "hydrate_token"]) {
-      if (p[k] !== undefined) minimalPoster[k] = p[k];
+    for (const k of ALERT_ZK_POSTER_KEYS) {
+      if (posterExt[k] !== undefined) minimalPoster[k] = posterExt[k];
     }
-    out.poster = minimalPoster;
+    if (Object.keys(minimalPoster).length > 0) out.poster = minimalPoster;
   }
   return out;
 }
@@ -795,7 +838,7 @@ export class RelayStatsDO {
       this._lastPruneMs = nowMs;
       const cutoffWindow = nowMs - 3600 * 1000;
       const cutoffDay = cnDateParts(nowMs - 30 * 86400 * 1000).dayKey;
-      const cutoffUniqueDay = cnDateParts(nowMs - 14 * 86400 * 1000).dayKey;
+      const cutoffUniqueDay = cnDateParts(nowMs - 7 * 86400 * 1000).dayKey;
       const cutoffHour = cnDateParts(nowMs - 72 * 3600 * 1000).hourKey;
       this.sql.exec("DELETE FROM window_buckets WHERE bucket_ts_ms < ?", cutoffWindow);
       this.sql.exec("DELETE FROM hourly_stats WHERE hour_key < ?", cutoffHour);
@@ -1633,10 +1676,12 @@ async function checkAndPushAlerts(env, summary) {
 
 async function handlePush(request, env, ctx) {
   const startMs = Date.now();
+  const todayKey = cnDateParts(startMs).dayKey;
   const clientIp = request.headers.get("cf-connecting-ip") || "unknown";
   const country = String(request.cf?.country || "").trim().toUpperCase();
-  const ipSalt = String(env.TELEMETRY_HASH_SALT || "poster-relay-ip-v2").trim();
-  const ipHash = await shortSha256Hex(clientIp, ipSalt);
+  const baseIpSalt = String(env.TELEMETRY_HASH_SALT || "poster-relay-ip-v2").trim();
+  // 按日轮换 IP 哈希盐值，避免跨日关联与离线彩虹表反推 IPv4
+  const ipHash = await shortSha256Hex(clientIp, `${baseIpSalt}:${todayKey}`);
 
   if (!isConfigured(env)) {
     recordTelemetryAsync(env, ctx, {
@@ -1656,7 +1701,23 @@ async function handlePush(request, env, ctx) {
     );
   }
 
+  const requireAuth = ["1", "true", "yes", "on"].includes(
+    String(env.REQUIRE_RELAY_AUTH || "").trim().toLowerCase()
+  );
   const requiredAuth = String(env.RELAY_AUTH_TOKEN || "").trim();
+  if (requireAuth && !requiredAuth) {
+    return jsonResponse(
+      {
+        ok: false,
+        status: 503,
+        gone: false,
+        reason: "RelayAuthNotConfigured",
+        apns_id: "",
+        error: "中继已开启强制鉴权 (REQUIRE_RELAY_AUTH=1)，但尚未配置 RELAY_AUTH_TOKEN Secret",
+      },
+      503
+    );
+  }
   if (requiredAuth) {
     const authHeader = request.headers.get("authorization") || "";
     const provided = authHeader.toLowerCase().startsWith("bearer ")
@@ -1679,7 +1740,6 @@ async function handlePush(request, env, ctx) {
   }
 
   const globalHardLimit = parsePositiveInt(env.GLOBAL_DAILY_HARD_LIMIT, GLOBAL_DAILY_HARD_LIMIT);
-  const todayKey = cnDateParts(startMs).dayKey;
   if (globalCircuitDayKey === todayKey && globalCircuitTripped) {
     return jsonResponse(
       {
@@ -1718,7 +1778,8 @@ async function handlePush(request, env, ctx) {
       400
     );
   }
-  const deviceHash = await shortSha256Hex(deviceToken);
+  const deviceSalt = String(env.TELEMETRY_DEVICE_SALT || env.TELEMETRY_HASH_SALT || "").trim();
+  const deviceHash = await shortSha256Hex(deviceToken, deviceSalt ? `dev:${deviceSalt}` : "");
   const pushType = ALLOWED_PUSH_TYPES.has(body.push_type) ? body.push_type : "alert";
 
   const nowMs = Date.now();
@@ -2322,7 +2383,8 @@ async function handleEntitlementBind(request, env) {
 
   const stub = getStatsStub(env);
   if (!stub) return jsonResponse({ ok: false, error: "stats_unavailable" }, 503);
-  const deviceHash = await shortSha256Hex(deviceToken);
+  const deviceSalt = String(env.TELEMETRY_DEVICE_SALT || env.TELEMETRY_HASH_SALT || "").trim();
+  const deviceHash = await shortSha256Hex(deviceToken, deviceSalt ? `dev:${deviceSalt}` : "");
   const maxDevicesPerTx = parsePositiveInt(env.MAX_DEVICES_PER_TX, MAX_DEVICES_PER_TX);
   const res = await stub.fetch("https://stats.internal/entitlement/set", {
     method: "POST",
@@ -2364,13 +2426,19 @@ export default {
       const strictZk = ["1", "true", "yes", "on"].includes(
         String(env.STRICT_ZERO_KNOWLEDGE || "").trim().toLowerCase()
       );
+      const requireAuth = ["1", "true", "yes", "on"].includes(
+        String(env.REQUIRE_RELAY_AUTH || "").trim().toLowerCase()
+      );
+      const hasCustomSalt = Boolean(String(env.TELEMETRY_HASH_SALT || "").trim());
       return jsonResponse({
         ok: true,
         service: "poster-apns-relay",
         configured: isConfigured(env),
         bundle_id: env.APNS_BUNDLE_ID ? String(env.APNS_BUNDLE_ID).trim() : "",
-        auth_required: Boolean(String(env.RELAY_AUTH_TOKEN || "").trim()),
+        auth_required: Boolean(String(env.RELAY_AUTH_TOKEN || "").trim()) || requireAuth,
+        auth_enforced: requireAuth,
         strict_zero_knowledge: strictZk,
+        telemetry_custom_salt: hasCustomSalt,
         stats_enabled: Boolean(env.RELAY_STATS),
         poster_report_configured: isPosterReportConfigured(env),
       });

@@ -140,7 +140,9 @@ class TestAPNsRelayMode(unittest.TestCase):
         self.assertNotIn("123456", json.dumps(redacted))
         self.assertNotIn("secret.example", json.dumps(redacted))
         self.assertEqual(redacted["poster"]["id"], 99)
-        self.assertEqual(redacted["poster"]["channel"], "finance")
+        # Strict zero-knowledge whitelist strips semantic metadata such as channel & thread-id
+        self.assertNotIn("channel", redacted["poster"])
+        self.assertNotIn("thread-id", redacted["aps"])
 
         # Live Activity content-state is preserved even when zero_knowledge is enabled
         la = {"aps": {"event": "update", "content-state": {"percent": 80}}}

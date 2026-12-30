@@ -369,31 +369,49 @@ def _get_relay_httpx_client() -> Any:
         return client
 
 
+_ALERT_ZK_APS_KEYS = ("badge", "sound", "interruption-level", "relevance-score")
+_ALERT_ZK_POSTER_KEYS = ("v", "id", "kind", "level", "privacy", "delete", "sync_badge", "hydrate_token")
+_BACKGROUND_ZK_POSTER_KEYS = ("v", "id", "kind", "delete", "sync_badge")
+
+
 def redact_apns_payload_for_relay(payload: dict[str, Any], *, push_type: str = "alert") -> dict[str, Any]:
-    """Strip plaintext body/media from alert or liveactivity payload when zero-knowledge relay mode is enabled."""
+    """Strictly whitelist non-plaintext APNs fields across all push types in zero-knowledge relay mode."""
     if not isinstance(payload, dict):
         return payload
     if push_type == "liveactivity":
         from .schema import redact_live_activity_payload_for_relay
         return redact_live_activity_payload_for_relay(payload)
-    if push_type != "alert":
-        return payload
+
     aps = payload.get("aps") if isinstance(payload.get("aps"), dict) else {}
+    poster_ext = payload.get("poster") if isinstance(payload.get("poster"), dict) else None
+
+    if push_type == "background":
+        bg_aps: dict[str, Any] = {"content-available": 1}
+        if isinstance(aps.get("badge"), int) and not isinstance(aps.get("badge"), bool):
+            bg_aps["badge"] = aps["badge"]
+        out_bg: dict[str, Any] = {"aps": bg_aps}
+        if poster_ext is not None:
+            clean_poster = {k: poster_ext[k] for k in _BACKGROUND_ZK_POSTER_KEYS if k in poster_ext}
+            if clean_poster:
+                out_bg["poster"] = clean_poster
+        return out_bg
+
+    if push_type != "alert":
+        # Default-deny for any unknown/future push types
+        return {"aps": {}}
+
     next_aps: dict[str, Any] = {
         "alert": {"title": "Poster", "body": "收到一条新消息"},
         "mutable-content": 1,
     }
-    for key in ("badge", "sound", "thread-id", "interruption-level", "relevance-score"):
+    for key in _ALERT_ZK_APS_KEYS:
         if key in aps:
             next_aps[key] = aps[key]
     out: dict[str, Any] = {"aps": next_aps}
-    poster_ext = payload.get("poster")
-    if isinstance(poster_ext, dict):
-        out["poster"] = {
-            k: poster_ext[k]
-            for k in ("v", "id", "kind", "card_key", "channel", "level", "privacy", "tag", "delete", "sync_badge", "hydrate_token")
-            if k in poster_ext
-        }
+    if poster_ext is not None:
+        clean_alert_poster = {k: poster_ext[k] for k in _ALERT_ZK_POSTER_KEYS if k in poster_ext}
+        if clean_alert_poster:
+            out["poster"] = clean_alert_poster
     return out
 
 
