@@ -494,6 +494,7 @@ class PosterService(ChannelsServiceMixin, DevicesServiceMixin, DeliveryServiceMi
         except Exception as exc:
             logger.debug("Failed to load revoked sessions: %s", exc)
         self._recover_stuck_scheduled_pushes()
+        self._recover_stuck_outbox()
 
         if start_background:
             self._bg_thread = threading.Thread(target=self._background_loop, name="poster-bg", daemon=True)

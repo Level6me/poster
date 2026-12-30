@@ -385,6 +385,9 @@ class DevicesServiceMixin:
             "online": is_online,
             "created_at": row["created_at"],
             "last_seen_at": row["last_seen_at"],
+            "last_push_ok_at": float(row.get("last_push_ok_at") or 0),
+            "last_push_error_at": float(row.get("last_push_error_at") or 0),
+            "last_push_status": str(row.get("last_push_status") or ""),
             "last_error": row["last_error"],
         }
 

@@ -62,6 +62,11 @@ Poster 服务端同时维护三条实时触达通道：**原生 iOS APNs（HTTP/
 ### 1.4 静默撤回与角标同步
 - 删除消息（`DELETE /api/v1/messages/<id>` 或推送 `delete: true`）时，服务端发送 `apns-push-type: background`（`content-available: 1`，优先级 `5`）静默推送，通知 iOS 端自动撤回锁屏栏旧通知并同步未读角标（自动排除 `passive` 级别消息）。
 
+### 1.5 离线投递持久化 Outbox 与语义边界（`v1.7.2`）
+- **轻量持久化 Outbox（`delivery_outbox`）**：每条离线提醒在投递前记录 `msg_id + device_id`（**不重复落盘消息明文或密文**），首轮送达后立即清理，常态零膨胀；遇到网络超时、`429`/`5xx` 等瞬时故障时按 **`5s → 30s → 120s`** 最多退避重试 3 次，并在进程意外重启时自动恢复未完成任务。
+- **TTL 防延迟打扰**：单条提醒默认投递有效窗口为 `600s`（可通过 `POSTER_OUTBOX_TTL_SECONDS` 调整）；超窗后自动标为 `expired` 放弃弹窗，避免数小时后突然补炸（完整消息始终保留在服务端，打开 App 自动同步）。
+- **投递语义区分**：设备诊断中的「已提交 APNs（`last_push_ok_at`）」表示 Apple 推送网关已受理请求，最终是否亮屏弹窗仍受设备专注模式、系统通知权限、网络与 NSE 超时限制；`critical` 紧急告警依赖 Apple Critical Alerts 权限，未授权时自动降级为普通/时效通知。
+
 ---
 
 ## 2. Web Push（`poster/webpush.py`）

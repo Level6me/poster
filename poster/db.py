@@ -445,6 +445,12 @@ class PosterDB:
                 conn.execute("ALTER TABLE devices ADD COLUMN enc_key_id TEXT NOT NULL DEFAULT ''")
             if "enc_alg" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN enc_alg TEXT NOT NULL DEFAULT ''")
+            if "last_push_ok_at" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN last_push_ok_at REAL NOT NULL DEFAULT 0")
+            if "last_push_error_at" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN last_push_error_at REAL NOT NULL DEFAULT 0")
+            if "last_push_status" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN last_push_status TEXT NOT NULL DEFAULT ''")
             if dev_owner_added:
                 conn.execute("UPDATE devices SET owner_key_id=? WHERE owner_key_id=0", (self._legacy_owner_id(conn),))
             conn.execute(
@@ -842,6 +848,33 @@ class PosterDB:
                 conn.execute("ALTER TABLE scheduled_pushes ADD COLUMN owner_key_id INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_scheduled_owner ON scheduled_pushes(owner_key_id)"
+            )
+            # Lightweight persistent outbox for APNs/Web Push crash recovery & backoff retries.
+            # Never stores plaintext notification bodies; rebuilds encrypted payload on retry.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS delivery_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    msg_id INTEGER NOT NULL,
+                    owner_key_id INTEGER NOT NULL DEFAULT 0,
+                    device_id TEXT NOT NULL,
+                    channel_type TEXT NOT NULL DEFAULT 'apns',
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL DEFAULT 0,
+                    expires_at REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_outbox_due ON delivery_outbox(status, next_retry_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_outbox_msg_dev ON delivery_outbox(msg_id, device_id)"
             )
 
             # Passwordless Passkey Auth & Multi-Device Real-time Sync tables

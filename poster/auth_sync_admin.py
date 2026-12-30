@@ -569,6 +569,19 @@ class SyncAdminAuthMixin:
             )
             keys_total = int(conn.execute("SELECT COUNT(*) FROM push_keys").fetchone()[0])
             devices_active = int(conn.execute("SELECT COUNT(*) FROM devices WHERE active=1").fetchone()[0])
+            e2e_ready_devices = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM devices WHERE active=1 AND channel_type='apns' AND COALESCE(enc_pub_key, '') != ''"
+                ).fetchone()[0]
+            )
+            outbox_pending = int(
+                conn.execute("SELECT COUNT(*) FROM delivery_outbox WHERE status IN ('pending', 'processing')").fetchone()[0]
+            )
+            outbox_failed_24h = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM delivery_outbox WHERE status='failed' AND updated_at >= ?", (now - 86400.0,)
+                ).fetchone()[0]
+            )
             messages_total = int(conn.execute("SELECT COUNT(*) FROM messages WHERE kind='message'").fetchone()[0])
             live_cards_total = int(conn.execute("SELECT COUNT(*) FROM messages WHERE kind='live_card'").fetchone()[0])
             channels_total = int(conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0])
@@ -581,6 +594,9 @@ class SyncAdminAuthMixin:
             "invites_active": invites_active,
             "keys_total": keys_total,
             "devices_active": devices_active,
+            "e2e_ready_devices": e2e_ready_devices,
+            "outbox_pending": outbox_pending,
+            "outbox_failed_24h": outbox_failed_24h,
             "messages_total": messages_total,
             "live_cards_total": live_cards_total,
             "channels_total": channels_total,

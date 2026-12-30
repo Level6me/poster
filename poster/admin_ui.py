@@ -264,6 +264,9 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
         <div class="empty-state-title">暂无推送设备</div>
       </div>
     </div>
+    <div class="val-sub" style="margin-top:10px;padding:0 4px;line-height:1.5;">
+      说明：「已提交 APNs」仅表示 Apple 推送网关已受理请求，最终是否亮屏弹窗受设备专注模式、系统通知权限与网络状态影响；<code>critical</code> 紧急告警依赖系统 Critical Alerts 权限，未授权时自动降级。瞬时网络/5xx 失败将由 Outbox 自动退避重试（5s → 30s → 120s）。
+    </div>
     <div class="bottom-spacer"></div>
   </section>
 
@@ -1111,7 +1114,7 @@ function renderDevicesTable() {{
     const isIPhone = !isIPad && (/iphone/i.test(devLabel) || /\bios\b/i.test(platLabel));
     const kindIcon = isIPad ? '📱' : (isIPhone ? '📱' : (d.channel_type === 'webpush' ? '🌐' : '💻'));
     const chanTag = d.channel_type === 'apns'
-      ? '<span class="tag accent">APNs</span>'
+      ? ('<span class="tag accent">APNs</span>' + (d.e2e_enabled ? '<span class="tag success" title="已上报 RFC 9180 HPKE 公钥">E2E</span>' : '<span class="tag neutral" title="未上报 HPKE 公钥，auto 模式下走明文兼容">明文</span>'))
       : (isAppOnly ? '<span class="tag neutral">应用会话</span>' : '<span class="tag neutral">WebPush</span>');
     let tag;
     if (isAppOnly) {{
@@ -1126,7 +1129,15 @@ function renderDevicesTable() {{
       tag = '<span class="tag accent">● 推送就绪</span>';
     }}
     const encId = encodeJsAttr(d.id);
-    const errText = d.last_error ? `<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span>` : '<span class="val-sub">—</span>';
+    let errText = '<span class="val-sub">—</span>';
+    if (d.last_error) {{
+      const stPrefix = d.last_push_status === 'retrying'
+        ? '<span class="tag warning" style="margin-right:4px;">重试中</span>'
+        : (d.last_push_status === 'e2e_key_missing' ? '<span class="tag warning" style="margin-right:4px;">缺公钥</span>' : '');
+      errText = `<div style="display:flex;align-items:center;gap:4px;">${{stPrefix}}<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span></div>`;
+    }} else if (d.last_push_ok_at > 0) {{
+      errText = `<span style="color:var(--success);font-size:12px;">✓ 已提交</span> <span class="val-sub">${{relTime(d.last_push_ok_at)}}</span>`;
+    }}
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>
       <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;"><span>${{kindIcon}}</span><span>${{escapeHtml(devLabel)}}</span>${{chanTag}}</div><div class="geo-subline">${{escapeHtml(platLabel)}}</div></td>

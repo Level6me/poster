@@ -101,6 +101,28 @@ _MEDIA_REF_RE = re.compile(r"/media/([a-f0-9]{16,64}\.(?:png|jpe?g|webp|gif|avif
 # 定时任务两阶段投递：先认领为 processing，再投递、回写终态；last_error 暂存认领时间戳。
 _SCHED_CLAIM_PREFIX = "processing:"
 _STALE_PROCESSING_SECONDS = 60.0
+# 离线推送持久化 Outbox：瞬时故障指数退避（5s -> 30s -> 120s），超时自动放弃不半夜补炸。
+_OUTBOX_RETRY_DELAYS = (5.0, 30.0, 120.0)
+_OUTBOX_STALE_SECONDS = 120.0
+_OUTBOX_RETENTION_SECONDS = 86400.0
+_PERMANENT_DELIVERY_REASONS = frozenset({
+    "E2EPublicKeyMissing",
+    "E2EEncryptionFailed",
+    "BadDeviceToken",
+    "Unregistered",
+    "DeviceTokenNotForTopic",
+    "TopicDisallowed",
+    "LiveActivityDisabled",
+    "PlaintextAlertRejected",
+})
+
+
+def _outbox_ttl_seconds() -> float:
+    try:
+        raw = float(os.getenv("POSTER_OUTBOX_TTL_SECONDS", "600").strip() or "600")
+    except ValueError:
+        raw = 600.0
+    return max(30.0, min(86400.0, raw))
 # 撤销会话：按令牌 exp 过滤、按保留期清理，后台循环定期执行。
 _REVOKED_RETENTION_DAYS = 90.0
 _REVOKED_PRUNE_INTERVAL = 3600.0
@@ -465,6 +487,41 @@ class DeliveryServiceMixin:
                 if htok:
                     apns_payload["poster"]["hydrate_token"] = htok
 
+        outbox_ids: dict[str, int] = {}
+        msg_id_val = int(msg.get("id") or 0)
+        eff_owner_val = int(owner_key_id) if owner_key_id is not None else int(msg.get("owner_key_id") or 0)
+        if matched_devices and msg_id_val > 0 and not bool(msg.get("delete")):
+            now_enq = time.time()
+            ttl_sec = _outbox_ttl_seconds()
+            exp_ts = now_enq + ttl_sec
+            if apns_expiration and apns_expiration > now_enq:
+                exp_ts = min(exp_ts, float(apns_expiration))
+            try:
+                with self.db.tx(write=True) as conn:
+                    for dev in matched_devices:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO delivery_outbox
+                                (msg_id, owner_key_id, device_id, channel_type, channel_name,
+                                 status, attempts, next_retry_at, expires_at, last_error, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, 'processing', 1, ?, ?, '', ?, ?)
+                            """,
+                            (
+                                msg_id_val,
+                                eff_owner_val,
+                                str(dev["id"]),
+                                str(dev.get("channel_type") or "webpush"),
+                                channel_name,
+                                now_enq,
+                                exp_ts,
+                                now_enq,
+                                now_enq,
+                            ),
+                        )
+                        outbox_ids[str(dev["id"])] = int(cur.lastrowid)
+            except Exception as exc:
+                logger.debug("Failed to insert delivery_outbox rows: %s", exc)
+
         outcomes: list[tuple[str, dict[str, Any]]] = []
         if len(matched_devices) <= 1:
             for dev in matched_devices:
@@ -518,51 +575,81 @@ class DeliveryServiceMixin:
             msg_id_log = int(msg.get("id") or 0)
             msg_ch_log = str(msg.get("channel") or "default")
             msg_lvl_log = str(msg.get("level") or "active")
-            dev_by_id = {str(d["id"]): d for d in matched_devices}
-            db_updates: list[tuple[str, dict[str, Any]]] = []
-            for dev_id, res in outcomes:
-                if res["ok"]:
-                    sent += 1
-                    had_err = bool(str((dev_by_id.get(str(dev_id)) or {}).get("last_error") or "").strip())
-                    with self._device_seen_lock:
-                        last_ts = self._device_seen_flushed.get(str(dev_id), 0.0)
-                        need_flush = had_err or (now - last_ts >= 60.0)
-                        if need_flush:
+            any_requeued = False
+            with self.db.tx(write=True) as conn:
+                for dev_id, res in outcomes:
+                    oid = outbox_ids.get(str(dev_id))
+                    if res["ok"]:
+                        sent += 1
+                        with self._device_seen_lock:
                             self._device_seen_flushed[str(dev_id)] = now
-                    if need_flush:
-                        db_updates.append((dev_id, res))
-                else:
-                    failed += 1
-                    db_updates.append((dev_id, res))
-            if db_updates:
-                with self.db.tx(write=True) as conn:
-                    for dev_id, res in db_updates:
-                        if res["ok"]:
-                            conn.execute("UPDATE devices SET last_seen_at=?, last_error='' WHERE id=?", (now, dev_id))
-                        else:
-                            err_msg = str(res.get("error") or "")[:240]
-                            logger.warning(
-                                "Push delivery failed: msg_id=%s channel=%s level=%s dev=%s status=%s gone=%s reason=%s error=%s",
-                                msg_id_log,
-                                msg_ch_log,
-                                msg_lvl_log,
-                                str(dev_id)[:12],
-                                res.get("status"),
-                                bool(res.get("gone")),
-                                res.get("reason") or "",
-                                err_msg,
-                            )
-                            if res.get("gone"):
-                                pruned += 1
+                        conn.execute(
+                            "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='' WHERE id=?",
+                            (now, now, dev_id),
+                        )
+                        if oid:
+                            conn.execute("DELETE FROM delivery_outbox WHERE id=?", (oid,))
+                    else:
+                        failed += 1
+                        err_msg = str(res.get("error") or "")[:240]
+                        reason = str(res.get("reason") or "").strip()
+                        is_gone = bool(res.get("gone"))
+                        is_perm = is_gone or (reason in _PERMANENT_DELIVERY_REASONS)
+                        logger.warning(
+                            "Push delivery failed: msg_id=%s channel=%s level=%s dev=%s status=%s gone=%s reason=%s error=%s",
+                            msg_id_log,
+                            msg_ch_log,
+                            msg_lvl_log,
+                            str(dev_id)[:12],
+                            res.get("status"),
+                            is_gone,
+                            reason,
+                            err_msg,
+                        )
+                        requeued = False
+                        if oid and not is_perm and _OUTBOX_RETRY_DELAYS:
+                            delay = _OUTBOX_RETRY_DELAYS[0]
+                            next_at = now + delay
+                            row_ob = conn.execute(
+                                "SELECT expires_at FROM delivery_outbox WHERE id=?", (oid,)
+                            ).fetchone()
+                            exp_at = float(row_ob["expires_at"]) if row_ob else (now + _outbox_ttl_seconds())
+                            if next_at < exp_at:
                                 conn.execute(
-                                    "UPDATE devices SET active=0, last_error=? WHERE id=?",
-                                    (err_msg, dev_id),
+                                    "UPDATE delivery_outbox SET status='pending', next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
+                                    (next_at, err_msg, now, oid),
                                 )
+                                requeued = True
+                                any_requeued = True
                             else:
                                 conn.execute(
-                                    "UPDATE devices SET last_error=? WHERE id=?",
-                                    (err_msg, dev_id),
+                                    "UPDATE delivery_outbox SET status='expired', last_error=?, updated_at=? WHERE id=?",
+                                    (err_msg, now, oid),
                                 )
+                        elif oid:
+                            conn.execute(
+                                "UPDATE delivery_outbox SET status='failed', last_error=?, updated_at=? WHERE id=?",
+                                (err_msg, now, oid),
+                            )
+
+                        if is_gone:
+                            pruned += 1
+                            conn.execute(
+                                "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=? WHERE id=?",
+                                (now, err_msg, dev_id),
+                            )
+                        else:
+                            push_st = (
+                                "e2e_key_missing"
+                                if reason == "E2EPublicKeyMissing"
+                                else ("retrying" if requeued else "error")
+                            )
+                            conn.execute(
+                                "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=? WHERE id=?",
+                                (now, push_st, err_msg, dev_id),
+                            )
+            if any_requeued:
+                self._wake_bg()
             if has_apns and sent > 0:
                 logger.info(
                     "Push delivery completed: msg_id=%s channel=%s level=%s sent=%d failed=%d pruned=%d",
@@ -575,6 +662,244 @@ class DeliveryServiceMixin:
                 )
 
         return {"sent": sent, "failed": failed, "pruned": pruned}
+
+    # ---------- Persistent Outbox Recovery & Backoff Retries ----------
+
+    def _recover_stuck_outbox(self, *, stale_only: bool = False) -> int:
+        """恢复进程意外退出遗留的 processing 投递任务；已超 TTL 的直接标为 expired。"""
+        if self._stop.is_set() or getattr(self.db, "_closed", False):
+            return 0
+        now = time.time()
+        recovered = 0
+        try:
+            with self.db.tx(write=True) as conn:
+                if stale_only:
+                    cutoff = now - _OUTBOX_STALE_SECONDS
+                    rows = conn.execute(
+                        "SELECT id, expires_at FROM delivery_outbox WHERE status='processing' AND updated_at < ?",
+                        (cutoff,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id, expires_at FROM delivery_outbox WHERE status='processing'"
+                    ).fetchall()
+                for row in rows:
+                    oid = int(row["id"])
+                    exp_at = float(row["expires_at"] or 0)
+                    if exp_at > 0 and now >= exp_at:
+                        conn.execute(
+                            "UPDATE delivery_outbox SET status='expired', last_error='投递超时已放弃', updated_at=? WHERE id=?",
+                            (now, oid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE delivery_outbox SET status='pending', next_retry_at=?, updated_at=? WHERE id=?",
+                            (now, now, oid),
+                        )
+                        recovered += 1
+            if recovered:
+                logger.info("Recovered %d interrupted outbox delivery task(s) to pending", recovered)
+        except Exception:
+            logger.exception("Failed to recover stuck delivery_outbox rows")
+        return recovered
+
+    def outbox_summary(self) -> dict[str, int]:
+        """Return lightweight counts for admin overview & diagnostics."""
+        now = time.time()
+        cutoff_24h = now - 86400.0
+        with self.db.tx(write=False) as conn:
+            pending = int(
+                conn.execute("SELECT COUNT(*) FROM delivery_outbox WHERE status IN ('pending', 'processing')").fetchone()[0]
+            )
+            retrying = int(
+                conn.execute("SELECT COUNT(*) FROM delivery_outbox WHERE status='pending' AND attempts >= 1").fetchone()[0]
+            )
+            failed_24h = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM delivery_outbox WHERE status='failed' AND updated_at >= ?", (cutoff_24h,)
+                ).fetchone()[0]
+            )
+            expired_24h = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM delivery_outbox WHERE status='expired' AND updated_at >= ?", (cutoff_24h,)
+                ).fetchone()[0]
+            )
+        return {
+            "pending": pending,
+            "retrying": retrying,
+            "failed_24h": failed_24h,
+            "expired_24h": expired_24h,
+        }
+
+    def process_due_outbox(self, limit: int = 30) -> dict[str, int]:
+        """认领到期的持久化 Outbox 离线投递任务并执行指数退避重试。"""
+        now = time.time()
+        retried = 0
+        succeeded = 0
+        expired = 0
+        failed = 0
+
+        with self.db.tx(write=True) as conn:
+            # 1. 先将已超 TTL 的 pending 标为 expired，避免半夜延迟补发
+            cur_exp = conn.execute(
+                "UPDATE delivery_outbox SET status='expired', last_error='超过投递有效窗口已放弃', updated_at=? "
+                "WHERE status='pending' AND expires_at > 0 AND expires_at <= ?",
+                (now, now),
+            )
+            expired = int(cur_exp.rowcount or 0)
+            # 2. 清理 24 小时前的终态记录，保持表精简
+            conn.execute(
+                "DELETE FROM delivery_outbox WHERE status IN ('failed', 'expired', 'sent') AND updated_at < ?",
+                (now - _OUTBOX_RETENTION_SECONDS,),
+            )
+            due_rows = conn.execute(
+                "SELECT * FROM delivery_outbox WHERE status='pending' AND next_retry_at <= ? "
+                "ORDER BY next_retry_at ASC LIMIT ?",
+                (now, max(1, int(limit))),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for r in due_rows:
+                item = dict(r)
+                cur_c = conn.execute(
+                    "UPDATE delivery_outbox SET status='processing', attempts=attempts+1, updated_at=? "
+                    "WHERE id=? AND status='pending'",
+                    (now, item["id"]),
+                )
+                if cur_c.rowcount == 1:
+                    item["attempts"] = int(item.get("attempts") or 0) + 1
+                    claimed.append(item)
+
+        if not claimed:
+            return {"retried": 0, "succeeded": 0, "failed": 0, "expired": expired}
+
+        priv_pem = self.get_setting("vapid_private_pem")
+        pub_b64 = self.get_setting("vapid_public_b64")
+        subject = self.get_setting("vapid_subject", "mailto:noreply@poster.app")
+        if not is_valid_vapid_subject(subject):
+            subject = "mailto:noreply@poster.app"
+
+        for item in claimed:
+            retried += 1
+            oid = int(item["id"])
+            msg_id = int(item["msg_id"])
+            dev_id = str(item["device_id"])
+            owner = int(item.get("owner_key_id") or 0)
+            ch_name = str(item.get("channel_name") or "")
+            attempts = int(item.get("attempts") or 1)
+            exp_at = float(item.get("expires_at") or 0)
+
+            msg = self.get_message(msg_id, owner_key_id=owner if owner > 0 else None)
+            with self.db.tx(write=False) as conn:
+                dev_row = conn.execute(
+                    "SELECT * FROM devices WHERE id=? AND active=1 AND muted=0", (dev_id,)
+                ).fetchone()
+            if not msg or not dev_row:
+                with self.db.tx(write=True) as conn:
+                    conn.execute(
+                        "UPDATE delivery_outbox SET status='expired', last_error='消息已删除或设备已停用/静音', updated_at=? WHERE id=?",
+                        (time.time(), oid),
+                    )
+                expired += 1
+                continue
+
+            dev = dict(dev_row)
+            push_payload = build_web_push_payload(msg, channel_name=ch_name)
+            urgency = LEVEL_TO_URGENCY.get(msg.get("level", "active"), "normal")
+            topic = msg.get("card_key") or ""
+            apns_payload: dict[str, Any] | None = None
+            apns_priority = 5 if msg.get("level") == "passive" else 10
+            apns_expiration: int | None = None
+            if msg.get("expires_at"):
+                try:
+                    ev = int(float(msg["expires_at"]))
+                    if ev > 0:
+                        apns_expiration = ev
+                except (ValueError, TypeError):
+                    apns_expiration = None
+            if str(dev.get("channel_type") or "") == "apns":
+                apns_payload = build_apns_payload(
+                    msg,
+                    channel_name=ch_name,
+                    allow_critical=self._apns_config.critical_alerts_enabled,
+                )
+                should_attach_hydrate = (
+                    self._apns_config.delivery_mode == "direct"
+                    or self._apns_config.relay_zero_knowledge
+                )
+                if (
+                    should_attach_hydrate
+                    and msg_id > 0
+                    and owner > 0
+                    and not bool(msg.get("privacy"))
+                    and isinstance(apns_payload.get("poster"), dict)
+                ):
+                    htok = self.issue_hydrate_token(msg_id, owner)
+                    if htok:
+                        apns_payload["poster"]["hydrate_token"] = htok
+
+            try:
+                res = self._deliver_one_device(
+                    dev,
+                    push_payload,
+                    priv_pem,
+                    pub_b64,
+                    subject,
+                    urgency,
+                    topic,
+                    apns_payload=apns_payload,
+                    apns_push_type="alert",
+                    apns_priority=apns_priority,
+                    apns_expiration=apns_expiration,
+                )
+            except Exception as exc:
+                res = {"ok": False, "status": 0, "gone": False, "error": f"{type(exc).__name__}: {exc}"}
+
+            t_done = time.time()
+            with self.db.tx(write=True) as conn:
+                if res.get("ok"):
+                    succeeded += 1
+                    conn.execute("DELETE FROM delivery_outbox WHERE id=?", (oid,))
+                    conn.execute(
+                        "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='' WHERE id=?",
+                        (t_done, t_done, dev_id),
+                    )
+                else:
+                    err_msg = str(res.get("error") or "")[:240]
+                    reason = str(res.get("reason") or "").strip()
+                    is_gone = bool(res.get("gone"))
+                    is_perm = is_gone or (reason in _PERMANENT_DELIVERY_REASONS)
+                    retry_idx = attempts - 1  # attempts=1 -> idx 0 (5s), 2 -> idx 1 (30s), 3 -> idx 2 (120s)
+                    if not is_perm and retry_idx < len(_OUTBOX_RETRY_DELAYS):
+                        next_at = t_done + _OUTBOX_RETRY_DELAYS[retry_idx]
+                        if exp_at <= 0 or next_at < exp_at:
+                            conn.execute(
+                                "UPDATE delivery_outbox SET status='pending', next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
+                                (next_at, err_msg, t_done, oid),
+                            )
+                            conn.execute(
+                                "UPDATE devices SET last_push_error_at=?, last_push_status='retrying', last_error=? WHERE id=?",
+                                (t_done, err_msg, dev_id),
+                            )
+                            continue
+                    failed += 1
+                    final_st = "expired" if (exp_at > 0 and t_done >= exp_at and not is_perm) else "failed"
+                    conn.execute(
+                        "UPDATE delivery_outbox SET status=?, last_error=?, updated_at=? WHERE id=?",
+                        (final_st, err_msg, t_done, oid),
+                    )
+                    if is_gone:
+                        conn.execute(
+                            "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=? WHERE id=?",
+                            (t_done, err_msg, dev_id),
+                        )
+                    else:
+                        push_st = "e2e_key_missing" if reason == "E2EPublicKeyMissing" else "error"
+                        conn.execute(
+                            "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=? WHERE id=?",
+                            (t_done, push_st, err_msg, dev_id),
+                        )
+
+        return {"retried": retried, "succeeded": succeeded, "failed": failed, "expired": expired}
 
     def send_device_test(self, dev_id: str, owner_key_id: int | None = None) -> dict[str, Any]:
         # owner_key_id=None 表示管理端：可测试任意信箱的设备。
@@ -1039,7 +1364,8 @@ class DeliveryServiceMixin:
         if (purged and (now - self._last_media_gc >= 60.0)) or (now - self._last_media_gc >= 600.0):
             self._last_media_gc = now
             self.gc_orphan_media()
-        return {"dispatched": dispatched, "purged": purged}
+        outbox_res = self.process_due_outbox()
+        return {"dispatched": dispatched, "purged": purged, "outbox": outbox_res}
 
     def _next_wakeup_delay(self) -> float:
         now = time.time()
@@ -1051,6 +1377,11 @@ class DeliveryServiceMixin:
                 ).fetchone()[0]
                 if r1 is not None:
                     next_ts = float(r1)
+                r_ob = conn.execute(
+                    "SELECT MIN(next_retry_at) FROM delivery_outbox WHERE status='pending'"
+                ).fetchone()[0]
+                if r_ob is not None:
+                    next_ts = min(next_ts, float(r_ob)) if next_ts is not None else float(r_ob)
                 r2 = conn.execute(
                     "SELECT MIN(expires_at) FROM messages WHERE expires_at > 0"
                 ).fetchone()[0]
@@ -1084,6 +1415,7 @@ class DeliveryServiceMixin:
                 break
             try:
                 self._recover_stuck_scheduled_pushes(stale_only=True)
+                self._recover_stuck_outbox(stale_only=True)
             except RuntimeError:
                 if self._stop.is_set() or getattr(self.db, "_closed", False):
                     break
