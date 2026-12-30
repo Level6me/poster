@@ -145,13 +145,21 @@ class TestModularSplitContract(unittest.TestCase):
             "asgi.py",
             "handler_auth_media.py",
             "handler_routes.py",
+            "html_sanitizer.py",
+            "surface.py",
+            "auth_passkey_apple.py",
+            "auth_sync_admin.py",
         ):
             self.assertTrue((poster_dir / mod).is_file(), f"Missing extracted module poster/{mod}")
 
         service_lines = len((poster_dir / "service.py").read_text(encoding="utf-8").splitlines())
         server_lines = len((poster_dir / "server.py").read_text(encoding="utf-8").splitlines())
+        auth_lines = len((poster_dir / "auth.py").read_text(encoding="utf-8").splitlines())
+        schema_lines = len((poster_dir / "schema.py").read_text(encoding="utf-8").splitlines())
         self.assertLess(service_lines, 2700)
         self.assertLess(server_lines, 600)
+        self.assertLess(auth_lines, 1000)
+        self.assertLess(schema_lines, 3000)
 
 
 if __name__ == "__main__":

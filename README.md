@@ -62,7 +62,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
 2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2)**：内置 7 种基础块（`metrics`、`bilingual`、`gallery`、`progress`、`timeline`、`markdown`、`html`）与 **19 种通用原生仪表盘可视化扩展块**（`section`、`row` Bento 混排、`hero_kpi`、`stat_grid`、`rings` 单/分段/同心三环、`gauge`、`bar_stack`、`chart` 多系列折线/面积/柱状/阶梯图、`donut`、`heatmap`、`table`、`status_strip`、`node_grid`、`rank_bars`、`steps`、`log_tail`、`countdown`、`callout`、`divider`）以及 3 种 `actions`，严格按发送顺序混排渲染。
-3. **原生 iOS 客户端 + 端到端加密多通道触达**：支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**SSE 实时事件流**（15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**零线程协程 SSE 实时事件流**（单进程支持千级并发长连接，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
 4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
