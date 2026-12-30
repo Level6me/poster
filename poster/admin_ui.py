@@ -1136,7 +1136,8 @@ function renderDevicesTable() {{
         : (d.last_push_status === 'e2e_key_missing' ? '<span class="tag warning" style="margin-right:4px;">缺公钥</span>' : '');
       errText = `<div style="display:flex;align-items:center;gap:4px;">${{stPrefix}}<span class="cell-truncate" style="color:var(--danger);" title="${{escapeHtml(d.last_error)}}">${{escapeHtml(d.last_error)}}</span></div>`;
     }} else if (d.last_push_ok_at > 0) {{
-      errText = `<span style="color:var(--success);font-size:12px;">✓ 已提交</span> <span class="val-sub">${{relTime(d.last_push_ok_at)}}</span>`;
+      const pushTs = formatLocalDateTime(d.last_push_ok_at);
+      errText = `<span style="color:var(--success);font-size:12px;">✓ 已提交</span> <span class="val-sub mono tabular">${{escapeHtml(pushTs || '—')}}</span>`;
     }}
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>

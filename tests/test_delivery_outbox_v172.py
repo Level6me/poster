@@ -162,6 +162,14 @@ class TestDeliveryOutboxAndDiagnosticsV172(unittest.TestCase):
         finally:
             svc.shutdown()
 
+    def test_admin_ui_devices_renderer_uses_defined_time_helper(self) -> None:
+        from poster.admin_ui import render_admin_console
+
+        html = render_admin_console(version="1.7.3")
+        self.assertNotIn("relTime(", html)
+        self.assertIn("function formatLocalDateTime(", html)
+        self.assertIn("formatLocalDateTime(d.last_push_ok_at)", html)
+
 
 if __name__ == "__main__":
     unittest.main()
