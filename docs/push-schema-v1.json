@@ -72,19 +72,35 @@
     }
   },
   "block_field_aliases": {
+    "agent_trace": {
+      "items": [
+        "steps",
+        "calls"
+      ]
+    },
+    "alert_banner": {},
     "allocation": {
       "items": [
         "holdings",
         "assets"
       ]
     },
+    "approval_card": {},
+    "audio_player": {},
     "badges": {
       "items": [
         "tags",
         "chips"
       ]
     },
+    "banner": {},
     "bar_stack": {},
+    "battery_pack": {
+      "items": [
+        "devices",
+        "cells"
+      ]
+    },
     "bilingual": {
       "original": [
         "en",
@@ -95,6 +111,13 @@
         "target"
       ]
     },
+    "boxplot": {
+      "items": [
+        "series",
+        "groups"
+      ]
+    },
+    "budget_envelope": {},
     "bullet": {
       "items": [
         "targets",
@@ -108,6 +131,7 @@
       ]
     },
     "callout": {},
+    "camera_snapshot": {},
     "candlestick": {
       "candles": [
         "data",
@@ -115,7 +139,19 @@
         "kline"
       ]
     },
+    "cert_expiry": {
+      "items": [
+        "certs",
+        "domains"
+      ]
+    },
     "chart": {},
+    "chat_preview": {
+      "items": [
+        "messages",
+        "turns"
+      ]
+    },
     "checklist": {
       "items": [
         "tasks",
@@ -133,6 +169,7 @@
       ]
     },
     "countdown": {},
+    "coupon_pass": {},
     "diff": {
       "lines": [
         "hunks",
@@ -145,6 +182,11 @@
     },
     "divider": {},
     "donut": {},
+    "earnings_event": {},
+    "energy_flow": {},
+    "eval_matrix": {},
+    "file_attachment": {},
+    "flashcard": {},
     "flight": {
       "from_code": [
         "origin",
@@ -153,6 +195,18 @@
       "to_code": [
         "destination",
         "to"
+      ]
+    },
+    "funding_rate": {
+      "items": [
+        "rates",
+        "rows"
+      ]
+    },
+    "funnel": {
+      "items": [
+        "stages",
+        "steps"
       ]
     },
     "gallery": {
@@ -166,18 +220,44 @@
         "src"
       ]
     },
+    "gantt": {
+      "items": [
+        "spans",
+        "tasks"
+      ]
+    },
     "gauge": {},
     "heatmap": {},
     "hero_kpi": {},
+    "hotel_booking": {},
     "html": {
       "html": [
         "content"
+      ]
+    },
+    "incident_card": {},
+    "inventory_grid": {
+      "items": [
+        "skus",
+        "products"
+      ]
+    },
+    "kanban_mini": {
+      "items": [
+        "columns",
+        "lanes"
       ]
     },
     "kv_grid": {
       "items": [
         "fields",
         "properties"
+      ]
+    },
+    "leaderboard": {
+      "items": [
+        "entries",
+        "rows"
       ]
     },
     "link_card": {
@@ -191,18 +271,45 @@
       ]
     },
     "log_tail": {},
+    "map_pin": {},
     "markdown": {
       "text": [
         "markdown",
         "content"
       ]
     },
+    "market_breadth": {},
+    "medication_tracker": {
+      "items": [
+        "doses",
+        "meds"
+      ]
+    },
+    "meeting_card": {},
     "metrics": {
       "items": [
         "data"
       ]
     },
+    "mirror_bar": {
+      "items": [
+        "rows",
+        "pairs"
+      ]
+    },
+    "model_arena": {
+      "items": [
+        "models",
+        "rows"
+      ]
+    },
     "node_grid": {},
+    "nutrition_macros": {
+      "items": [
+        "macros",
+        "nutrients"
+      ]
+    },
     "order_book": {
       "asks": [
         "sell"
@@ -211,11 +318,40 @@
         "buy"
       ]
     },
+    "order_card": {},
+    "otp_code": {},
+    "package_tracker": {
+      "items": [
+        "events",
+        "stops"
+      ]
+    },
+    "poll_results": {
+      "items": [
+        "options",
+        "choices"
+      ]
+    },
+    "position_card": {},
+    "pr_card": {},
+    "price_history": {
+      "values": [
+        "prices",
+        "points"
+      ]
+    },
     "progress": {
       "percent": [
         "value"
       ]
     },
+    "quota_bars": {
+      "items": [
+        "quotas",
+        "resources"
+      ]
+    },
+    "quote": {},
     "radar": {
       "axes": [
         "labels",
@@ -226,9 +362,47 @@
       ]
     },
     "rank_bars": {},
+    "rating_summary": {
+      "items": [
+        "bars",
+        "breakdown"
+      ]
+    },
+    "receipt": {
+      "items": [
+        "lines",
+        "entries"
+      ]
+    },
     "rings": {},
     "row": {},
+    "sankey": {
+      "links": [
+        "edges",
+        "flows"
+      ]
+    },
+    "scatter": {
+      "points": [
+        "items",
+        "data"
+      ]
+    },
+    "scoreboard": {},
     "section": {},
+    "sensor_strip": {
+      "items": [
+        "sensors",
+        "readings"
+      ]
+    },
+    "sleep_stages": {
+      "items": [
+        "stages",
+        "segments"
+      ]
+    },
+    "social_post": {},
     "spark_list": {
       "items": [
         "rows",
@@ -240,16 +414,47 @@
     "status_strip": {},
     "steps": {},
     "table": {},
+    "thermostat": {},
     "ticker_strip": {
       "items": [
         "tickers",
         "quotes"
       ]
     },
+    "ticket_qr": {},
     "timeline": {
       "text": [
         "message",
         "desc"
+      ]
+    },
+    "token_usage": {},
+    "topology": {},
+    "trade_tape": {
+      "items": [
+        "trades",
+        "rows"
+      ]
+    },
+    "training_loss": {},
+    "transit_route": {
+      "items": [
+        "legs",
+        "steps"
+      ]
+    },
+    "treemap": {
+      "items": [
+        "nodes",
+        "tiles"
+      ]
+    },
+    "vehicle_status": {},
+    "video_card": {},
+    "vitals_card": {
+      "items": [
+        "metrics",
+        "readings"
       ]
     },
     "waterfall": {
@@ -263,22 +468,69 @@
         "hourly",
         "daily"
       ]
+    },
+    "workout_summary": {},
+    "year_heatmap": {
+      "values": [
+        "levels",
+        "days"
+      ]
     }
   },
   "block_limits": {
+    "agent_trace": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "alert_banner": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "allocation": {
       "max_items": 16
+    },
+    "approval_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "audio_player": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "badges": {
       "max_items": 24
     },
+    "banner": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "bar_stack": {
       "max_segments": 8
+    },
+    "battery_pack": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "bilingual": {
       "lang": 16,
       "original": 100000,
       "translation": 100000
+    },
+    "boxplot": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "budget_envelope": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "bullet": {
       "max_items": 10
@@ -292,6 +544,11 @@
       "text": 500,
       "title": 80
     },
+    "camera_snapshot": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "candlestick": {
       "max_candles": 240,
       "max_markers": 24,
@@ -299,9 +556,19 @@
       "max_refs": 6,
       "max_stats": 12
     },
+    "cert_expiry": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "chart": {
       "max_points": 120,
       "max_series": 4
+    },
+    "chat_preview": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "checklist": {
       "max_items": 30
@@ -314,6 +581,11 @@
       "finished_text": 48,
       "label": 64
     },
+    "coupon_pass": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "diff": {
       "max_lines": 80
     },
@@ -323,12 +595,50 @@
     "donut": {
       "max_items": 8
     },
+    "earnings_event": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "energy_flow": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "eval_matrix": {
+      "max_size": 8
+    },
+    "file_attachment": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "flashcard": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "flight": {
       "max_meta": 6
+    },
+    "funding_rate": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "funnel": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "gallery": {
       "caption": 160,
       "max_images": 16
+    },
+    "gantt": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "gauge": {
       "label": 48,
@@ -346,11 +656,36 @@
       "unit": 16,
       "value": 32
     },
+    "hotel_booking": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "html": {
       "html": 200000
     },
+    "incident_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "inventory_grid": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "kanban_mini": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "kv_grid": {
       "max_items": 24
+    },
+    "leaderboard": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "link_card": {
       "description": 280,
@@ -359,8 +694,28 @@
     "log_tail": {
       "max_lines": 30
     },
+    "map_pin": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "markdown": {
       "text": 200000
+    },
+    "market_breadth": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "medication_tracker": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "meeting_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "metrics": {
       "delta": 32,
@@ -370,17 +725,75 @@
       "unit": 24,
       "value": 120
     },
+    "mirror_bar": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "model_arena": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "node_grid": {
       "max_items": 24
     },
+    "nutrition_macros": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "order_book": {
       "max_levels": 12
+    },
+    "order_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "otp_code": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "package_tracker": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "poll_results": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "position_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "pr_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "price_history": {
+      "max_values": 90
     },
     "progress": {
       "label": 80,
       "percent_max": 100,
       "percent_min": 0,
       "status": 48
+    },
+    "quota_bars": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "quote": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "radar": {
       "max_axes": 8,
@@ -389,6 +802,16 @@
     "rank_bars": {
       "max_items": 12
     },
+    "rating_summary": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "receipt": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "rings": {
       "max_rings": 4,
       "max_stats": 8
@@ -396,11 +819,37 @@
     "row": {
       "items": 2
     },
+    "sankey": {
+      "max_links": 24
+    },
+    "scatter": {
+      "max_points": 60
+    },
+    "scoreboard": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "section": {
       "badge": 32,
       "icon": 32,
       "subtitle": 120,
       "title": 64
+    },
+    "sensor_strip": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "sleep_stages": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "social_post": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "spark_list": {
       "max_items": 16,
@@ -422,9 +871,19 @@
       "max_cols": 6,
       "max_rows": 25
     },
+    "thermostat": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "ticker_strip": {
       "max_items": 16,
       "max_sparkline": 24
+    },
+    "ticket_qr": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
     },
     "timeline": {
       "max_items": 30,
@@ -432,50 +891,185 @@
       "time": 32,
       "title": 120
     },
+    "token_usage": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "topology": {
+      "max_edges": 20,
+      "max_nodes": 12
+    },
+    "trade_tape": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "training_loss": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "transit_route": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "treemap": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "vehicle_status": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "video_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "vitals_card": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
     "waterfall": {
       "max_items": 12
     },
     "weather": {
       "max_forecast": 10,
       "max_metrics": 6
+    },
+    "workout_summary": {
+      "max_items": 24,
+      "subtitle": 160,
+      "title": 96
+    },
+    "year_heatmap": {
+      "max_values": 182
     }
   },
   "block_type_aliases": {
+    "alert": "alert_banner",
+    "approval": "approval_card",
+    "arena": "model_arena",
+    "attachment": "file_attachment",
     "attributes": "kv_grid",
+    "audio": "audio_player",
+    "batteries": "battery_pack",
+    "bill": "receipt",
+    "blockquote": "quote",
     "boarding_pass": "flight",
     "bookmark": "link_card",
+    "box_plot": "boxplot",
+    "breadth": "market_breadth",
     "bridge": "waterfall",
+    "bubble": "scatter",
+    "budget": "budget_envelope",
+    "car_status": "vehicle_status",
+    "cctv": "camera_snapshot",
+    "chat": "chat_preview",
     "chips": "badges",
     "code_diff": "diff",
     "column": "stack",
+    "comparison_bar": "mirror_bar",
+    "confusion_matrix": "eval_matrix",
+    "contrib_heatmap": "year_heatmap",
+    "conversation": "chat_preview",
+    "conversion": "funnel",
+    "coupon": "coupon_pass",
     "depth": "order_book",
+    "dividend": "earnings_event",
+    "earnings": "earnings_event",
     "embed": "link_card",
+    "ev_status": "vehicle_status",
+    "express": "package_tracker",
+    "fear_greed": "market_breadth",
+    "file": "file_attachment",
+    "flow": "sankey",
     "forecast": "weather",
+    "funding": "funding_rate",
+    "futures": "position_card",
     "habit_calendar": "calendar_grid",
+    "hero_banner": "banner",
     "holdings": "allocation",
+    "hotel": "hotel_booking",
+    "hvac": "thermostat",
+    "incident": "incident_card",
+    "inventory": "inventory_grid",
+    "invoice": "receipt",
     "itinerary": "flight",
+    "kanban": "kanban_mini",
     "kline": "candlestick",
     "kv": "metrics",
+    "llm_usage": "token_usage",
+    "location": "map_pin",
+    "loss_curve": "training_loss",
+    "macros": "nutrition_macros",
+    "map": "map_pin",
+    "match_score": "scoreboard",
+    "medication": "medication_tracker",
+    "meeting": "meeting_card",
     "ohlc": "candlestick",
+    "order": "order_card",
     "orderbook": "order_book",
+    "otp": "otp_code",
+    "pass_qr": "ticket_qr",
     "patch": "diff",
     "pills": "badges",
+    "pipeline_gantt": "gantt",
+    "podcast": "audio_player",
+    "poll": "poll_results",
     "portfolio": "allocation",
+    "position": "position_card",
+    "post": "social_post",
+    "postmortem": "incident_card",
     "preview_card": "link_card",
+    "price_trend": "price_history",
     "properties": "kv_grid",
+    "pull_request": "pr_card",
+    "qr_ticket": "ticket_qr",
+    "quotas": "quota_bars",
     "quote_strip": "ticker_strip",
+    "ranking": "leaderboard",
+    "ratings": "rating_summary",
+    "release_card": "pr_card",
     "schedule": "calendar_grid",
+    "sensors": "sensor_strip",
+    "service_map": "topology",
+    "shipment": "package_tracker",
+    "sku_stock": "inventory_grid",
+    "sleep": "sleep_stages",
     "snippet": "code",
+    "solar_flow": "energy_flow",
     "sparklines": "spark_list",
     "spider": "radar",
+    "ssl_expiry": "cert_expiry",
     "tags": "badges",
+    "tape": "trade_tape",
     "target_bars": "bullet",
     "tasks": "checklist",
     "ticker": "ticker_strip",
     "todo": "checklist",
+    "tokens": "token_usage",
+    "tool_calls": "agent_trace",
+    "trace_tree": "agent_trace",
+    "trace_waterfall": "gantt",
+    "trades": "trade_tape",
+    "transit": "transit_route",
+    "tree_map": "treemap",
     "trend_list": "spark_list",
     "trip": "flight",
-    "vstack": "stack"
+    "tweet": "social_post",
+    "verification_code": "otp_code",
+    "video": "video_card",
+    "vitals": "vitals_card",
+    "vocab_card": "flashcard",
+    "voucher": "coupon_pass",
+    "vstack": "stack",
+    "workout": "workout_summary"
   },
   "block_types": [
     "metrics",
@@ -521,9 +1115,170 @@
     "flight",
     "calendar_grid",
     "link_card",
-    "badges"
+    "badges",
+    "trade_tape",
+    "position_card",
+    "market_breadth",
+    "funding_rate",
+    "receipt",
+    "budget_envelope",
+    "earnings_event",
+    "token_usage",
+    "agent_trace",
+    "model_arena",
+    "eval_matrix",
+    "training_loss",
+    "chat_preview",
+    "topology",
+    "gantt",
+    "alert_banner",
+    "cert_expiry",
+    "pr_card",
+    "quota_bars",
+    "incident_card",
+    "treemap",
+    "funnel",
+    "scatter",
+    "sankey",
+    "boxplot",
+    "year_heatmap",
+    "mirror_bar",
+    "package_tracker",
+    "order_card",
+    "price_history",
+    "inventory_grid",
+    "coupon_pass",
+    "thermostat",
+    "energy_flow",
+    "battery_pack",
+    "vehicle_status",
+    "camera_snapshot",
+    "sensor_strip",
+    "vitals_card",
+    "sleep_stages",
+    "workout_summary",
+    "medication_tracker",
+    "nutrition_macros",
+    "scoreboard",
+    "audio_player",
+    "video_card",
+    "rating_summary",
+    "leaderboard",
+    "map_pin",
+    "transit_route",
+    "hotel_booking",
+    "ticket_qr",
+    "approval_card",
+    "meeting_card",
+    "poll_results",
+    "social_post",
+    "flashcard",
+    "kanban_mini",
+    "otp_code",
+    "file_attachment",
+    "quote",
+    "banner"
   ],
   "blocks_spec": {
+    "agent_trace": {
+      "field_aliases": {
+        "items": [
+          "steps",
+          "calls"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "AgentTraceBlockView",
+        "web_css_class": "v4-agent-trace"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "alert_banner": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "AlertBannerBlockView",
+        "web_css_class": "v4-alert-banner"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "allocation": {
       "color_schemes": [
         "us",
@@ -560,6 +1315,100 @@
       ],
       "widget_supported": false
     },
+    "approval_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ApprovalCardBlockView",
+        "web_css_class": "v4-approval-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "audio_player": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "AudioPlayerBlockView",
+        "web_css_class": "v4-audio-player"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "badges": {
       "field_aliases": {
         "items": [
@@ -587,6 +1436,53 @@
       ],
       "widget_supported": false
     },
+    "banner": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "BannerBlockView",
+        "web_css_class": "v4-banner"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "bar_stack": {
       "field_aliases": {},
       "limits": {
@@ -607,6 +1503,58 @@
       "required": [
         "type",
         "segments"
+      ],
+      "widget_supported": false
+    },
+    "battery_pack": {
+      "field_aliases": {
+        "items": [
+          "devices",
+          "cells"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "BatteryPackBlockView",
+        "web_css_class": "v4-battery-pack"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -642,6 +1590,105 @@
       "requires_any_of_content": [
         "translation",
         "original"
+      ],
+      "widget_supported": false
+    },
+    "boxplot": {
+      "field_aliases": {
+        "items": [
+          "series",
+          "groups"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "BoxplotBlockView",
+        "web_css_class": "v4-boxplot"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "budget_envelope": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "BudgetEnvelopeBlockView",
+        "web_css_class": "v4-budget-envelope"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -729,6 +1776,53 @@
       ],
       "widget_supported": false
     },
+    "camera_snapshot": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "CameraSnapshotBlockView",
+        "web_css_class": "v4-camera-snapshot"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "candlestick": {
       "color_schemes": [
         "us",
@@ -791,6 +1885,58 @@
       ],
       "widget_supported": false
     },
+    "cert_expiry": {
+      "field_aliases": {
+        "items": [
+          "certs",
+          "domains"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "CertExpiryBlockView",
+        "web_css_class": "v4-cert-expiry"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "chart": {
       "field_aliases": {},
       "kinds": [
@@ -826,6 +1972,58 @@
       "required": [
         "type",
         "series"
+      ],
+      "widget_supported": false
+    },
+    "chat_preview": {
+      "field_aliases": {
+        "items": [
+          "messages",
+          "turns"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ChatPreviewBlockView",
+        "web_css_class": "v4-chat-preview"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -928,6 +2126,53 @@
       ],
       "widget_supported": false
     },
+    "coupon_pass": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "CouponPassBlockView",
+        "web_css_class": "v4-coupon-pass"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "diff": {
       "field_aliases": {
         "lines": [
@@ -1013,6 +2258,239 @@
       ],
       "widget_supported": false
     },
+    "earnings_event": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "EarningsEventBlockView",
+        "web_css_class": "v4-earnings-event"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "energy_flow": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "EnergyFlowBlockView",
+        "web_css_class": "v4-energy-flow"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "eval_matrix": {
+      "field_aliases": {},
+      "limits": {
+        "max_size": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "EvalMatrixBlockView",
+        "web_css_class": "v4-eval-matrix"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "file_attachment": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "FileAttachmentBlockView",
+        "web_css_class": "v4-file-attachment"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "flashcard": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "FlashcardBlockView",
+        "web_css_class": "v4-flashcard"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "flight": {
       "field_aliases": {
         "from_code": [
@@ -1058,6 +2536,110 @@
       ],
       "widget_supported": false
     },
+    "funding_rate": {
+      "field_aliases": {
+        "items": [
+          "rates",
+          "rows"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "FundingRateBlockView",
+        "web_css_class": "v4-funding-rate"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "funnel": {
+      "field_aliases": {
+        "items": [
+          "stages",
+          "steps"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "FunnelBlockView",
+        "web_css_class": "v4-funnel"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "gallery": {
       "field_aliases": {
         "caption": [
@@ -1099,6 +2681,58 @@
         "urls"
       ],
       "url_policy": "http(s) or local /media/<hash>.<ext>; invalid URLs dropped and de-duplicated",
+      "widget_supported": false
+    },
+    "gantt": {
+      "field_aliases": {
+        "items": [
+          "spans",
+          "tasks"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "GanttBlockView",
+        "web_css_class": "v4-gantt"
+      },
+      "required": [
+        "type"
+      ],
       "widget_supported": false
     },
     "gauge": {
@@ -1186,6 +2820,53 @@
       ],
       "widget_supported": false
     },
+    "hotel_booking": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "HotelBookingBlockView",
+        "web_css_class": "v4-hotel-booking"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "html": {
       "client_difference": "Web 区分 inline / sandbox；iOS 统一 WKWebView 且禁用 JavaScript",
       "field_aliases": {
@@ -1214,6 +2895,157 @@
       "whitelist_ref": "html_whitelist",
       "widget_supported": false
     },
+    "incident_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "IncidentCardBlockView",
+        "web_css_class": "v4-incident-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "inventory_grid": {
+      "field_aliases": {
+        "items": [
+          "skus",
+          "products"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "InventoryGridBlockView",
+        "web_css_class": "v4-inventory-grid"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "kanban_mini": {
+      "field_aliases": {
+        "items": [
+          "columns",
+          "lanes"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "KanbanMiniBlockView",
+        "web_css_class": "v4-kanban-mini"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "kv_grid": {
       "field_aliases": {
         "items": [
@@ -1239,6 +3071,58 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "leaderboard": {
+      "field_aliases": {
+        "items": [
+          "entries",
+          "rows"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "LeaderboardBlockView",
+        "web_css_class": "v4-leaderboard"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1308,6 +3192,53 @@
       ],
       "widget_supported": false
     },
+    "map_pin": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "MapPinBlockView",
+        "web_css_class": "v4-map-pin"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "markdown": {
       "field_aliases": {
         "text": [
@@ -1333,6 +3264,152 @@
         "代码块",
         "分割线",
         "图片"
+      ],
+      "widget_supported": false
+    },
+    "market_breadth": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "MarketBreadthBlockView",
+        "web_css_class": "v4-market-breadth"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "medication_tracker": {
+      "field_aliases": {
+        "items": [
+          "doses",
+          "meds"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "MedicationTrackerBlockView",
+        "web_css_class": "v4-medication-tracker"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "meeting_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "MeetingCardBlockView",
+        "web_css_class": "v4-meeting-card"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1382,6 +3459,110 @@
       ],
       "widget_supported": false
     },
+    "mirror_bar": {
+      "field_aliases": {
+        "items": [
+          "rows",
+          "pairs"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "MirrorBarBlockView",
+        "web_css_class": "v4-mirror-bar"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "model_arena": {
+      "field_aliases": {
+        "items": [
+          "models",
+          "rows"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ModelArenaBlockView",
+        "web_css_class": "v4-model-arena"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "node_grid": {
       "field_aliases": {},
       "limits": {
@@ -1406,6 +3587,58 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "nutrition_macros": {
+      "field_aliases": {
+        "items": [
+          "macros",
+          "nutrients"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "NutritionMacrosBlockView",
+        "web_css_class": "v4-nutrition-macros"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1448,6 +3681,348 @@
       ],
       "widget_supported": false
     },
+    "order_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "OrderCardBlockView",
+        "web_css_class": "v4-order-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "otp_code": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "OtpCodeBlockView",
+        "web_css_class": "v4-otp-code"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "package_tracker": {
+      "field_aliases": {
+        "items": [
+          "events",
+          "stops"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "PackageTrackerBlockView",
+        "web_css_class": "v4-package-tracker"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "poll_results": {
+      "field_aliases": {
+        "items": [
+          "options",
+          "choices"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "PollResultsBlockView",
+        "web_css_class": "v4-poll-results"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "position_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "PositionCardBlockView",
+        "web_css_class": "v4-position-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "pr_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "PrCardBlockView",
+        "web_css_class": "v4-pr-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "price_history": {
+      "field_aliases": {
+        "values": [
+          "prices",
+          "points"
+        ]
+      },
+      "limits": {
+        "max_values": 90
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "PriceHistoryBlockView",
+        "web_css_class": "v4-price-history"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "progress": {
       "accepts": [
         "object",
@@ -1481,6 +4056,105 @@
         "type"
       ],
       "widget_supported": true
+    },
+    "quota_bars": {
+      "field_aliases": {
+        "items": [
+          "quotas",
+          "resources"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "QuotaBarsBlockView",
+        "web_css_class": "v4-quota-bars"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "quote": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "QuoteBlockView",
+        "web_css_class": "v4-quote"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
     },
     "radar": {
       "field_aliases": {
@@ -1539,6 +4213,110 @@
       ],
       "widget_supported": false
     },
+    "rating_summary": {
+      "field_aliases": {
+        "items": [
+          "bars",
+          "breakdown"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "RatingSummaryBlockView",
+        "web_css_class": "v4-rating-summary"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "receipt": {
+      "field_aliases": {
+        "items": [
+          "lines",
+          "entries"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ReceiptBlockView",
+        "web_css_class": "v4-receipt"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "rings": {
       "field_aliases": {},
       "limits": {
@@ -1591,6 +4369,153 @@
       ],
       "widget_supported": false
     },
+    "sankey": {
+      "field_aliases": {
+        "links": [
+          "edges",
+          "flows"
+        ]
+      },
+      "limits": {
+        "max_links": 24
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "SankeyBlockView",
+        "web_css_class": "v4-sankey"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "scatter": {
+      "field_aliases": {
+        "points": [
+          "items",
+          "data"
+        ]
+      },
+      "limits": {
+        "max_points": 60
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ScatterBlockView",
+        "web_css_class": "v4-scatter"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "scoreboard": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ScoreboardBlockView",
+        "web_css_class": "v4-scoreboard"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "section": {
       "field_aliases": {},
       "limits": {
@@ -1617,6 +4542,157 @@
       "required": [
         "type",
         "title"
+      ],
+      "widget_supported": false
+    },
+    "sensor_strip": {
+      "field_aliases": {
+        "items": [
+          "sensors",
+          "readings"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "SensorStripBlockView",
+        "web_css_class": "v4-sensor-strip"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "sleep_stages": {
+      "field_aliases": {
+        "items": [
+          "stages",
+          "segments"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "SleepStagesBlockView",
+        "web_css_class": "v4-sleep-stages"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "social_post": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "SocialPostBlockView",
+        "web_css_class": "v4-social-post"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1785,6 +4861,53 @@
       ],
       "widget_supported": false
     },
+    "thermostat": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "ThermostatBlockView",
+        "web_css_class": "v4-thermostat"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "ticker_strip": {
       "color_schemes": [
         "us",
@@ -1815,6 +4938,53 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "ticket_qr": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TicketQrBlockView",
+        "web_css_class": "v4-ticket-qr"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1853,6 +5023,448 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "token_usage": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TokenUsageBlockView",
+        "web_css_class": "v4-token-usage"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "topology": {
+      "field_aliases": {},
+      "limits": {
+        "max_edges": 20,
+        "max_nodes": 12
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TopologyBlockView",
+        "web_css_class": "v4-topology"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "trade_tape": {
+      "field_aliases": {
+        "items": [
+          "trades",
+          "rows"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TradeTapeBlockView",
+        "web_css_class": "v4-trade-tape"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "training_loss": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TrainingLossBlockView",
+        "web_css_class": "v4-training-loss"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "transit_route": {
+      "field_aliases": {
+        "items": [
+          "legs",
+          "steps"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TransitRouteBlockView",
+        "web_css_class": "v4-transit-route"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "treemap": {
+      "field_aliases": {
+        "items": [
+          "nodes",
+          "tiles"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "TreemapBlockView",
+        "web_css_class": "v4-treemap"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "vehicle_status": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "VehicleStatusBlockView",
+        "web_css_class": "v4-vehicle-status"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "video_card": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "VideoCardBlockView",
+        "web_css_class": "v4-video-card"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "vitals_card": {
+      "field_aliases": {
+        "items": [
+          "metrics",
+          "readings"
+        ]
+      },
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "VitalsCardBlockView",
+        "web_css_class": "v4-vitals-card"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -1921,6 +5533,103 @@
       "required": [
         "type",
         "temp"
+      ],
+      "widget_supported": false
+    },
+    "workout_summary": {
+      "field_aliases": {},
+      "limits": {
+        "max_items": 24,
+        "subtitle": 160,
+        "title": 96
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "WorkoutSummaryBlockView",
+        "web_css_class": "v4-workout-summary"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
+    "year_heatmap": {
+      "field_aliases": {
+        "values": [
+          "levels",
+          "days"
+        ]
+      },
+      "limits": {
+        "max_values": 182
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "subtitle",
+        "value",
+        "unit",
+        "badge",
+        "status",
+        "tone",
+        "icon",
+        "url",
+        "image",
+        "code",
+        "note",
+        "footer",
+        "color_scheme",
+        "height",
+        "progress",
+        "metrics",
+        "items",
+        "tags",
+        "values",
+        "labels",
+        "points",
+        "nodes",
+        "edges",
+        "links"
+      ],
+      "renderers": {
+        "ios_view": "YearHeatmapBlockView",
+        "web_css_class": "v4-year-heatmap"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     }
@@ -2020,7 +5729,69 @@
         "flight",
         "calendar_grid",
         "link_card",
-        "badges"
+        "badges",
+        "trade_tape",
+        "position_card",
+        "market_breadth",
+        "funding_rate",
+        "receipt",
+        "budget_envelope",
+        "earnings_event",
+        "token_usage",
+        "agent_trace",
+        "model_arena",
+        "eval_matrix",
+        "training_loss",
+        "chat_preview",
+        "topology",
+        "gantt",
+        "alert_banner",
+        "cert_expiry",
+        "pr_card",
+        "quota_bars",
+        "incident_card",
+        "treemap",
+        "funnel",
+        "scatter",
+        "sankey",
+        "boxplot",
+        "year_heatmap",
+        "mirror_bar",
+        "package_tracker",
+        "order_card",
+        "price_history",
+        "inventory_grid",
+        "coupon_pass",
+        "thermostat",
+        "energy_flow",
+        "battery_pack",
+        "vehicle_status",
+        "camera_snapshot",
+        "sensor_strip",
+        "vitals_card",
+        "sleep_stages",
+        "workout_summary",
+        "medication_tracker",
+        "nutrition_macros",
+        "scoreboard",
+        "audio_player",
+        "video_card",
+        "rating_summary",
+        "leaderboard",
+        "map_pin",
+        "transit_route",
+        "hotel_booking",
+        "ticket_qr",
+        "approval_card",
+        "meeting_card",
+        "poll_results",
+        "social_post",
+        "flashcard",
+        "kanban_mini",
+        "otp_code",
+        "file_attachment",
+        "quote",
+        "banner"
       ],
       "html_modes": [
         "inline",
@@ -2096,7 +5867,69 @@
         "flight",
         "calendar_grid",
         "link_card",
-        "badges"
+        "badges",
+        "trade_tape",
+        "position_card",
+        "market_breadth",
+        "funding_rate",
+        "receipt",
+        "budget_envelope",
+        "earnings_event",
+        "token_usage",
+        "agent_trace",
+        "model_arena",
+        "eval_matrix",
+        "training_loss",
+        "chat_preview",
+        "topology",
+        "gantt",
+        "alert_banner",
+        "cert_expiry",
+        "pr_card",
+        "quota_bars",
+        "incident_card",
+        "treemap",
+        "funnel",
+        "scatter",
+        "sankey",
+        "boxplot",
+        "year_heatmap",
+        "mirror_bar",
+        "package_tracker",
+        "order_card",
+        "price_history",
+        "inventory_grid",
+        "coupon_pass",
+        "thermostat",
+        "energy_flow",
+        "battery_pack",
+        "vehicle_status",
+        "camera_snapshot",
+        "sensor_strip",
+        "vitals_card",
+        "sleep_stages",
+        "workout_summary",
+        "medication_tracker",
+        "nutrition_macros",
+        "scoreboard",
+        "audio_player",
+        "video_card",
+        "rating_summary",
+        "leaderboard",
+        "map_pin",
+        "transit_route",
+        "hotel_booking",
+        "ticket_qr",
+        "approval_card",
+        "meeting_card",
+        "poll_results",
+        "social_post",
+        "flashcard",
+        "kanban_mini",
+        "otp_code",
+        "file_attachment",
+        "quote",
+        "banner"
       ],
       "html_modes": [
         "inline",
@@ -2134,7 +5967,21 @@
           "bullet",
           "weather",
           "flight",
-          "badges"
+          "badges",
+          "position_card",
+          "market_breadth",
+          "budget_envelope",
+          "token_usage",
+          "alert_banner",
+          "package_tracker",
+          "thermostat",
+          "battery_pack",
+          "vehicle_status",
+          "vitals_card",
+          "scoreboard",
+          "meeting_card",
+          "otp_code",
+          "banner"
         ],
         "tier3_summary_fallback": [
           "callout",
@@ -2143,7 +5990,20 @@
           "markdown",
           "checklist",
           "kv_grid",
-          "link_card"
+          "link_card",
+          "receipt",
+          "earnings_event",
+          "pr_card",
+          "incident_card",
+          "order_card",
+          "coupon_pass",
+          "workout_summary",
+          "medication_tracker",
+          "hotel_booking",
+          "approval_card",
+          "social_post",
+          "file_attachment",
+          "quote"
         ],
         "tier4_forbidden": [
           "html",
@@ -2160,7 +6020,42 @@
           "waterfall",
           "diff",
           "code",
-          "calendar_grid"
+          "calendar_grid",
+          "trade_tape",
+          "funding_rate",
+          "agent_trace",
+          "model_arena",
+          "eval_matrix",
+          "training_loss",
+          "chat_preview",
+          "topology",
+          "gantt",
+          "cert_expiry",
+          "quota_bars",
+          "treemap",
+          "funnel",
+          "scatter",
+          "sankey",
+          "boxplot",
+          "year_heatmap",
+          "mirror_bar",
+          "price_history",
+          "inventory_grid",
+          "energy_flow",
+          "camera_snapshot",
+          "sensor_strip",
+          "sleep_stages",
+          "nutrition_macros",
+          "audio_player",
+          "video_card",
+          "rating_summary",
+          "leaderboard",
+          "map_pin",
+          "transit_route",
+          "ticket_qr",
+          "poll_results",
+          "flashcard",
+          "kanban_mini"
         ],
         "transparent_containers": [
           "section",
@@ -2317,7 +6212,69 @@
         "flight",
         "calendar_grid",
         "link_card",
-        "badges"
+        "badges",
+        "trade_tape",
+        "position_card",
+        "market_breadth",
+        "funding_rate",
+        "receipt",
+        "budget_envelope",
+        "earnings_event",
+        "token_usage",
+        "agent_trace",
+        "model_arena",
+        "eval_matrix",
+        "training_loss",
+        "chat_preview",
+        "topology",
+        "gantt",
+        "alert_banner",
+        "cert_expiry",
+        "pr_card",
+        "quota_bars",
+        "incident_card",
+        "treemap",
+        "funnel",
+        "scatter",
+        "sankey",
+        "boxplot",
+        "year_heatmap",
+        "mirror_bar",
+        "package_tracker",
+        "order_card",
+        "price_history",
+        "inventory_grid",
+        "coupon_pass",
+        "thermostat",
+        "energy_flow",
+        "battery_pack",
+        "vehicle_status",
+        "camera_snapshot",
+        "sensor_strip",
+        "vitals_card",
+        "sleep_stages",
+        "workout_summary",
+        "medication_tracker",
+        "nutrition_macros",
+        "scoreboard",
+        "audio_player",
+        "video_card",
+        "rating_summary",
+        "leaderboard",
+        "map_pin",
+        "transit_route",
+        "hotel_booking",
+        "ticket_qr",
+        "approval_card",
+        "meeting_card",
+        "poll_results",
+        "social_post",
+        "flashcard",
+        "kanban_mini",
+        "otp_code",
+        "file_attachment",
+        "quote",
+        "banner"
       ],
       "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
       "notes": "gallery / markdown 只能通过 blocks 数组传入",
@@ -2374,7 +6331,69 @@
         "flight",
         "calendar_grid",
         "link_card",
-        "badges"
+        "badges",
+        "trade_tape",
+        "position_card",
+        "market_breadth",
+        "funding_rate",
+        "receipt",
+        "budget_envelope",
+        "earnings_event",
+        "token_usage",
+        "agent_trace",
+        "model_arena",
+        "eval_matrix",
+        "training_loss",
+        "chat_preview",
+        "topology",
+        "gantt",
+        "alert_banner",
+        "cert_expiry",
+        "pr_card",
+        "quota_bars",
+        "incident_card",
+        "treemap",
+        "funnel",
+        "scatter",
+        "sankey",
+        "boxplot",
+        "year_heatmap",
+        "mirror_bar",
+        "package_tracker",
+        "order_card",
+        "price_history",
+        "inventory_grid",
+        "coupon_pass",
+        "thermostat",
+        "energy_flow",
+        "battery_pack",
+        "vehicle_status",
+        "camera_snapshot",
+        "sensor_strip",
+        "vitals_card",
+        "sleep_stages",
+        "workout_summary",
+        "medication_tracker",
+        "nutrition_macros",
+        "scoreboard",
+        "audio_player",
+        "video_card",
+        "rating_summary",
+        "leaderboard",
+        "map_pin",
+        "transit_route",
+        "hotel_booking",
+        "ticket_qr",
+        "approval_card",
+        "meeting_card",
+        "poll_results",
+        "social_post",
+        "flashcard",
+        "kanban_mini",
+        "otp_code",
+        "file_attachment",
+        "quote",
+        "banner"
       ],
       "mode": "upsert",
       "top_level_shorthands": [
@@ -2699,7 +6718,7 @@
     "html": 200000,
     "image_caption": 160,
     "max_actions": 8,
-    "max_blocks": 48,
+    "max_blocks": 128,
     "max_candle_markers": 24,
     "max_candle_overlays": 8,
     "max_candle_refs": 6,

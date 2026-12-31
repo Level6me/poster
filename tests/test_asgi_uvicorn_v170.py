@@ -172,7 +172,7 @@ class TestModularSplitContract(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Golden payloads drift: {proc.stdout}\n{proc.stderr}")
-        self.assertIn("GOLDEN_OK: 44 block types verified", proc.stdout)
+        self.assertIn("GOLDEN_OK: 106 block types verified", proc.stdout)
 
 
 if __name__ == "__main__":

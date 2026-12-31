@@ -58,7 +58,7 @@ class PushSchemaContractTests(unittest.TestCase):
         self.assertEqual(c["schema_version"], schema.PUSH_SCHEMA_VERSION)
         self.assertEqual(c["spec"], "poster.push.v1")
         self.assertEqual(list(schema.VALID_BLOCK_TYPES), c["block_types"])
-        self.assertEqual(len(c["block_types"]), 44)
+        self.assertEqual(len(c["block_types"]), 106)
         self.assertEqual(set(c["blocks_spec"]), set(c["block_types"]))
         self.assertEqual(set(c["block_limits"]), set(c["block_types"]))
         self.assertEqual(set(c["block_field_aliases"]), set(c["block_types"]))
@@ -351,6 +351,14 @@ class PushSchemaContractTests(unittest.TestCase):
                 {"type": "badges", "items": [{"label": "OK", "tone": "success"}]},
                 lambda b: b["items"][0]["label"] == "OK",
             ),
+            *[
+                (
+                    v4_t,
+                    {"type": v4_t, "title": f"Sample {v4_t}", "value": "42"},
+                    lambda b, _t=v4_t: b["title"] == f"Sample {_t}" and b["value"] == "42",
+                )
+                for v4_t in schema.BLOCKS_V4_TYPES
+            ],
         ]
         self.assertEqual([name for name, _, _ in cases], list(self.contract["block_types"]))
         for btype, raw, check in cases:

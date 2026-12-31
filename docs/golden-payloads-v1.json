@@ -43,7 +43,69 @@
     "flight",
     "calendar_grid",
     "link_card",
-    "badges"
+    "badges",
+    "trade_tape",
+    "position_card",
+    "market_breadth",
+    "funding_rate",
+    "receipt",
+    "budget_envelope",
+    "earnings_event",
+    "token_usage",
+    "agent_trace",
+    "model_arena",
+    "eval_matrix",
+    "training_loss",
+    "chat_preview",
+    "topology",
+    "gantt",
+    "alert_banner",
+    "cert_expiry",
+    "pr_card",
+    "quota_bars",
+    "incident_card",
+    "treemap",
+    "funnel",
+    "scatter",
+    "sankey",
+    "boxplot",
+    "year_heatmap",
+    "mirror_bar",
+    "package_tracker",
+    "order_card",
+    "price_history",
+    "inventory_grid",
+    "coupon_pass",
+    "thermostat",
+    "energy_flow",
+    "battery_pack",
+    "vehicle_status",
+    "camera_snapshot",
+    "sensor_strip",
+    "vitals_card",
+    "sleep_stages",
+    "workout_summary",
+    "medication_tracker",
+    "nutrition_macros",
+    "scoreboard",
+    "audio_player",
+    "video_card",
+    "rating_summary",
+    "leaderboard",
+    "map_pin",
+    "transit_route",
+    "hotel_booking",
+    "ticket_qr",
+    "approval_card",
+    "meeting_card",
+    "poll_results",
+    "social_post",
+    "flashcard",
+    "kanban_mini",
+    "otp_code",
+    "file_attachment",
+    "quote",
+    "banner"
   ],
   "messages": [
     {
@@ -1044,6 +1106,1204 @@
           ],
           "title": "状态标签",
           "type": "badges"
+        },
+        {
+          "id": "b_trade_tape",
+          "items": [
+            {
+              "secondary": "0.82",
+              "status": "buy",
+              "timestamp": "10:30:01",
+              "value": "96241.5"
+            },
+            {
+              "secondary": "1.45",
+              "status": "sell",
+              "timestamp": "10:30:00",
+              "value": "96240.0"
+            }
+          ],
+          "title": "BTC/USDT 逐笔成交",
+          "tone": "accent",
+          "type": "trade_tape"
+        },
+        {
+          "badge": "10x",
+          "delta": "+18.4%",
+          "id": "b_position_card",
+          "metrics": [
+            {
+              "label": "开仓价",
+              "value": "94,200"
+            },
+            {
+              "label": "标记价",
+              "value": "96,240"
+            },
+            {
+              "label": "强平价",
+              "value": "85,100"
+            }
+          ],
+          "status": "LONG",
+          "title": "BTCUSDT 永续",
+          "tone": "success",
+          "type": "position_card",
+          "value": "+$1,840"
+        },
+        {
+          "id": "b_market_breadth",
+          "num": 3420.0,
+          "num2": 1480.0,
+          "num3": 210.0,
+          "status": "偏贪婪",
+          "title": "A 股市场情绪",
+          "tone": "success",
+          "type": "market_breadth",
+          "value": "68"
+        },
+        {
+          "id": "b_funding_rate",
+          "items": [
+            {
+              "label": "BTC",
+              "secondary": "4h 后结算",
+              "tone": "success",
+              "value": "+0.012%"
+            },
+            {
+              "label": "ETH",
+              "secondary": "4h 后结算",
+              "tone": "danger",
+              "value": "-0.004%"
+            }
+          ],
+          "title": "永续资金费率",
+          "tone": "accent",
+          "type": "funding_rate"
+        },
+        {
+          "badge": "Apple Pay",
+          "footer": "2026-12-31 10:15",
+          "id": "b_receipt",
+          "items": [
+            {
+              "label": "MacBook Air M4",
+              "value": "¥8,999.00"
+            }
+          ],
+          "title": "Apple Store 在线商店",
+          "tone": "accent",
+          "type": "receipt",
+          "value": "¥8,999.00"
+        },
+        {
+          "id": "b_budget_envelope",
+          "note": "剩余 ¥820 · 日均可花 ¥82",
+          "progress": 0.727,
+          "secondary_value": "¥3,000",
+          "title": "12 月餐饮预算",
+          "tone": "accent",
+          "type": "budget_envelope",
+          "value": "¥2,180"
+        },
+        {
+          "badge": "盘后",
+          "delta": "预期 $0.84 (+5.9%)",
+          "footer": "2027-02-26",
+          "id": "b_earnings_event",
+          "title": "NVDA Q4 财报",
+          "tone": "success",
+          "type": "earnings_event",
+          "value": "EPS $0.89"
+        },
+        {
+          "id": "b_token_usage",
+          "num": 1240000.0,
+          "num2": 310000.0,
+          "num3": 680000.0,
+          "progress": 0.55,
+          "title": "Claude / Gemini 今日用量",
+          "tone": "indigo",
+          "type": "token_usage",
+          "value": "$4.82"
+        },
+        {
+          "id": "b_agent_trace",
+          "items": [
+            {
+              "label": "read_file",
+              "status": "ok",
+              "subtitle": "poster/schema.py",
+              "value": "12ms"
+            },
+            {
+              "label": "run_tests",
+              "status": "ok",
+              "subtitle": "273 passed",
+              "value": "41s"
+            }
+          ],
+          "title": "Agent 执行链路",
+          "tone": "accent",
+          "type": "agent_trace"
+        },
+        {
+          "id": "b_model_arena",
+          "items": [
+            {
+              "label": "Gemini Pro",
+              "num": 94.2,
+              "secondary": "0.4s · 118 tok/s",
+              "tone": "accent",
+              "value": "94.2"
+            },
+            {
+              "label": "Claude Sonnet",
+              "num": 92.8,
+              "secondary": "0.6s · 86 tok/s",
+              "tone": "indigo",
+              "value": "92.8"
+            }
+          ],
+          "title": "模型推理横评",
+          "tone": "accent",
+          "type": "model_arena"
+        },
+        {
+          "id": "b_eval_matrix",
+          "matrix": [
+            [
+              92.0,
+              5.0,
+              3.0
+            ],
+            [
+              4.0,
+              94.0,
+              2.0
+            ],
+            [
+              2.0,
+              3.0,
+              95.0
+            ]
+          ],
+          "tags": [
+            "查询",
+            "执行",
+            "闲聊"
+          ],
+          "title": "意图分类混淆矩阵",
+          "tone": "accent",
+          "type": "eval_matrix"
+        },
+        {
+          "id": "b_training_loss",
+          "subtitle": "Epoch 3/5 · GPU 94%",
+          "title": "LoRA 微调 Loss",
+          "tone": "purple",
+          "type": "training_loss",
+          "value": "0.184",
+          "values": [
+            1.42,
+            0.91,
+            0.54,
+            0.31,
+            0.184
+          ],
+          "values2": [
+            1.5,
+            0.98,
+            0.62,
+            0.38,
+            0.24
+          ]
+        },
+        {
+          "id": "b_chat_preview",
+          "items": [
+            {
+              "label": "user",
+              "subtitle": "当前支持多少种组件？"
+            },
+            {
+              "label": "assistant",
+              "subtitle": "已支持 106 种原生 Block 组件。"
+            }
+          ],
+          "title": "对话抽样",
+          "tone": "accent",
+          "type": "chat_preview"
+        },
+        {
+          "edges": [
+            {
+              "from": "gw",
+              "label": "14ms",
+              "to": "api"
+            },
+            {
+              "from": "api",
+              "label": "1ms",
+              "to": "db"
+            }
+          ],
+          "id": "b_topology",
+          "nodes": [
+            {
+              "id": "gw",
+              "label": "CF Edge",
+              "status": "ok",
+              "value": "14ms"
+            },
+            {
+              "id": "api",
+              "label": "Poster Core",
+              "status": "ok",
+              "value": "6ms"
+            },
+            {
+              "id": "db",
+              "label": "SQLite WAL",
+              "status": "ok",
+              "value": "1ms"
+            }
+          ],
+          "title": "核心服务拓扑",
+          "tone": "accent",
+          "type": "topology"
+        },
+        {
+          "id": "b_gantt",
+          "items": [
+            {
+              "label": "Checkout",
+              "num2": 8.0,
+              "num3": 0.0,
+              "tone": "accent",
+              "value": "8s"
+            },
+            {
+              "label": "Unit Test",
+              "num2": 49.0,
+              "num3": 8.0,
+              "tone": "success",
+              "value": "41s"
+            },
+            {
+              "label": "Publish",
+              "num2": 62.0,
+              "num3": 49.0,
+              "tone": "indigo",
+              "value": "13s"
+            }
+          ],
+          "title": "CI Pipeline 耗时",
+          "tone": "accent",
+          "type": "gantt",
+          "value": "62s"
+        },
+        {
+          "badge": "P1",
+          "footer": "值班：On-Call · SLA 15m",
+          "id": "b_alert_banner",
+          "status": "处理中",
+          "subtitle": "根分区使用率 86%，请清理旧镜像",
+          "title": "KR-Seoul 节点磁盘水位预警",
+          "tone": "danger",
+          "type": "alert_banner"
+        },
+        {
+          "id": "b_cert_expiry",
+          "items": [
+            {
+              "label": "poster.level6.me",
+              "num": 74.0,
+              "num2": 90.0,
+              "tone": "success",
+              "value": "74 天"
+            },
+            {
+              "label": "relay.level6.me",
+              "num": 12.0,
+              "num2": 90.0,
+              "tone": "warning",
+              "value": "12 天"
+            }
+          ],
+          "title": "TLS 证书到期巡检",
+          "tone": "accent",
+          "type": "cert_expiry"
+        },
+        {
+          "badge": "feat/v4 → main",
+          "id": "b_pr_card",
+          "num3": 3240.0,
+          "num4": 48.0,
+          "status": "Merged",
+          "subtitle": "CI Passed · 2 Approvals",
+          "title": "feat: Blocks v4 106 components",
+          "tone": "purple",
+          "type": "pr_card"
+        },
+        {
+          "id": "b_quota_bars",
+          "items": [
+            {
+              "label": "带宽月配额",
+              "num": 62.0,
+              "tone": "accent",
+              "value": "620 GB / 1 TB"
+            },
+            {
+              "label": "KV 写入",
+              "num": 88.0,
+              "tone": "warning",
+              "value": "88k / 100k"
+            }
+          ],
+          "title": "云资源配额",
+          "tone": "accent",
+          "type": "quota_bars"
+        },
+        {
+          "id": "b_incident_card",
+          "metrics": [
+            {
+              "label": "MTTD",
+              "value": "1m"
+            },
+            {
+              "label": "MTTR",
+              "value": "4m"
+            },
+            {
+              "label": "影响",
+              "value": "0.2%"
+            }
+          ],
+          "status": "已恢复",
+          "subtitle": "自动退避重试已全部补发",
+          "title": "APNs 偶发 503 抖动",
+          "tone": "success",
+          "type": "incident_card"
+        },
+        {
+          "id": "b_treemap",
+          "items": [
+            {
+              "label": "半导体",
+              "num": 42.0,
+              "tone": "success",
+              "value": "+3.4%"
+            },
+            {
+              "label": "AI 算力",
+              "num": 30.0,
+              "tone": "teal",
+              "value": "+2.1%"
+            },
+            {
+              "label": "能源",
+              "num": 16.0,
+              "tone": "danger",
+              "value": "-1.2%"
+            },
+            {
+              "label": "消费",
+              "num": 12.0,
+              "tone": "accent",
+              "value": "+0.4%"
+            }
+          ],
+          "title": "板块资金热力",
+          "tone": "accent",
+          "type": "treemap"
+        },
+        {
+          "id": "b_funnel",
+          "items": [
+            {
+              "label": "访问落地页",
+              "num": 100.0,
+              "tone": "accent",
+              "value": "12,400"
+            },
+            {
+              "label": "安装 App",
+              "num": 40.0,
+              "tone": "indigo",
+              "value": "4,960"
+            },
+            {
+              "label": "完成推送",
+              "num": 25.0,
+              "tone": "success",
+              "value": "3,100"
+            }
+          ],
+          "title": "新用户转化漏斗",
+          "tone": "accent",
+          "type": "funnel"
+        },
+        {
+          "id": "b_scatter",
+          "points": [
+            {
+              "label": "push",
+              "r": 6.0,
+              "tone": "success",
+              "x": 120.0,
+              "y": 14.0
+            },
+            {
+              "label": "sync",
+              "r": 10.0,
+              "tone": "accent",
+              "x": 450.0,
+              "y": 38.0
+            },
+            {
+              "label": "media",
+              "r": 8.0,
+              "tone": "warning",
+              "x": 820.0,
+              "y": 95.0
+            }
+          ],
+          "title": "接口延迟 vs 吞吐",
+          "tone": "accent",
+          "type": "scatter"
+        },
+        {
+          "edges": [
+            {
+              "from": "API",
+              "to": "APNs",
+              "tone": "accent",
+              "value": 68.0
+            },
+            {
+              "from": "API",
+              "to": "SSE",
+              "tone": "success",
+              "value": 24.0
+            },
+            {
+              "from": "API",
+              "to": "WebPush",
+              "tone": "indigo",
+              "value": 8.0
+            }
+          ],
+          "id": "b_sankey",
+          "title": "推送通道流量分发",
+          "tone": "accent",
+          "type": "sankey"
+        },
+        {
+          "id": "b_boxplot",
+          "items": [
+            {
+              "label": "push",
+              "num": 12.0,
+              "num2": 29.0,
+              "num3": 6.0,
+              "num4": 18.0,
+              "num5": 48.0,
+              "tone": "success"
+            },
+            {
+              "label": "sync",
+              "num": 26.0,
+              "num2": 62.0,
+              "num3": 14.0,
+              "num4": 40.0,
+              "num5": 110.0,
+              "tone": "accent"
+            }
+          ],
+          "title": "API 延迟分位数 (ms)",
+          "tone": "accent",
+          "type": "boxplot"
+        },
+        {
+          "id": "b_year_heatmap",
+          "title": "代码提交热力",
+          "tone": "success",
+          "type": "year_heatmap",
+          "value": "412 次",
+          "values": [
+            0.0,
+            1.0,
+            2.0,
+            3.0,
+            4.0,
+            2.0,
+            1.0,
+            0.0,
+            3.0,
+            4.0,
+            4.0,
+            2.0,
+            1.0,
+            3.0,
+            2.0,
+            0.0,
+            1.0,
+            4.0,
+            3.0,
+            2.0,
+            1.0
+          ]
+        },
+        {
+          "id": "b_mirror_bar",
+          "items": [
+            {
+              "label": "留存率",
+              "num": 68.0,
+              "num2": 61.0,
+              "secondary": "61%",
+              "value": "68%"
+            },
+            {
+              "label": "点击率",
+              "num": 14.0,
+              "num2": 11.0,
+              "secondary": "11%",
+              "value": "14%"
+            }
+          ],
+          "subtitle": "实验组 vs 对照组",
+          "title": "A/B 版本核心指标",
+          "tone": "accent",
+          "type": "mirror_bar"
+        },
+        {
+          "badge": "SF1498201938",
+          "id": "b_package_tracker",
+          "items": [
+            {
+              "active": true,
+              "label": "上海市徐汇区营业点正在派件",
+              "timestamp": "09:12"
+            }
+          ],
+          "progress": 0.85,
+          "status": "派送中",
+          "subtitle": "预计今日 14:00 前送达",
+          "title": "顺丰速运",
+          "tone": "accent",
+          "type": "package_tracker"
+        },
+        {
+          "badge": "JD-20261231",
+          "id": "b_order_card",
+          "status": "已发货",
+          "subtitle": "白色 · 数量 ×1",
+          "title": "AirPods Pro 2 (USB-C)",
+          "tone": "success",
+          "type": "order_card",
+          "value": "¥1,699"
+        },
+        {
+          "delta": "史低 ¥1,749",
+          "id": "b_price_history",
+          "title": "Sony WH-1000XM5",
+          "tone": "danger",
+          "type": "price_history",
+          "value": "¥1,799",
+          "values": [
+            2499.0,
+            2299.0,
+            2199.0,
+            1999.0,
+            1749.0,
+            1899.0,
+            1799.0
+          ]
+        },
+        {
+          "id": "b_inventory_grid",
+          "items": [
+            {
+              "label": "SKU-A01",
+              "secondary": "安全线 100",
+              "status": "ok",
+              "tone": "success",
+              "value": "420"
+            },
+            {
+              "label": "SKU-B12",
+              "secondary": "安全线 50",
+              "status": "warn",
+              "tone": "danger",
+              "value": "18"
+            }
+          ],
+          "title": "华东仓库存水位",
+          "tone": "accent",
+          "type": "inventory_grid"
+        },
+        {
+          "badge": "POSTER2026",
+          "id": "b_coupon_pass",
+          "subtitle": "满 ¥500 可用 · 有效期至 12-31",
+          "title": "云服务器续费满减券",
+          "tone": "warning",
+          "type": "coupon_pass",
+          "value": "¥150 OFF"
+        },
+        {
+          "id": "b_thermostat",
+          "metrics": [
+            {
+              "label": "湿度",
+              "value": "48%"
+            },
+            {
+              "label": "风速",
+              "value": "自动"
+            }
+          ],
+          "secondary_value": "目标 24°C",
+          "status": "制热中",
+          "title": "客厅空调",
+          "tone": "warning",
+          "type": "thermostat",
+          "value": "23.5°C"
+        },
+        {
+          "id": "b_energy_flow",
+          "nodes": [
+            {
+              "icon": "sun.max.fill",
+              "label": "光伏",
+              "tone": "warning",
+              "value": "4.2 kW"
+            },
+            {
+              "icon": "battery.75",
+              "label": "储能",
+              "tone": "success",
+              "value": "82%"
+            },
+            {
+              "icon": "house.fill",
+              "label": "负载",
+              "tone": "accent",
+              "value": "1.9 kW"
+            },
+            {
+              "icon": "bolt.fill",
+              "label": "并网",
+              "tone": "teal",
+              "value": "+2.3 kW"
+            }
+          ],
+          "title": "家庭微电网能量流",
+          "tone": "accent",
+          "type": "energy_flow"
+        },
+        {
+          "id": "b_battery_pack",
+          "items": [
+            {
+              "icon": "iphone",
+              "label": "iPhone 16 Pro",
+              "num": 84.0,
+              "tone": "success",
+              "value": "84%"
+            },
+            {
+              "icon": "server.rack",
+              "label": "NAS UPS",
+              "num": 100.0,
+              "tone": "accent",
+              "value": "100%"
+            },
+            {
+              "icon": "applewatch",
+              "label": "Watch Ultra",
+              "num": 22.0,
+              "tone": "warning",
+              "value": "22%"
+            }
+          ],
+          "title": "全设备电量",
+          "tone": "accent",
+          "type": "battery_pack"
+        },
+        {
+          "id": "b_vehicle_status",
+          "metrics": [
+            {
+              "label": "左前",
+              "value": "2.9 bar"
+            },
+            {
+              "label": "右前",
+              "value": "2.9 bar"
+            },
+            {
+              "label": "左后",
+              "value": "2.8 bar"
+            },
+            {
+              "label": "右后",
+              "value": "2.9 bar"
+            }
+          ],
+          "progress": 0.78,
+          "status": "已锁车 · 交流充电 7kW",
+          "title": "Model Y Performance",
+          "tone": "success",
+          "type": "vehicle_status",
+          "value": "412 km"
+        },
+        {
+          "footer": "10:28:14",
+          "id": "b_camera_snapshot",
+          "status": "检测到快递员",
+          "tags": [
+            "人物",
+            "包裹"
+          ],
+          "title": "入户门摄像头",
+          "tone": "warning",
+          "type": "camera_snapshot"
+        },
+        {
+          "id": "b_sensor_strip",
+          "items": [
+            {
+              "label": "PM2.5",
+              "secondary": "优",
+              "tone": "success",
+              "value": "12"
+            },
+            {
+              "label": "CO₂",
+              "secondary": "清新",
+              "tone": "accent",
+              "value": "640ppm"
+            },
+            {
+              "label": "噪音",
+              "secondary": "安静",
+              "tone": "teal",
+              "value": "34dB"
+            }
+          ],
+          "title": "书房空气质量",
+          "tone": "accent",
+          "type": "sensor_strip"
+        },
+        {
+          "id": "b_vitals_card",
+          "items": [
+            {
+              "icon": "heart.fill",
+              "label": "静息心率",
+              "tone": "danger",
+              "value": "62 bpm"
+            },
+            {
+              "icon": "lungs.fill",
+              "label": "血氧 SpO₂",
+              "tone": "accent",
+              "value": "99%"
+            },
+            {
+              "icon": "waveform.path.ecg",
+              "label": "血压",
+              "tone": "success",
+              "value": "116/74"
+            }
+          ],
+          "title": "今日生命体征",
+          "tone": "accent",
+          "type": "vitals_card"
+        },
+        {
+          "id": "b_sleep_stages",
+          "items": [
+            {
+              "label": "深睡",
+              "num": 24.0,
+              "tone": "indigo",
+              "value": "1h 48m"
+            },
+            {
+              "label": "核心",
+              "num": 54.0,
+              "tone": "accent",
+              "value": "4h 12m"
+            },
+            {
+              "label": "REM",
+              "num": 18.0,
+              "tone": "teal",
+              "value": "1h 24m"
+            },
+            {
+              "label": "清醒",
+              "num": 4.0,
+              "tone": "warning",
+              "value": "18m"
+            }
+          ],
+          "title": "昨晚睡眠 7h 42m",
+          "tone": "accent",
+          "type": "sleep_stages",
+          "value": "89 分"
+        },
+        {
+          "badge": "配速 5'12\"",
+          "id": "b_workout_summary",
+          "metrics": [
+            {
+              "label": "用时",
+              "value": "53:04"
+            },
+            {
+              "label": "消耗",
+              "value": "642 kcal"
+            },
+            {
+              "label": "平均心率",
+              "value": "152 bpm"
+            }
+          ],
+          "title": "户外跑步",
+          "tone": "success",
+          "type": "workout_summary",
+          "value": "10.2 km"
+        },
+        {
+          "id": "b_medication_tracker",
+          "items": [
+            {
+              "label": "维生素 D3 2000IU",
+              "secondary": "早餐后",
+              "status": "done"
+            },
+            {
+              "label": "Omega-3 鱼油",
+              "secondary": "晚餐后",
+              "status": "pending"
+            }
+          ],
+          "title": "每日补剂提醒",
+          "tone": "accent",
+          "type": "medication_tracker"
+        },
+        {
+          "id": "b_nutrition_macros",
+          "items": [
+            {
+              "label": "碳水",
+              "num": 75.0,
+              "tone": "accent",
+              "value": "180/240g"
+            },
+            {
+              "label": "蛋白",
+              "num": 89.0,
+              "tone": "success",
+              "value": "125/140g"
+            },
+            {
+              "label": "脂肪",
+              "num": 74.0,
+              "tone": "warning",
+              "value": "48/65g"
+            }
+          ],
+          "progress": 0.78,
+          "secondary_value": "2,100 kcal",
+          "title": "今日热量摄入",
+          "tone": "accent",
+          "type": "nutrition_macros",
+          "value": "1,640"
+        },
+        {
+          "badge": "NBA 常规赛",
+          "id": "b_scoreboard",
+          "secondary_value": "109",
+          "status": "Q4 01:42",
+          "subtitle": "湖人",
+          "title": "勇士",
+          "tone": "accent",
+          "type": "scoreboard",
+          "value": "114"
+        },
+        {
+          "id": "b_audio_player",
+          "progress": 0.38,
+          "subtitle": "技术电台 · 42:18",
+          "title": "EP.88 构建高可靠自托管推送网关",
+          "tone": "accent",
+          "type": "audio_player",
+          "url": "https://poster.level6.me",
+          "values": [
+            0.3,
+            0.7,
+            0.9,
+            0.5,
+            0.8,
+            0.4,
+            0.95,
+            0.6,
+            0.7,
+            0.3,
+            0.5,
+            0.8
+          ]
+        },
+        {
+          "badge": "06:45",
+          "id": "b_video_card",
+          "subtitle": "Level6me · 12.4k 观看",
+          "title": "Poster v1.10 自由画布演示",
+          "tone": "danger",
+          "type": "video_card",
+          "url": "https://poster.level6.me"
+        },
+        {
+          "id": "b_rating_summary",
+          "items": [
+            {
+              "label": "5★",
+              "num": 91.0
+            },
+            {
+              "label": "4★",
+              "num": 7.0
+            },
+            {
+              "label": "3★",
+              "num": 2.0
+            }
+          ],
+          "num3": 1280.0,
+          "title": "App Store 评分",
+          "tone": "warning",
+          "type": "rating_summary",
+          "value": "4.9"
+        },
+        {
+          "id": "b_leaderboard",
+          "items": [
+            {
+              "active": true,
+              "badge": "1",
+              "label": "Level6me",
+              "secondary": "↑2",
+              "tone": "warning",
+              "value": "1,420"
+            },
+            {
+              "badge": "2",
+              "label": "PosterBot",
+              "secondary": "—",
+              "tone": "accent",
+              "value": "1,180"
+            }
+          ],
+          "title": "周贡献榜",
+          "tone": "accent",
+          "type": "leaderboard"
+        },
+        {
+          "id": "b_map_pin",
+          "num": 31.1979,
+          "num2": 121.3363,
+          "subtitle": "申虹路 1500 号 · 距你 12.4 km",
+          "title": "上海虹桥国际机场 T2",
+          "tone": "accent",
+          "type": "map_pin",
+          "url": "https://maps.apple.com/?ll=31.1979,121.3363"
+        },
+        {
+          "id": "b_transit_route",
+          "items": [
+            {
+              "badge": "2号线",
+              "label": "虹桥2号航站楼上车",
+              "secondary": "8站",
+              "tone": "success"
+            },
+            {
+              "badge": "10号线",
+              "label": "换乘至南京东路",
+              "secondary": "3站",
+              "tone": "purple"
+            }
+          ],
+          "subtitle": "虹桥枢纽 → 南京东路",
+          "title": "地铁 2 号线 → 10 号线",
+          "tone": "accent",
+          "type": "transit_route",
+          "value": "34 分钟"
+        },
+        {
+          "badge": "CONF-88421",
+          "footer": "12-31 入住 → 01-02 退房 · 2晚",
+          "id": "b_hotel_booking",
+          "subtitle": "浦东新区世纪大道 100 号 · 豪华江景房",
+          "title": "上海柏悦酒店",
+          "tone": "indigo",
+          "type": "hotel_booking"
+        },
+        {
+          "id": "b_ticket_qr",
+          "note": "主厅 1 楼 6 排 12 座",
+          "subtitle": "上海交响音乐厅 · 19:30 入场",
+          "title": "新年交响音乐会",
+          "tone": "purple",
+          "type": "ticket_qr",
+          "value": "POSTER-TKT-20261231"
+        },
+        {
+          "badge": "OA-9042",
+          "id": "b_approval_card",
+          "items": [
+            {
+              "label": "研发主管",
+              "status": "done"
+            },
+            {
+              "label": "运维负责人",
+              "status": "active"
+            }
+          ],
+          "status": "待你审批",
+          "subtitle": "申请人：张伟 · 预算 ¥4,800/月",
+          "title": "云主机扩容审批单",
+          "tone": "warning",
+          "type": "approval_card"
+        },
+        {
+          "id": "b_meeting_card",
+          "status": "15 分钟后开始",
+          "subtitle": "会议室 302 · 8 人参会",
+          "title": "Q1 产品架构评审会",
+          "tone": "accent",
+          "type": "meeting_card",
+          "url": "https://poster.level6.me",
+          "value": "14:00 - 15:00"
+        },
+        {
+          "footer": "共 312 人参与",
+          "id": "b_poll_results",
+          "items": [
+            {
+              "active": true,
+              "label": "桌面自定义小组件",
+              "num": 58.0,
+              "tone": "accent",
+              "value": "181票"
+            },
+            {
+              "label": "macOS 菜单栏客户端",
+              "num": 42.0,
+              "tone": "indigo",
+              "value": "131票"
+            }
+          ],
+          "title": "下个版本优先功能投票",
+          "tone": "accent",
+          "type": "poll_results"
+        },
+        {
+          "id": "b_social_post",
+          "note": "@level6me · 2m",
+          "num3": 248.0,
+          "num4": 64.0,
+          "text": "Poster v1.10 正式突破 106 种原生 Block 组件，覆盖金融、AI、运维、IoT 与生活全场景！",
+          "title": "Level6me",
+          "tone": "accent",
+          "type": "social_post"
+        },
+        {
+          "footer": "点击卡片翻转查看释义",
+          "id": "b_flashcard",
+          "note": "/ˌaɪdɛmˈpoʊtənsi/",
+          "subtitle": "幂等性：同一操作执行一次与多次的结果完全一致。",
+          "title": "Idempotency",
+          "tone": "indigo",
+          "type": "flashcard"
+        },
+        {
+          "id": "b_kanban_mini",
+          "items": [
+            {
+              "label": "待办",
+              "tags": [
+                "灵动岛增强",
+                "导出 PDF"
+              ],
+              "tone": "neutral",
+              "value": "4"
+            },
+            {
+              "label": "进行中",
+              "tags": [
+                "Blocks v4"
+              ],
+              "tone": "accent",
+              "value": "2"
+            },
+            {
+              "label": "已完成",
+              "tags": [
+                "K 线图表",
+                "自由画布"
+              ],
+              "tone": "success",
+              "value": "12"
+            }
+          ],
+          "title": "迭代看板",
+          "tone": "accent",
+          "type": "kanban_mini"
+        },
+        {
+          "footer": "5 分钟内有效",
+          "id": "b_otp_code",
+          "title": "GitHub 登录验证码",
+          "tone": "accent",
+          "type": "otp_code",
+          "value": "482 917"
+        },
+        {
+          "badge": "PDF",
+          "id": "b_file_attachment",
+          "note": "SHA256: 9f8a...3c12",
+          "secondary_value": "2.4 MB",
+          "title": "poster-v1.10-architecture.pdf",
+          "tone": "danger",
+          "type": "file_attachment",
+          "url": "https://poster.level6.me"
+        },
+        {
+          "id": "b_quote",
+          "note": "Edsger W. Dijkstra",
+          "text": "Simplicity is prerequisite for reliability.",
+          "tone": "indigo",
+          "type": "quote"
+        },
+        {
+          "badge": "RELEASE v1.10",
+          "icon": "sparkles",
+          "id": "b_banner",
+          "subtitle": "金融 · AI · 运维 · 可视化 · 电商 · IoT · 健康 · 媒体 · 出行 · 办公",
+          "title": "Poster 106 原生组件全覆盖",
+          "tone": "indigo",
+          "type": "banner"
         }
       ],
       "body": "",
