@@ -1051,8 +1051,8 @@ class RoutesHandlerMixin:
             return
 
         if path == "/api/app/auth/login":
-            if self._is_passkey_only_mode():
-                self._respond_json(403, {"error": "passkey_only_mode", "message": "当前服务已开启纯通行密钥登录，已禁用密码入口"})
+            if self._is_passkey_only_mode() or self.svc.auth.user_count() > 0:
+                self._respond_json(403, {"error": "passkey_only_mode", "message": "当前服务已开启通行密钥账号认证，已禁用旧管理密码入口"})
                 return
             expected = getattr(self.server, "admin_password", "")
             if not expected:
@@ -1107,6 +1107,10 @@ class RoutesHandlerMixin:
                     self._respond_json(401, {"error": "invalid_refresh_token", "message": "会话已失效，请重新使用通行密钥登录"})
                     return
                 self._respond_json(200, refreshed)
+                return
+            if self._is_passkey_only_mode() or self.svc.auth.user_count() > 0:
+                rf_limiter.record(ip)
+                self._respond_json(403, {"error": "passkey_only_mode", "message": "已启用通行密钥认证，请提供有效的 refresh_token 刷新会话"})
                 return
             if not self._is_app_authed():
                 rf_limiter.record(ip)

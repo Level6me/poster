@@ -34,6 +34,13 @@ SYNC_EVENT_MAX_PER_USER = 500
 VIEW_HISTORY_MAX_ENTRIES = 120
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,31}$")
+# 固定合法 scrypt 占位哈希，用于用户名不存在/未设密码/已停用时平衡响应耗时、消除枚举侧信道。
+_DUMMY_SCRYPT_HASH = (
+    "scrypt$"
+    + b64url_encode(b"poster-dummy-slt")
+    + "$"
+    + b64url_encode(hashlib.scrypt(b"poster-dummy-pwd", salt=b"poster-dummy-slt", n=16384, r=8, p=1, dklen=32))
+)
 
 # Account-level preference keys allowed for cross-device sync.
 # Hardware/privacy-local settings (Face ID appLock, mediaCacheLimit, wifiOnlyImages,
@@ -253,11 +260,13 @@ class AuthManager(PasskeyAppleAuthMixin, SyncAdminAuthMixin):
         with self.db.tx(write=False) as conn:
             row = conn.execute("SELECT * FROM users WHERE username=?", (uname,)).fetchone()
         if not row:
+            self._verify_password(pwd, _DUMMY_SCRYPT_HASH)
             raise ValueError("用户名或密码错误")
-        if str(row["status"] or "active") != "active":
-            raise ValueError("账号已停用")
         stored_hash = str(row["password_hash"] or "")
-        if not stored_hash or not self._verify_password(pwd, stored_hash):
+        if str(row["status"] or "active") != "active" or not stored_hash:
+            self._verify_password(pwd, _DUMMY_SCRYPT_HASH)
+            raise ValueError("用户名或密码错误")
+        if not self._verify_password(pwd, stored_hash):
             raise ValueError("用户名或密码错误")
         user = self._user_row_to_dict(row)
         return self.issue_session(

@@ -279,8 +279,6 @@ class AuthMediaHandlerMixin:
                     return (self.svc.resolve_mailbox_owner_id(key_rec), principal.is_admin)
             if principal.primary_key_id > 0:
                 owner_id: int | None = principal.primary_key_id
-            elif principal.is_admin:
-                owner_id = None
             else:
                 self._respond_json(
                     403,
@@ -721,13 +719,29 @@ class AuthMediaHandlerMixin:
             return True, None, True
         principal = self._session_principal()
         if principal is not None:
-            return True, (principal.primary_key_id if principal.primary_key_id > 0 else None), False
-        key_rec = self._device_key()
-        if key_rec is not None:
-            if str(key_rec.get("channel_scope") or "").strip():
-                return False, None, False
-            return True, self.svc.resolve_mailbox_owner_id(key_rec), False
-        if self._admin_identity():
+            return True, (principal.primary_key_id if principal.primary_key_id > 0 else -1), False
+        # 显式携带了已失效的 Passkey v2 Bearer 令牌时，严禁静默降级到 X-Poster-Key。
+        if self._has_presented_v2_bearer():
+            return False, None, False
+        passkey_enforced = self._is_passkey_only_mode() or (self.svc.auth.user_count() > 0)
+        strict_media_passkey = os.getenv("POSTER_MEDIA_REQUIRE_PASSKEY", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if not (passkey_enforced and strict_media_passkey):
+            key_rec = self._device_key()
+            if key_rec is not None:
+                if str(key_rec.get("channel_scope") or "").strip():
+                    return False, None, False
+                resolved_owner = self.svc.resolve_mailbox_owner_id(key_rec)
+                # Passkey 多用户模式下，仅允许账号主密钥（供 iOS 通知扩展拉取配图）访问媒体；
+                # 其余分配给脚本/第三方服务的副密钥严格保持只写不读。
+                if passkey_enforced and int(key_rec.get("id") or 0) != int(resolved_owner):
+                    return False, None, False
+                return True, resolved_owner, False
+        if not passkey_enforced and self._admin_identity():
             return True, None, True
         return False, None, False
 

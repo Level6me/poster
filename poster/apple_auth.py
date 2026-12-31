@@ -202,6 +202,7 @@ def verify_apple_identity_token(
     return {
         "sub": sub,
         "aud": matched_aud,
+        "exp": exp,
         "email": email,
         "email_verified": email_verified,
         "is_private_email": is_private_email,

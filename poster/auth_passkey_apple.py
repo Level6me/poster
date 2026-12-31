@@ -645,6 +645,18 @@ class PasskeyAppleAuthMixin:
         email = str(claims.get("email") or "").strip()[:160]
         clean_dname = str(display_name or "").strip()[:48]
         now = time.time()
+        replay_id = "aplr_" + _sha256_hex(str(identity_token or "").strip())[:32]
+        replay_exp = max(now + 600.0, float(claims.get("exp") or 0) + 60.0)
+
+        def _consume_apple_replay_tx(conn) -> None:
+            conn.execute("DELETE FROM auth_challenges WHERE purpose='apple_replay' AND expires_at<=?", (now,))
+            cur_rep = conn.execute(
+                "INSERT OR IGNORE INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (replay_id, "apple_replay", 0, replay_id, "{}", replay_exp, now),
+            )
+            if cur_rep.rowcount == 0:
+                raise AppleAuthError("该 Apple 身份令牌已使用，请重新发起 Apple 登录")
 
         # 已登录用户主动绑定 Apple ID
         if bind_user_id is not None:
@@ -660,12 +672,14 @@ class PasskeyAppleAuthMixin:
                 if existing:
                     if int(existing["user_id"]) != uid:
                         raise ValueError("该 Apple ID 已绑定其他账号")
+                    _consume_apple_replay_tx(conn)
                     conn.execute(
                         "UPDATE apple_identities SET email=CASE WHEN ?!='' THEN ? ELSE email END, "
                         "display_name=CASE WHEN ?!='' THEN ? ELSE display_name END, last_used_at=? WHERE id=?",
                         (email, email, clean_dname, clean_dname, now, int(existing["id"])),
                     )
                 else:
+                    _consume_apple_replay_tx(conn)
                     conn.execute(
                         "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
                         "VALUES (?,?,?,?,?,?)",
@@ -687,6 +701,7 @@ class PasskeyAppleAuthMixin:
                 user_row = conn.execute("SELECT * FROM users WHERE id=?", (int(ident["user_id"]),)).fetchone()
                 if not user_row or str(user_row["status"]) != "active":
                     raise ValueError("该账号已被停用或不存在")
+                _consume_apple_replay_tx(conn)
                 conn.execute(
                     "UPDATE apple_identities SET email=CASE WHEN ?!='' THEN ? ELSE email END, last_used_at=? WHERE id=?",
                     (email, email, now, int(ident["id"])),
@@ -725,6 +740,7 @@ class PasskeyAppleAuthMixin:
                     target = conn.execute("SELECT * FROM users WHERE id=?", (int(inv["target_user_id"]),)).fetchone()
                     if not target or str(target["status"]) != "active":
                         raise ValueError("待恢复账号不可用")
+                    _consume_apple_replay_tx(conn)
                     target_uid = int(target["id"])
                     conn.execute(
                         "INSERT INTO apple_identities(user_id, apple_sub, email, display_name, created_at, last_used_at) "
@@ -746,6 +762,7 @@ class PasskeyAppleAuthMixin:
                         "is_first_admin": False,
                         "invite_id": str(inv["id"]),
                     }
+                    _consume_apple_replay_tx(conn)
                     conn.execute("DELETE FROM auth_challenges WHERE purpose='apple_signup' AND expires_at<=?", (now,))
                     conn.execute(
                         "INSERT INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
@@ -765,6 +782,7 @@ class PasskeyAppleAuthMixin:
                         raise ValueError("邀请码已被使用或已过期")
                     role = "admin" if str(inv["role"]) == "admin" else "member"
                     uname = self._derive_unique_apple_username_tx(conn, username, email)
+                    _consume_apple_replay_tx(conn)
                     eff_dname = clean_dname or uname
                     handle = b64url_encode(secrets.token_bytes(32))
                     cur = conn.execute(
@@ -808,6 +826,7 @@ class PasskeyAppleAuthMixin:
                         "is_first_admin": is_first_admin,
                         "invite_id": "",
                     }
+                    _consume_apple_replay_tx(conn)
                     conn.execute("DELETE FROM auth_challenges WHERE purpose='apple_signup' AND expires_at<=?", (now,))
                     conn.execute(
                         "INSERT INTO auth_challenges(id, purpose, user_id, challenge, meta_json, expires_at, created_at) "
@@ -824,6 +843,7 @@ class PasskeyAppleAuthMixin:
                     }
 
                 uname = self._derive_unique_apple_username_tx(conn, username, email)
+                _consume_apple_replay_tx(conn)
                 eff_dname = clean_dname or uname
                 handle = b64url_encode(secrets.token_bytes(32))
                 cur = conn.execute(

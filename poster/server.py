@@ -75,10 +75,19 @@ class PosterHTTPServer:
                     self.trusted_proxies.append(ipaddress.ip_network(item, strict=False))
                 except ValueError as exc:
                     raise ValueError(f"无效的 POSTER_TRUSTED_PROXIES 地址段: {item}") from exc
-        raw_secret = service.get_setting("session_secret", "")
+        env_secret = os.getenv("POSTER_SESSION_SECRET", "").strip()
+        if env_secret and len(env_secret) < 16:
+            logger.warning("POSTER_SESSION_SECRET 长度不足 16，已忽略并回退到数据库 session_secret")
+            env_secret = ""
+        raw_secret = env_secret or service.get_setting("session_secret", "")
         self.session_secret = raw_secret.encode("utf-8") if raw_secret else _FALLBACK_SESSION_SECRET
-        # Keep AuthManager signing secret synchronized with PosterHTTPServer
+        # Keep AuthManager signing secret and hydrate signing key synchronized with PosterHTTPServer
         service.auth.session_secret = self.session_secret
+        service._hydrate_secret = hmac.new(
+            self.session_secret,
+            b"poster-hydrate-signing-key-v2",
+            hashlib.sha256,
+        ).digest()
         self.poster_domain = normalize_poster_domain(os.getenv("POSTER_DOMAIN", ""))
         self.passkey_rp_id = (
             normalize_poster_domain(os.getenv("POSTER_PASSKEY_RP_ID", ""))
@@ -278,17 +287,24 @@ class PosterHandler(AuthMediaHandlerMixin, RoutesHandlerMixin, BaseHTTPRequestHa
         if not self.headers.get("Cookie"):
             return False
         fetch_site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if fetch_site == "cross-site":
+        if fetch_site in ("cross-site", "same-site"):
             return True
+        allowed_hosts = self._csrf_allowed_hosts()
         origin = self.headers.get("Origin", "").strip()
-        if not origin:
-            return False
-        if origin.lower() == "null":
-            return True
-        origin_host = self._csrf_host_only(origin)
-        if not origin_host:
-            return True
-        return origin_host not in self._csrf_allowed_hosts()
+        if origin:
+            if origin.lower() == "null":
+                return True
+            origin_host = self._csrf_host_only(origin)
+            if not origin_host:
+                return True
+            return origin_host not in allowed_hosts
+        referer = self.headers.get("Referer", "").strip()
+        if referer:
+            ref_host = self._csrf_host_only(referer)
+            if not ref_host:
+                return True
+            return ref_host not in allowed_hosts
+        return False
 
     def _safe_dispatch(self, fn: Callable[[], None]) -> None:
         self._response_started = False
