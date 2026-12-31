@@ -14,6 +14,7 @@ from typing import Any
 import urllib.parse
 
 from .schema_market import (
+    LIVE_CARD_LIST_PREVIEW_LIMITS,
     VALID_CANDLE_COLOR_SCHEMES,
     VALID_CANDLE_SUB_INDICATORS,
     VALID_CARD_FOOTER_MODES,
@@ -621,6 +622,7 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
     "actions_spec": {k: dict(v) for k, v in ACTIONS_SPEC.items()},
     "action_limits": dict(ACTION_LIMITS_SPEC),
     "limits": dict(LIMITS),
+    "live_card_list_preview_limits": dict(LIVE_CARD_LIST_PREVIEW_LIMITS),
     "block_limits": {k: dict(v) for k, v in BLOCK_LIMITS_SPEC.items()},
     "html_whitelist": dict(HTML_WHITELIST_SPEC),
     "top_level_field_aliases": {k: list(v) for k, v in TOP_LEVEL_FIELD_ALIASES.items()},

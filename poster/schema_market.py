@@ -13,6 +13,20 @@ VALID_CARD_HEADER_MODES: tuple[str, ...] = ("standard", "compact", "hidden")
 VALID_CARD_FOOTER_MODES: tuple[str, ...] = ("standard", "hidden")
 VALID_CARD_PADDING_MODES: tuple[str, ...] = ("standard", "compact", "none")
 
+# 实时卡列表预览硬性尺寸规范（服务端契约、iOS 客户端与官网文档单一真源）
+LIVE_CARD_LIST_PREVIEW_LIMITS: dict[str, int] = {
+    "min_max_height": 120,
+    "standard_default_max_height": 220,
+    "standard_hard_max_height": 280,
+    "free_default_max_height": 320,
+    "free_hard_max_height": 360,
+    "standard_max_blocks": 2,
+    "free_max_blocks": 3,
+    "list_candlestick_max_height": 200,
+    "list_chart_max_height": 200,
+    "list_viz_max_height": 180,
+}
+
 _CANDLE_OVERLAY_RE = re.compile(
     r"^(?:MA(?:[2-9]|[1-9][0-9]|1[0-9]{2}|200)|EMA(?:[2-9]|[1-9][0-9]|1[0-9]{2}|200)|BOLL|VWAP)$"
 )
@@ -106,6 +120,31 @@ def normalize_card_layout(
         sp = to_int(raw.get("spacing"), -1)
         if 0 <= sp <= 24:
             out["spacing"] = sp
+    is_free = out.get("mode") == "free"
+    hard_h = (
+        LIVE_CARD_LIST_PREVIEW_LIMITS["free_hard_max_height"]
+        if is_free
+        else LIVE_CARD_LIST_PREVIEW_LIMITS["standard_hard_max_height"]
+    )
+    raw_mh = raw.get("max_height") if raw.get("max_height") is not None else raw.get("maxHeight")
+    if raw_mh is not None:
+        mh = to_int(raw_mh, -1)
+        if mh > 0:
+            out["max_height"] = max(LIVE_CARD_LIST_PREVIEW_LIMITS["min_max_height"], min(hard_h, mh))
+    hard_b = (
+        LIVE_CARD_LIST_PREVIEW_LIMITS["free_max_blocks"]
+        if is_free
+        else LIVE_CARD_LIST_PREVIEW_LIMITS["standard_max_blocks"]
+    )
+    raw_mb = (
+        raw.get("max_preview_blocks")
+        if raw.get("max_preview_blocks") is not None
+        else raw.get("maxPreviewBlocks")
+    )
+    if raw_mb is not None:
+        mb = to_int(raw_mb, -1)
+        if mb > 0:
+            out["max_preview_blocks"] = max(1, min(hard_b, mb))
     return out or None
 
 

@@ -6760,6 +6760,18 @@
     "timeline_title": 120,
     "title": 300
   },
+  "live_card_list_preview_limits": {
+    "free_default_max_height": 320,
+    "free_hard_max_height": 360,
+    "free_max_blocks": 3,
+    "list_candlestick_max_height": 200,
+    "list_chart_max_height": 200,
+    "list_viz_max_height": 180,
+    "min_max_height": 120,
+    "standard_default_max_height": 220,
+    "standard_hard_max_height": 280,
+    "standard_max_blocks": 2
+  },
   "media_upload": {
     "endpoint": "/api/v1/media",
     "formats": [
