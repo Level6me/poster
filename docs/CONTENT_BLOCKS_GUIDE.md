@@ -89,7 +89,7 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 | 归一化 | 布尔值 `true/false` 视为无效块；非法 `tone` 回落消息 `tone` |
 | Web 渲染 | `.progress-block`：`label` 左、`status · N%` 右、下方填充条 |
 | iOS 渲染 | `ProgressBlockView`：弹簧动画过渡 |
-| **特殊性** | **7 种中唯一能进 Widget / 灵动岛 / Live Activity 的块**，`content-state` 只取 `percent` / `status` / `summary` |
+| **特殊性** | **Surface v2 Tier 1 原生小组件支持块之一（远程灵动岛已于 v1.6.0 因零明文 HPKE 安全策略取消）**，`content-state` 只取 `percent` / `status` / `summary` |
 
 ```json
 {"type": "progress", "label": "灰度进度", "percent": 75, "status": "3/4 层", "tone": "accent"}
@@ -401,3 +401,38 @@ curl -X PATCH "https://your-domain/api/v1/cards/release-daily" \
 ```
 
 > 若这条实时卡需要更新 `gallery` 图片或 `markdown` 正文，请改为传完整 `blocks` 数组整体替换（见 §6）。
+
+---
+
+## 八、自由画布 `card_layout`、股票 K 线与 Blocks v3 / v4（v1.8–v1.10，共 106 种 Block）
+
+自 `v1.8.0` 至 `v1.10.0`，Poster 在原有 7 基础块 + 19 Blocks v2 基础上，新增自由画布、纵列容器 `stack`、原生股票 K 线 `candlestick`、16 种 Blocks v3 与 62 种 Blocks v4，**卡内 Block 总数达到 106 种**，`max_blocks` 上限扩至 **128 块**。
+
+### 8.1 自由实时卡画布 `card_layout`（v1.8.0+）
+- `mode`: `"standard" | "free"`（设为 `"free"` 解除列表页强制 `compact` 压缩与 6 块限制）
+- `header`: `"standard" | "compact" | "hidden"`（隐藏默认页头后，可用 `banner`、`ticker_strip`、`badges`、`section` 等任意块充当自定义页头）
+- `footer`: `"standard" | "hidden"`、`padding`: `"standard" | "compact" | "none"`、`span`: `1 | 2 | "full"`、`spacing`: `0..24`
+- 纵列容器 `stack`（别名 `column`/`vstack`）可嵌套进 `row` 实现任意 Bento 拼图；单块支持 `full_preview: true` 与 `height`。
+
+### 8.2 原生交互式股票 K 线 `candlestick`（别名 `kline` / `ohlc`，v1.8.0+）
+- 原生 SwiftUI Canvas 渲染 OHLCV 蜡烛、成交量、均线（`MA2–MA200` / `EMA` / `BOLL` / `VWAP`）、副图（`volume` / `macd` / `rsi` / `none`）、美/A股红绿配色（`color_scheme: "us" | "cn"`）、参考线 `reference_lines`、买卖点 `markers` 与辅助统计栏 `stats`。
+- 支持手指水平拖动 / 长按十字光标查价与双指缩放；支持 `patch_blocks` 实时推送 `append_candle` / `update_last_candle` Tick。
+
+### 8.3 Blocks v3 专业与生活高阶块（16 种，v1.9.0+）
+- **行情交易（3）**：`ticker_strip`、`order_book`、`allocation`
+- **高阶图表（4）**：`radar`、`spark_list`、`waterfall`、`bullet`
+- **研发与效率（4）**：`checklist`、`diff`、`code`、`kv_grid`
+- **生活与富信息（5）**：`weather`、`flight`、`calendar_grid`、`link_card`、`badges`
+
+### 8.4 Blocks v4 跨 11 大行业全覆盖块（62 种，v1.10.0+）
+- **金融/量化/理财（7）**：`trade_tape`、`position_card`、`market_breadth`、`funding_rate`、`receipt`、`budget_envelope`、`earnings_event`
+- **AI/大模型/Agent/MLOps（6）**：`token_usage`、`agent_trace`、`model_arena`、`eval_matrix`、`training_loss`、`chat_preview`
+- **运维/云原生/DevOps（7）**：`topology`、`gantt`、`alert_banner`、`cert_expiry`、`pr_card`、`quota_bars`、`incident_card`
+- **高阶通用可视化（7）**：`treemap`、`funnel`、`scatter`、`sankey`、`boxplot`、`year_heatmap`、`mirror_bar`
+- **电商/物流/零售（5）**：`package_tracker`、`order_card`、`price_history`、`inventory_grid`、`coupon_pass`
+- **智能家居/IoT/能源/车载（6）**：`thermostat`、`energy_flow`、`battery_pack`、`vehicle_status`、`camera_snapshot`、`sensor_strip`
+- **医疗/健康/运动（5）**：`vitals_card`、`sleep_stages`、`workout_summary`、`medication_tracker`、`nutrition_macros`
+- **体育/媒体/娱乐（5）**：`scoreboard`、`audio_player`、`video_card`、`rating_summary`、`leaderboard`
+- **出行/地图/票务（4）**：`map_pin`、`transit_route`、`hotel_booking`、`ticket_qr`（原生二维码）
+- **办公/社交/教育（6）**：`approval_card`、`meeting_card`、`poll_results`、`social_post`、`flashcard`（点击翻转）、`kanban_mini`
+- **安全/文件/视觉页头（4）**：`otp_code`、`file_attachment`、`quote`、`banner`

@@ -61,7 +61,7 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 ## 核心特性
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
-2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2)**：内置 7 种基础块（`metrics`、`bilingual`、`gallery`、`progress`、`timeline`、`markdown`、`html`）与 **19 种通用原生仪表盘可视化扩展块**（`section`、`row` Bento 混排、`hero_kpi`、`stat_grid`、`rings` 单/分段/同心三环、`gauge`、`bar_stack`、`chart` 多系列折线/面积/柱状/阶梯图、`donut`、`heatmap`、`table`、`status_strip`、`node_grid`、`rank_bars`、`steps`、`log_tail`、`countdown`、`callout`、`divider`）以及 3 种 `actions`，严格按发送顺序混排渲染。
+2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2/v3/v4 · 106 种原生组件)**：内置 **106 种跨行业原生 Block 组件**（7 种基础块 + 21 种 Blocks v2 含 `stack` 纵列容器与可拖动股票 K 线 `candlestick` + 16 种 Blocks v3 + 62 种 Blocks v4 覆盖金融/AI/运维/高阶可视化/电商/IoT/健康/媒体/出行/办公/验证码等 11 大行业）、自由实时卡画布 `card_layout` 以及 3 种 `actions`，严格按发送顺序混排渲染。
 3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**零线程协程 SSE 实时事件流**（默认单实例上限 512 并发，2 vCPU 实测 1,000 并发长连接线程数零增长、100% 投递，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
 4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
@@ -74,11 +74,11 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 | 文档 | 内容 |
 | --- | --- |
 | [服务端完整 Wiki](docs/wiki/Home.md) | 部署运维、全量环境变量、核心架构、API 手册、APNs/SSE 机制、安全规范与排障 |
-| [仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md) | 19 种原生仪表盘/图表/状态/终端块字段规范、`patch_blocks` 增量更新与开箱示例 |
+| [仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md) | 自由画布 `card_layout`、原生股票 K 线与 99 种 Blocks v2/v3/v4 扩展块规范、`patch_blocks` 增量更新与示例 |
 | [README §2 标准消息推送内容规范](#2-结构化数据块-blocks7-种基础块--19-种-blocks-v2-仪表盘块) | 顶层字段表、全量块速查、各端能力差异、归一化示例 |
 | [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) | 逐块字段规格、渲染说明、PATCH/lite 边界、错误排查、新增块类型 SOP、完整 curl 示例 |
 | [机器可读契约](docs/push-schema-v1.json) | 离线可读的 `PUSH_SCHEMA_V1` 快照，含别名、上限、HTML 白名单、端点能力、各端矩阵 |
-| [跨仓 26 块黄金契约样例](docs/golden-payloads-v1.json) | 覆盖 7 基础块 + 19 Blocks v2 块的标准服务端输出快照（`tools/export_golden_payloads.py --check` 校验，iOS 端同步反序列化断言） |
+| [跨仓 106 块黄金契约样例](docs/golden-payloads-v1.json) | 覆盖全部 106 种 Block（7 基础 + 21 v2 + 16 v3 + 62 v4）的标准服务端输出快照（`tools/export_golden_payloads.py --check` 校验，iOS 端同步反序列化断言） |
 | [契约导出脚本](tools/export_push_schema.py) | `python tools/export_push_schema.py` 重新导出、`--check` 在 CI 校验一致性 |
 | [SSE 并发压测脚本](tools/bench_sse.py) | 本机一键复现 500/1,000 并发 SSE 长连接内存、线程数与广播延迟（见 [架构与性能边界](docs/wiki/核心架构与数据模型.md#5-单实例部署边界并发实测与灾备恢复)） |
 
@@ -236,9 +236,9 @@ Poster 在推送链路中采用「**服务端逐设备加密 → 中继盲转发
 | `ttl` / `delay` | `int` | 秒 | `schedule_at`, `scheduleAt` | `ttl` 到期自动焚毁；`delay` / `schedule_at` 持久化定时投递 |
 | `source` / `meta` | `string` / `object` | `<= 4KB` | `sender`, `sound` | 写入标准 `meta`（含 `schema_version: 1`、`source` 及扩展字段） |
 
-### 2. 结构化数据块 (`blocks`：7 种基础块 + 19 种 Blocks v2 仪表盘块)
+### 2. 结构化数据块 (`blocks`：106 种跨行业原生组件，最多 128 块)
 
-`blocks` 是**可任意混排**的富内容与原生可视化组件数组：除 7 种基础内容块外，**v1.3.0 起向下兼容扩展 19 种通用仪表盘可视化块（Blocks v2）**，同时服务于实时卡片与收件箱消息（老版本客户端遇到未识别块将安全忽略）。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`。
+`blocks` 是**可任意混排**的富内容与原生可视化组件数组：除 7 种基础内容块外，**v1.3.0–v1.10.0 持续向下兼容扩展至 106 种原生 Block（含自由画布 `card_layout`、`stack`、`candlestick` 交互式股票 K 线、16 种 Blocks v3 与 62 种跨 11 大行业 Blocks v4）**，同时服务于实时卡片与收件箱消息（老版本客户端遇到未识别块将安全忽略）。消息本身只有 `message` / `live_card` **2 种 `kind`**；撤回是布尔字段 `delete: true`。
 
 > **完整规范**：[仪表盘与可视化扩展块 v2](docs/wiki/仪表盘与可视化扩展块-v2.md) · [内容块开发指南](docs/CONTENT_BLOCKS_GUIDE.md) · [机器可读契约](docs/push-schema-v1.json)（`GET /api/v1/schema` 返回同一对象；改 `poster/schema.py` 后运行 `python tools/export_push_schema.py` 重新导出）。
 
@@ -263,7 +263,7 @@ Poster 在推送链路中采用「**服务端逐设备加密 → 中继盲转发
 | `POST /api/v1/push`、`PUT /cards/<key>` 顶层简写 | 仅 `metrics` / `progress` / `bilingual` / `timeline` / `html`（另有 `format=html` + `body`）；**`gallery`、`markdown` 必须放进 `blocks` 数组** |
 | `PATCH /api/v1/cards/<key>` | 支持整体替换 `blocks`、**`patch_blocks` 按 `id` 定向原地补丁**（含 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` / `remove`）；简写覆盖层支持上述 5 种（`metrics` 深度合并、`timeline_append` 前插） |
 | `GET /api/app/messages?lite=1` | 保留 `metrics`（前 3 项）、`progress` 及最多 2 个轻量 v2 预览块（`hero_kpi` / `rings` / `stat_grid` / `status_strip` / `gauge` / `bar_stack`，自动跳过 `display:"detail"`），其余标记 `truncated=true` |
-| iOS App 详情页 / 实时卡 | 原生 SwiftUI 渲染全部 **7 种基础块 + 19 种 Blocks v2 块** + 3 动作 + 原生图片灯箱；实时卡列表支持 Bento 混排与 `display:"list"\|"detail"\|"both"` 控制；HTML 统一禁用 JS 与严格 CSP |
+| iOS App 详情页 / 实时卡 | 原生 SwiftUI 渲染全部 **106 种原生 Block（含自由画布与交互式股票 K 线）** + 3 动作 + 原生图片灯箱；实时卡列表支持 Bento 混排与 `display:"list"\|"detail"\|"both"` 控制；HTML 统一禁用 JS 与严格 CSP |
 | 锁屏通知（Web Push / APNs NSE） | **不渲染任何块**，只有文本、图标、主图附件、`copy` category、thread/badge；载荷 ≤ 4096 B |
 | 桌面小组件（Widget） | Surface v2 统一投影（4 模板 + 迷你折线/状态色带）；取 `pinned && !privacy` 的活跃实时卡，直连自建服务器刷新 |
 
@@ -281,7 +281,7 @@ Poster 在推送链路中采用「**服务端逐设备加密 → 中继盲转发
 
 `html.sandbox` 的安全约束：运行于**空 `sandbox` 的 iframe**（无 `allow-scripts` / `allow-popups` / `allow-same-origin`、无 postMessage 桥、无 `<base target="_blank">`），服务端额外剔除 `position`/`inset`/`z-index`/`opacity`/`pointer-events` 等可用于覆盖点击的 CSS 属性，`<a href>` 仅放行公网 https，`<a href>`/`<img src>` 均禁止私网地址。完整标签/CSS 白名单见契约 `html_whitelist`。
 
-#### 2.4 Blocks v2 仪表盘与可视化扩展块（19 种）
+#### 2.4 Blocks v2/v3/v4 扩展块与自由画布 / 股票 K 线（共 106 种，含 99 种原生可视化与跨行业块）
 
 所有 v2 块支持公共元数据：`id`（供 `patch_blocks` 定向增量更新）、`display`（`both` / `list` / `detail`）、`surface`（`card` / `plain`）。
 
