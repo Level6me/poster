@@ -36,6 +36,7 @@ class TestFreeLayoutAndCandlestickV180(unittest.TestCase):
                     "spacing": 10,
                     "max_height": 999,
                     "max_preview_blocks": 10,
+                    "max_preview_units": 9,
                 },
                 "blocks": [
                     {
@@ -73,16 +74,18 @@ class TestFreeLayoutAndCandlestickV180(unittest.TestCase):
         self.assertEqual(msg["card_layout"]["span"], "full")
         self.assertEqual(msg["card_layout"]["spacing"], 10)
         self.assertEqual(msg["card_layout"]["max_height"], 360)
-        self.assertEqual(msg["card_layout"]["max_preview_blocks"], 3)
+        self.assertEqual(msg["card_layout"]["max_preview_blocks"], 4)
+        self.assertEqual(msg["card_layout"]["max_preview_units"], 4)
         std_res = self.svc.push({
             "mode": "upsert",
             "card_key": "std-cap-demo",
             "title": "Std Cap",
-            "card_layout": {"mode": "standard", "max_height": 500, "max_preview_blocks": 9},
+            "card_layout": {"mode": "standard", "max_height": 500, "max_preview_blocks": 9, "max_preview_units": 8},
             "blocks": [{"type": "callout", "text": "ok"}],
         })
         self.assertEqual(std_res["message"]["card_layout"]["max_height"], 280)
-        self.assertEqual(std_res["message"]["card_layout"]["max_preview_blocks"], 2)
+        self.assertEqual(std_res["message"]["card_layout"]["max_preview_blocks"], 3)
+        self.assertEqual(std_res["message"]["card_layout"]["max_preview_units"], 3)
         row = msg["blocks"][0]
         self.assertEqual(row["type"], "row")
         self.assertEqual(row["items"][0]["height"], 260)

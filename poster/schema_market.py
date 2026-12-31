@@ -13,18 +13,35 @@ VALID_CARD_HEADER_MODES: tuple[str, ...] = ("standard", "compact", "hidden")
 VALID_CARD_FOOTER_MODES: tuple[str, ...] = ("standard", "hidden")
 VALID_CARD_PADDING_MODES: tuple[str, ...] = ("standard", "compact", "none")
 
-# 实时卡列表预览硬性尺寸规范（服务端契约、iOS 客户端与官网文档单一真源）
-LIVE_CARD_LIST_PREVIEW_LIMITS: dict[str, int] = {
+# 实时卡列表预览「零裁切 · 整块容量装箱」规范（服务端契约、iOS 客户端与官网文档单一真源）
+LIVE_CARD_LIST_PREVIEW_LIMITS: dict[str, Any] = {
+    "policy": "whole_block_slot_packing_no_clip",
+    "standard_max_units": 3,
+    "free_max_units": 4,
+    "unit_approx_pt": 80,
+    "xl_4u_blocks": ["candlestick"],
+    "l_3u_blocks": [
+        "chart", "radar", "treemap", "scatter", "sankey", "eval_matrix",
+        "training_loss", "topology", "gantt", "calendar_grid", "order_book",
+    ],
+    "s_1u_blocks": [
+        "ticker_strip", "badges", "callout", "section", "divider", "bar_stack",
+        "status_strip", "steps", "countdown", "progress", "link_card",
+        "otp_code", "quote", "banner", "alert_banner", "market_breadth",
+        "budget_envelope", "earnings_event", "token_usage", "pr_card",
+        "order_card", "coupon_pass", "meeting_card", "file_attachment",
+    ],
+    "default_block_units": 2,
     "min_max_height": 120,
-    "standard_default_max_height": 220,
+    "standard_default_max_height": 240,
     "standard_hard_max_height": 280,
     "free_default_max_height": 320,
     "free_hard_max_height": 360,
-    "standard_max_blocks": 2,
-    "free_max_blocks": 3,
-    "list_candlestick_max_height": 200,
+    "standard_max_blocks": 3,
+    "free_max_blocks": 4,
+    "list_candlestick_max_height": 190,
     "list_chart_max_height": 200,
-    "list_viz_max_height": 180,
+    "auto_collapse_states": ["completed", "failed", "stale"],
 }
 
 _CANDLE_OVERLAY_RE = re.compile(
@@ -145,6 +162,20 @@ def normalize_card_layout(
         mb = to_int(raw_mb, -1)
         if mb > 0:
             out["max_preview_blocks"] = max(1, min(hard_b, mb))
+    hard_u = (
+        LIVE_CARD_LIST_PREVIEW_LIMITS["free_max_units"]
+        if is_free
+        else LIVE_CARD_LIST_PREVIEW_LIMITS["standard_max_units"]
+    )
+    raw_mu = (
+        raw.get("max_preview_units")
+        if raw.get("max_preview_units") is not None
+        else raw.get("maxPreviewUnits")
+    )
+    if raw_mu is not None:
+        mu = to_int(raw_mu, -1)
+        if mu > 0:
+            out["max_preview_units"] = max(1, min(hard_u, mu))
     return out or None
 
 

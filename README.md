@@ -429,18 +429,15 @@ curl -X PATCH "https://your-domain/api/v1/cards/oil-beijing" \
 
 本服务端代码基于 [Apache License 2.0](LICENSE) 协议开源。
 
-### 实时卡列表预览硬性尺寸与配额规范（硬规定，服务端与客户端双重强制）
+### 实时卡列表预览「零裁切 · 整块容量装箱」与头尾规范（硬规定）
 
-为避免单张实时卡在列表页拉得过长，实时卡列表预览区（不含页头/页脚）实行**硬性块数与高度上限**，超出部分直接裁切，**点击卡片直接进入详情页查看完整全部块**：
+实时卡列表采用 **整块容量槽位装箱（1U ≈ 80pt），绝不拦腰裁切组件**——放得下就完整显示，放不下则整块移至详情页：
 
-| 维度 | 标准模式（`mode: "standard"`） | 自由画布模式（`mode: "free"`） | 说明 |
-| --- | --- | --- | --- |
-| **整卡列表正文高度** | 默认 **`220pt`**，硬顶 **`280pt`** | 默认 **`320pt`**，硬顶 **`360pt`** | 可通过 `card_layout.max_height`（`120..360`）微调，超限自动钳制 |
-| **列表可放块数量** | 最多 **`2` 个块**（已有指标/进度时额外最多 `1` 块） | 最多 **`3` 个块**（可通过 `card_layout.max_preview_blocks` 设 `1..3`） | 多余块自动留在详情页；次要/明细块务必标 `"display": "detail"` |
-| **`candlestick` 股票 K 线** | 列表主图最高 **`190pt`** | 列表主图最高 **`190pt`** | 列表态自动精简隐藏指标工具栏与底部统计格，点进详情页完整交互 |
-| **`chart` 折线/柱状图** | 列表最高 **`96pt`**（`full_preview: true` 最高 `200pt`） | 列表最高 **`200pt`** | 详情页支持完整 `height` 与触摸游标 |
-| **表格/日志/清单/Diff/盘口** | 列表仅展示前 **4–5 行** | 列表仅展示前 **4–5 行** | 完整行在详情页展示 |
-
-**推荐自由画布配额组合（不触发裁剪的最佳实践）**：
-- **行情主卡**：1 个轻量自定义页头（`ticker_strip` / `badges` / `section`，~44pt）+ 1 个 `candlestick` 或 `chart`（`height: 190`）= 约 `290–320pt`；说明提示 `callout`、底部统计、详细列表全部设 `"display": "detail"`。
-- **综合看板卡**：2–3 个轻量块（`hero_kpi` / `stat_grid` / `row` / `weather` / `flight` 等），总高度控制在 `<= 320pt`。
+- **整卡总容量**：标准模式 **`3U`**（约 `240pt`）；自由画布模式 **`4U`**（约 `320pt`，可通过 `card_layout.max_preview_units` 设为 `1..4`）。
+- **四档组件容量（106 种 Block 全覆盖）**：
+  - **XL（`4U`，独占 1 个）**：`candlestick`（股票 K 线，列表态自动隐藏工具栏与统计格，发了就只完整展示这 1 个 K 线）
+  - **L（`3U`，1 个或配 1 个 S）**：大图 `chart`、`radar`、`treemap`、`scatter`、`sankey`、`eval_matrix`、`training_loss`、`topology`、`gantt`、`calendar_grid`、`order_book`
+  - **M（`2U`，最多 2 个）**：`hero_kpi`、`stat_grid`、`rings`、`gauge`、`donut`、`heatmap`、`table`、`node_grid`、`rank_bars`、`log_tail`、`weather`、`flight`、`allocation`、`spark_list`、`waterfall`、`bullet`、`checklist`、`diff`、`code`、`kv_grid`、`row`、`stack` 等
+  - **S（`1U`，最多 4 个）**：`ticker_strip`、`badges`、`callout`、`section`、`divider`、`bar_stack`、`status_strip`、`steps`、`countdown`、`progress`、`link_card`、`otp_code`、`quote`、`banner`、`alert_banner` 等
+- **头尾与徽章规范**：标题固定 `15.5pt` ≤ 2 行，副标题 `12pt` ≤ 1 行；状态徽章固定唯一 1 枚（`22pt` 高度，文案 ≤ 4 字：`实时`/`进度`/`已过期`/`已暂停`/`已完成`/`失败`）；页头频道胶囊 ≤ 1 枚（最大宽 `112pt`）；页脚单行仅保留相对时间与极简 `+N` 详情角标。
+- **自动收纳规则**：`已完成（completed）`、`失败（failed）` 与 **`已过期/超时未更新（stale）`** 实时卡均默认立即自动收起至「已结束」折叠区（仅传 `hide_after: -1` 时常驻活跃列表）。

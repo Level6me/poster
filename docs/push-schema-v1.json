@@ -6761,16 +6761,67 @@
     "title": 300
   },
   "live_card_list_preview_limits": {
+    "auto_collapse_states": [
+      "completed",
+      "failed",
+      "stale"
+    ],
+    "default_block_units": 2,
     "free_default_max_height": 320,
     "free_hard_max_height": 360,
-    "free_max_blocks": 3,
-    "list_candlestick_max_height": 200,
+    "free_max_blocks": 4,
+    "free_max_units": 4,
+    "l_3u_blocks": [
+      "chart",
+      "radar",
+      "treemap",
+      "scatter",
+      "sankey",
+      "eval_matrix",
+      "training_loss",
+      "topology",
+      "gantt",
+      "calendar_grid",
+      "order_book"
+    ],
+    "list_candlestick_max_height": 190,
     "list_chart_max_height": 200,
-    "list_viz_max_height": 180,
     "min_max_height": 120,
-    "standard_default_max_height": 220,
+    "policy": "whole_block_slot_packing_no_clip",
+    "s_1u_blocks": [
+      "ticker_strip",
+      "badges",
+      "callout",
+      "section",
+      "divider",
+      "bar_stack",
+      "status_strip",
+      "steps",
+      "countdown",
+      "progress",
+      "link_card",
+      "otp_code",
+      "quote",
+      "banner",
+      "alert_banner",
+      "market_breadth",
+      "budget_envelope",
+      "earnings_event",
+      "token_usage",
+      "pr_card",
+      "order_card",
+      "coupon_pass",
+      "meeting_card",
+      "file_attachment"
+    ],
+    "standard_default_max_height": 240,
     "standard_hard_max_height": 280,
-    "standard_max_blocks": 2
+    "standard_max_blocks": 3,
+    "standard_max_units": 3,
+    "unit_approx_pt": 80,
+    "xl_4u_blocks": [
+      "candlestick"
+    ]
   },
   "media_upload": {
     "endpoint": "/api/v1/media",
