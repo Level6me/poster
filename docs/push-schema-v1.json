@@ -72,6 +72,18 @@
     }
   },
   "block_field_aliases": {
+    "allocation": {
+      "items": [
+        "holdings",
+        "assets"
+      ]
+    },
+    "badges": {
+      "items": [
+        "tags",
+        "chips"
+      ]
+    },
     "bar_stack": {},
     "bilingual": {
       "original": [
@@ -83,6 +95,18 @@
         "target"
       ]
     },
+    "bullet": {
+      "items": [
+        "targets",
+        "bars"
+      ]
+    },
+    "calendar_grid": {
+      "days": [
+        "cells",
+        "items"
+      ]
+    },
     "callout": {},
     "candlestick": {
       "candles": [
@@ -92,9 +116,45 @@
       ]
     },
     "chart": {},
+    "checklist": {
+      "items": [
+        "tasks",
+        "todos"
+      ]
+    },
+    "code": {
+      "code": [
+        "text",
+        "content",
+        "source"
+      ],
+      "language": [
+        "lang"
+      ]
+    },
     "countdown": {},
+    "diff": {
+      "lines": [
+        "hunks",
+        "rows"
+      ],
+      "text": [
+        "patch",
+        "unified"
+      ]
+    },
     "divider": {},
     "donut": {},
+    "flight": {
+      "from_code": [
+        "origin",
+        "from"
+      ],
+      "to_code": [
+        "destination",
+        "to"
+      ]
+    },
     "gallery": {
       "caption": [
         "alt"
@@ -114,6 +174,22 @@
         "content"
       ]
     },
+    "kv_grid": {
+      "items": [
+        "fields",
+        "properties"
+      ]
+    },
+    "link_card": {
+      "description": [
+        "desc",
+        "summary"
+      ],
+      "url": [
+        "href",
+        "link"
+      ]
+    },
     "log_tail": {},
     "markdown": {
       "text": [
@@ -127,28 +203,75 @@
       ]
     },
     "node_grid": {},
+    "order_book": {
+      "asks": [
+        "sell"
+      ],
+      "bids": [
+        "buy"
+      ]
+    },
     "progress": {
       "percent": [
         "value"
+      ]
+    },
+    "radar": {
+      "axes": [
+        "labels",
+        "dimensions"
+      ],
+      "series": [
+        "datasets"
       ]
     },
     "rank_bars": {},
     "rings": {},
     "row": {},
     "section": {},
+    "spark_list": {
+      "items": [
+        "rows",
+        "metrics"
+      ]
+    },
     "stack": {},
     "stat_grid": {},
     "status_strip": {},
     "steps": {},
     "table": {},
+    "ticker_strip": {
+      "items": [
+        "tickers",
+        "quotes"
+      ]
+    },
     "timeline": {
       "text": [
         "message",
         "desc"
       ]
+    },
+    "waterfall": {
+      "items": [
+        "steps",
+        "bars"
+      ]
+    },
+    "weather": {
+      "forecast": [
+        "hourly",
+        "daily"
+      ]
     }
   },
   "block_limits": {
+    "allocation": {
+      "max_items": 16
+    },
+    "badges": {
+      "max_items": 24
+    },
     "bar_stack": {
       "max_segments": 8
     },
@@ -156,6 +279,13 @@
       "lang": 16,
       "original": 100000,
       "translation": 100000
+    },
+    "bullet": {
+      "max_items": 10
+    },
+    "calendar_grid": {
+      "max_days": 42,
+      "max_events": 8
     },
     "callout": {
       "icon": 32,
@@ -173,15 +303,28 @@
       "max_points": 120,
       "max_series": 4
     },
+    "checklist": {
+      "max_items": 30
+    },
+    "code": {
+      "max_chars": 8000,
+      "max_lines": 120
+    },
     "countdown": {
       "finished_text": 48,
       "label": 64
+    },
+    "diff": {
+      "max_lines": 80
     },
     "divider": {
       "label": 32
     },
     "donut": {
       "max_items": 8
+    },
+    "flight": {
+      "max_meta": 6
     },
     "gallery": {
       "caption": 160,
@@ -206,6 +349,13 @@
     "html": {
       "html": 200000
     },
+    "kv_grid": {
+      "max_items": 24
+    },
+    "link_card": {
+      "description": 280,
+      "max_meta": 4
+    },
     "log_tail": {
       "max_lines": 30
     },
@@ -223,11 +373,18 @@
     "node_grid": {
       "max_items": 24
     },
+    "order_book": {
+      "max_levels": 12
+    },
     "progress": {
       "label": 80,
       "percent_max": 100,
       "percent_min": 0,
       "status": 48
+    },
+    "radar": {
+      "max_axes": 8,
+      "max_series": 3
     },
     "rank_bars": {
       "max_items": 12
@@ -245,6 +402,10 @@
       "subtitle": 120,
       "title": 64
     },
+    "spark_list": {
+      "max_items": 16,
+      "max_points": 32
+    },
     "stack": {
       "max_items": 6
     },
@@ -261,18 +422,59 @@
       "max_cols": 6,
       "max_rows": 25
     },
+    "ticker_strip": {
+      "max_items": 16,
+      "max_sparkline": 24
+    },
     "timeline": {
       "max_items": 30,
       "text": 1000,
       "time": 32,
       "title": 120
+    },
+    "waterfall": {
+      "max_items": 12
+    },
+    "weather": {
+      "max_forecast": 10,
+      "max_metrics": 6
     }
   },
   "block_type_aliases": {
+    "attributes": "kv_grid",
+    "boarding_pass": "flight",
+    "bookmark": "link_card",
+    "bridge": "waterfall",
+    "chips": "badges",
+    "code_diff": "diff",
     "column": "stack",
+    "depth": "order_book",
+    "embed": "link_card",
+    "forecast": "weather",
+    "habit_calendar": "calendar_grid",
+    "holdings": "allocation",
+    "itinerary": "flight",
     "kline": "candlestick",
     "kv": "metrics",
     "ohlc": "candlestick",
+    "orderbook": "order_book",
+    "patch": "diff",
+    "pills": "badges",
+    "portfolio": "allocation",
+    "preview_card": "link_card",
+    "properties": "kv_grid",
+    "quote_strip": "ticker_strip",
+    "schedule": "calendar_grid",
+    "snippet": "code",
+    "sparklines": "spark_list",
+    "spider": "radar",
+    "tags": "badges",
+    "target_bars": "bullet",
+    "tasks": "checklist",
+    "ticker": "ticker_strip",
+    "todo": "checklist",
+    "trend_list": "spark_list",
+    "trip": "flight",
     "vstack": "stack"
   },
   "block_types": [
@@ -303,9 +505,88 @@
     "log_tail",
     "countdown",
     "stack",
-    "candlestick"
+    "candlestick",
+    "ticker_strip",
+    "order_book",
+    "allocation",
+    "radar",
+    "spark_list",
+    "waterfall",
+    "bullet",
+    "checklist",
+    "diff",
+    "code",
+    "kv_grid",
+    "weather",
+    "flight",
+    "calendar_grid",
+    "link_card",
+    "badges"
   ],
   "blocks_spec": {
+    "allocation": {
+      "color_schemes": [
+        "us",
+        "cn"
+      ],
+      "field_aliases": {
+        "items": [
+          "holdings",
+          "assets"
+        ]
+      },
+      "limits": {
+        "max_items": 16
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "total_value",
+        "total_pnl",
+        "total_pnl_pct",
+        "currency",
+        "color_scheme"
+      ],
+      "renderers": {
+        "ios_view": "AllocationBlockView",
+        "web_css_class": "v3-allocation"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "badges": {
+      "field_aliases": {
+        "items": [
+          "tags",
+          "chips"
+        ]
+      },
+      "limits": {
+        "max_items": 24
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title"
+      ],
+      "renderers": {
+        "ios_view": "BadgesBlockView",
+        "web_css_class": "v3-badges"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
     "bar_stack": {
       "field_aliases": {},
       "limits": {
@@ -361,6 +642,65 @@
       "requires_any_of_content": [
         "translation",
         "original"
+      ],
+      "widget_supported": false
+    },
+    "bullet": {
+      "field_aliases": {
+        "items": [
+          "targets",
+          "bars"
+        ]
+      },
+      "limits": {
+        "max_items": 10
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title"
+      ],
+      "renderers": {
+        "ios_view": "BulletBlockView",
+        "web_css_class": "v3-bullet"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "calendar_grid": {
+      "field_aliases": {
+        "days": [
+          "cells",
+          "items"
+        ]
+      },
+      "limits": {
+        "max_days": 42,
+        "max_events": 8
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "month_label",
+        "weekdays",
+        "events",
+        "tone"
+      ],
+      "renderers": {
+        "ios_view": "CalendarGridBlockView",
+        "web_css_class": "v3-calendar-grid"
+      },
+      "required": [
+        "type",
+        "days"
       ],
       "widget_supported": false
     },
@@ -489,6 +829,76 @@
       ],
       "widget_supported": false
     },
+    "checklist": {
+      "field_aliases": {
+        "items": [
+          "tasks",
+          "todos"
+        ]
+      },
+      "item_statuses": [
+        "done",
+        "pending",
+        "failed",
+        "skipped"
+      ],
+      "limits": {
+        "max_items": 30
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "show_progress"
+      ],
+      "renderers": {
+        "ios_view": "ChecklistBlockView",
+        "web_css_class": "v3-checklist"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "code": {
+      "field_aliases": {
+        "code": [
+          "text",
+          "content",
+          "source"
+        ],
+        "language": [
+          "lang"
+        ]
+      },
+      "limits": {
+        "max_chars": 8000,
+        "max_lines": 120
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "language",
+        "show_line_numbers",
+        "copyable",
+        "max_lines"
+      ],
+      "renderers": {
+        "ios_view": "CodeBlockView",
+        "web_css_class": "v3-code"
+      },
+      "required": [
+        "type",
+        "code"
+      ],
+      "widget_supported": false
+    },
     "countdown": {
       "field_aliases": {},
       "limits": {
@@ -515,6 +925,47 @@
       "required": [
         "type",
         "target_ts"
+      ],
+      "widget_supported": false
+    },
+    "diff": {
+      "field_aliases": {
+        "lines": [
+          "hunks",
+          "rows"
+        ],
+        "text": [
+          "patch",
+          "unified"
+        ]
+      },
+      "limits": {
+        "max_lines": 80
+      },
+      "line_kinds": [
+        "context",
+        "add",
+        "remove",
+        "hunk"
+      ],
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "filename",
+        "additions",
+        "deletions",
+        "lines",
+        "text"
+      ],
+      "renderers": {
+        "ios_view": "DiffBlockView",
+        "web_css_class": "v3-diff"
+      },
+      "required": [
+        "type"
       ],
       "widget_supported": false
     },
@@ -559,6 +1010,51 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "flight": {
+      "field_aliases": {
+        "from_code": [
+          "origin",
+          "from"
+        ],
+        "to_code": [
+          "destination",
+          "to"
+        ]
+      },
+      "limits": {
+        "max_meta": 6
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "carrier",
+        "flight_no",
+        "from_name",
+        "to_name",
+        "depart_time",
+        "arrive_time",
+        "duration",
+        "status",
+        "tone",
+        "progress",
+        "gate",
+        "seat",
+        "terminal",
+        "meta"
+      ],
+      "renderers": {
+        "ios_view": "FlightBlockView",
+        "web_css_class": "v3-flight"
+      },
+      "required": [
+        "type",
+        "from_code",
+        "to_code"
       ],
       "widget_supported": false
     },
@@ -718,6 +1214,72 @@
       "whitelist_ref": "html_whitelist",
       "widget_supported": false
     },
+    "kv_grid": {
+      "field_aliases": {
+        "items": [
+          "fields",
+          "properties"
+        ]
+      },
+      "limits": {
+        "max_items": 24
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "columns"
+      ],
+      "renderers": {
+        "ios_view": "KVGridBlockView",
+        "web_css_class": "v3-kv-grid"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "link_card": {
+      "field_aliases": {
+        "description": [
+          "desc",
+          "summary"
+        ],
+        "url": [
+          "href",
+          "link"
+        ]
+      },
+      "limits": {
+        "description": 280,
+        "max_meta": 4
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "description",
+        "site",
+        "icon",
+        "image",
+        "meta",
+        "tone"
+      ],
+      "renderers": {
+        "ios_view": "LinkCardBlockView",
+        "web_css_class": "v3-link-card"
+      },
+      "required": [
+        "type",
+        "title",
+        "url"
+      ],
+      "widget_supported": false
+    },
     "log_tail": {
       "field_aliases": {},
       "limits": {
@@ -847,6 +1409,45 @@
       ],
       "widget_supported": false
     },
+    "order_book": {
+      "color_schemes": [
+        "us",
+        "cn"
+      ],
+      "field_aliases": {
+        "asks": [
+          "sell"
+        ],
+        "bids": [
+          "buy"
+        ]
+      },
+      "limits": {
+        "max_levels": 12
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "symbol",
+        "currency",
+        "mid_price",
+        "spread",
+        "color_scheme",
+        "bids",
+        "asks",
+        "max_levels"
+      ],
+      "renderers": {
+        "ios_view": "OrderBookBlockView",
+        "web_css_class": "v3-order-book"
+      },
+      "required": [
+        "type"
+      ],
+      "widget_supported": false
+    },
     "progress": {
       "accepts": [
         "object",
@@ -880,6 +1481,40 @@
         "type"
       ],
       "widget_supported": true
+    },
+    "radar": {
+      "field_aliases": {
+        "axes": [
+          "labels",
+          "dimensions"
+        ],
+        "series": [
+          "datasets"
+        ]
+      },
+      "limits": {
+        "max_axes": 8,
+        "max_series": 3
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "max_value",
+        "height"
+      ],
+      "renderers": {
+        "ios_view": "RadarBlockView",
+        "web_css_class": "v3-radar"
+      },
+      "required": [
+        "type",
+        "axes",
+        "series"
+      ],
+      "widget_supported": false
     },
     "rank_bars": {
       "field_aliases": {},
@@ -982,6 +1617,35 @@
       "required": [
         "type",
         "title"
+      ],
+      "widget_supported": false
+    },
+    "spark_list": {
+      "field_aliases": {
+        "items": [
+          "rows",
+          "metrics"
+        ]
+      },
+      "limits": {
+        "max_items": 16,
+        "max_points": 32
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "color_scheme"
+      ],
+      "renderers": {
+        "ios_view": "SparkListBlockView",
+        "web_css_class": "v3-spark-list"
+      },
+      "required": [
+        "type",
+        "items"
       ],
       "widget_supported": false
     },
@@ -1121,6 +1785,39 @@
       ],
       "widget_supported": false
     },
+    "ticker_strip": {
+      "color_schemes": [
+        "us",
+        "cn"
+      ],
+      "field_aliases": {
+        "items": [
+          "tickers",
+          "quotes"
+        ]
+      },
+      "limits": {
+        "max_items": 16,
+        "max_sparkline": 24
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "color_scheme",
+        "compact_mode"
+      ],
+      "renderers": {
+        "ios_view": "TickerStripBlockView",
+        "web_css_class": "v3-ticker-strip"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
     "timeline": {
       "accepts": [
         "list[object]",
@@ -1156,6 +1853,74 @@
       "required": [
         "type",
         "items"
+      ],
+      "widget_supported": false
+    },
+    "waterfall": {
+      "field_aliases": {
+        "items": [
+          "steps",
+          "bars"
+        ]
+      },
+      "limits": {
+        "max_items": 12
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "title",
+        "unit",
+        "height",
+        "color_scheme"
+      ],
+      "renderers": {
+        "ios_view": "WaterfallBlockView",
+        "web_css_class": "v3-waterfall"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
+    "weather": {
+      "field_aliases": {
+        "forecast": [
+          "hourly",
+          "daily"
+        ]
+      },
+      "limits": {
+        "max_forecast": 10,
+        "max_metrics": 6
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "location",
+        "condition",
+        "icon",
+        "feels_like",
+        "high",
+        "low",
+        "unit",
+        "aqi",
+        "tone",
+        "metrics",
+        "forecast"
+      ],
+      "renderers": {
+        "ios_view": "WeatherBlockView",
+        "web_css_class": "v3-weather"
+      },
+      "required": [
+        "type",
+        "temp"
       ],
       "widget_supported": false
     }
@@ -1239,7 +2004,23 @@
         "log_tail",
         "countdown",
         "stack",
-        "candlestick"
+        "candlestick",
+        "ticker_strip",
+        "order_book",
+        "allocation",
+        "radar",
+        "spark_list",
+        "waterfall",
+        "bullet",
+        "checklist",
+        "diff",
+        "code",
+        "kv_grid",
+        "weather",
+        "flight",
+        "calendar_grid",
+        "link_card",
+        "badges"
       ],
       "html_modes": [
         "inline",
@@ -1299,7 +2080,23 @@
         "log_tail",
         "countdown",
         "stack",
-        "candlestick"
+        "candlestick",
+        "ticker_strip",
+        "order_book",
+        "allocation",
+        "radar",
+        "spark_list",
+        "waterfall",
+        "bullet",
+        "checklist",
+        "diff",
+        "code",
+        "kv_grid",
+        "weather",
+        "flight",
+        "calendar_grid",
+        "link_card",
+        "badges"
       ],
       "html_modes": [
         "inline",
@@ -1330,13 +2127,23 @@
           "candlestick",
           "donut",
           "rank_bars",
-          "node_grid"
+          "node_grid",
+          "ticker_strip",
+          "allocation",
+          "spark_list",
+          "bullet",
+          "weather",
+          "flight",
+          "badges"
         ],
         "tier3_summary_fallback": [
           "callout",
           "timeline",
           "bilingual",
-          "markdown"
+          "markdown",
+          "checklist",
+          "kv_grid",
+          "link_card"
         ],
         "tier4_forbidden": [
           "html",
@@ -1347,7 +2154,13 @@
           "section",
           "row",
           "stack",
-          "divider"
+          "divider",
+          "order_book",
+          "radar",
+          "waterfall",
+          "diff",
+          "code",
+          "calendar_grid"
         ],
         "transparent_containers": [
           "section",
@@ -1488,7 +2301,23 @@
         "log_tail",
         "countdown",
         "stack",
-        "candlestick"
+        "candlestick",
+        "ticker_strip",
+        "order_book",
+        "allocation",
+        "radar",
+        "spark_list",
+        "waterfall",
+        "bullet",
+        "checklist",
+        "diff",
+        "code",
+        "kv_grid",
+        "weather",
+        "flight",
+        "calendar_grid",
+        "link_card",
+        "badges"
       ],
       "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
       "notes": "gallery / markdown 只能通过 blocks 数组传入",
@@ -1529,7 +2358,23 @@
         "log_tail",
         "countdown",
         "stack",
-        "candlestick"
+        "candlestick",
+        "ticker_strip",
+        "order_book",
+        "allocation",
+        "radar",
+        "spark_list",
+        "waterfall",
+        "bullet",
+        "checklist",
+        "diff",
+        "code",
+        "kv_grid",
+        "weather",
+        "flight",
+        "calendar_grid",
+        "link_card",
+        "badges"
       ],
       "mode": "upsert",
       "top_level_shorthands": [
@@ -1854,7 +2699,7 @@
     "html": 200000,
     "image_caption": 160,
     "max_actions": 8,
-    "max_blocks": 40,
+    "max_blocks": 48,
     "max_candle_markers": 24,
     "max_candle_overlays": 8,
     "max_candle_refs": 6,

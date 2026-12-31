@@ -27,7 +27,23 @@
     "log_tail",
     "countdown",
     "stack",
-    "candlestick"
+    "candlestick",
+    "ticker_strip",
+    "order_book",
+    "allocation",
+    "radar",
+    "spark_list",
+    "waterfall",
+    "bullet",
+    "checklist",
+    "diff",
+    "code",
+    "kv_grid",
+    "weather",
+    "flight",
+    "calendar_grid",
+    "link_card",
+    "badges"
   ],
   "messages": [
     {
@@ -574,6 +590,460 @@
           "symbol": "AAPL",
           "timeframe": "1D",
           "type": "candlestick"
+        },
+        {
+          "color_scheme": "us",
+          "id": "b_ticker_strip",
+          "items": [
+            {
+              "change_pct": 2.96,
+              "name": "NVIDIA",
+              "price": "139.0",
+              "sparkline": [
+                134.0,
+                136.0,
+                135.5,
+                139.0
+              ],
+              "symbol": "NVDA"
+            },
+            {
+              "change_pct": -0.84,
+              "name": "Bitcoin",
+              "price": "96,240",
+              "sparkline": [
+                97100.0,
+                96800.0,
+                96240.0
+              ],
+              "symbol": "BTC"
+            }
+          ],
+          "type": "ticker_strip"
+        },
+        {
+          "asks": [
+            {
+              "price": 96240.5,
+              "size": 1.92
+            },
+            {
+              "price": 96241.0,
+              "size": 4.3
+            },
+            {
+              "price": 96241.5,
+              "size": 7.65
+            }
+          ],
+          "bids": [
+            {
+              "price": 96240.0,
+              "size": 2.45
+            },
+            {
+              "price": 96239.5,
+              "size": 5.12
+            },
+            {
+              "price": 96239.0,
+              "size": 8.8
+            }
+          ],
+          "color_scheme": "us",
+          "currency": "$",
+          "id": "b_order_book",
+          "mid_price": "96,240.5",
+          "spread": "0.5 (0.00%)",
+          "symbol": "BTC/USDT",
+          "type": "order_book"
+        },
+        {
+          "color_scheme": "us",
+          "id": "b_allocation",
+          "items": [
+            {
+              "name": "NVIDIA",
+              "pnl": "+$4,120",
+              "pnl_pct": 8.16,
+              "symbol": "NVDA",
+              "tone": "success",
+              "value": "$54,591",
+              "weight": 42.5
+            },
+            {
+              "name": "Apple",
+              "pnl": "+$2,300",
+              "pnl_pct": 5.39,
+              "symbol": "AAPL",
+              "tone": "accent",
+              "value": "$44,958",
+              "weight": 35.0
+            },
+            {
+              "name": "USD",
+              "symbol": "CASH",
+              "tone": "neutral",
+              "value": "$28,901",
+              "weight": 22.5
+            }
+          ],
+          "title": "持仓分布",
+          "total_pnl": "+$6,420",
+          "total_pnl_pct": "+5.26%",
+          "total_value": "$128,450",
+          "type": "allocation"
+        },
+        {
+          "axes": [
+            "CPU",
+            "内存",
+            "磁盘",
+            "网络",
+            "延迟"
+          ],
+          "height": 190,
+          "id": "b_radar",
+          "max_value": 100.0,
+          "series": [
+            {
+              "name": "KR-Core",
+              "tone": "accent",
+              "values": [
+                88.0,
+                76.0,
+                92.0,
+                95.0,
+                90.0
+              ]
+            },
+            {
+              "name": "US-Edge",
+              "tone": "indigo",
+              "values": [
+                72.0,
+                84.0,
+                80.0,
+                78.0,
+                68.0
+              ]
+            }
+          ],
+          "title": "节点评分",
+          "type": "radar"
+        },
+        {
+          "id": "b_spark_list",
+          "items": [
+            {
+              "delta": "-12%",
+              "label": "API Gateway",
+              "subtitle": "kr-seoul",
+              "tone": "success",
+              "value": "18ms",
+              "values": [
+                24.0,
+                22.0,
+                20.0,
+                19.0,
+                18.0
+              ]
+            },
+            {
+              "delta": "+4%",
+              "label": "APNs Relay",
+              "subtitle": "cf-worker",
+              "tone": "warning",
+              "value": "42ms",
+              "values": [
+                38.0,
+                39.0,
+                41.0,
+                40.0,
+                42.0
+              ]
+            }
+          ],
+          "title": "服务延迟趋势",
+          "type": "spark_list"
+        },
+        {
+          "color_scheme": "us",
+          "height": 168,
+          "id": "b_waterfall",
+          "items": [
+            {
+              "is_total": true,
+              "label": "营收",
+              "tone": "accent",
+              "value": 120.0
+            },
+            {
+              "label": "增长",
+              "value": 32.0
+            },
+            {
+              "label": "云成本",
+              "value": -24.0
+            },
+            {
+              "label": "人力",
+              "value": -38.0
+            },
+            {
+              "is_total": true,
+              "label": "净利",
+              "tone": "success",
+              "value": 90.0
+            }
+          ],
+          "title": "月度利润桥接",
+          "type": "waterfall",
+          "unit": "k"
+        },
+        {
+          "id": "b_bullet",
+          "items": [
+            {
+              "label": "可用率",
+              "max": 100.0,
+              "ranges": [
+                98.0,
+                99.5,
+                100.0
+              ],
+              "target": 99.9,
+              "tone": "success",
+              "unit": "%",
+              "value": 99.94
+            },
+            {
+              "label": "日活目标",
+              "max": 100.0,
+              "ranges": [
+                50.0,
+                75.0,
+                100.0
+              ],
+              "target": 85.0,
+              "tone": "warning",
+              "unit": "k",
+              "value": 78.0
+            }
+          ],
+          "title": "SLA 目标达成",
+          "type": "bullet"
+        },
+        {
+          "id": "b_checklist",
+          "items": [
+            {
+              "badge": "CI",
+              "label": "单元测试全部通过",
+              "status": "done"
+            },
+            {
+              "badge": "iOS",
+              "label": "Swift 6 静态门禁通过",
+              "status": "done"
+            },
+            {
+              "label": "生产双节点滚动发布",
+              "note": "8095 + 8097",
+              "status": "pending"
+            }
+          ],
+          "show_progress": true,
+          "title": "发版检查清单",
+          "type": "checklist"
+        },
+        {
+          "additions": 1,
+          "deletions": 1,
+          "filename": "poster/schema.py",
+          "id": "b_diff",
+          "lines": [
+            {
+              "kind": "hunk",
+              "text": "@@ -70,2 +70,4 @@"
+            },
+            {
+              "kind": "context",
+              "text": "    \"candlestick\","
+            },
+            {
+              "kind": "remove",
+              "text": "    # 28 blocks"
+            },
+            {
+              "kind": "add",
+              "text": "    *BLOCKS_V3_TYPES,  # 44 blocks"
+            }
+          ],
+          "type": "diff"
+        },
+        {
+          "code": "uv tool upgrade poster-server\nposter --version",
+          "copyable": true,
+          "id": "b_code",
+          "language": "bash",
+          "show_line_numbers": true,
+          "title": "快速升级命令",
+          "type": "code"
+        },
+        {
+          "columns": 2,
+          "id": "b_kv_grid",
+          "items": [
+            {
+              "label": "版本",
+              "mono": true,
+              "tone": "accent",
+              "value": "v1.9.0"
+            },
+            {
+              "copyable": true,
+              "icon": "server.rack",
+              "label": "集群",
+              "value": "kr-seoul-01"
+            }
+          ],
+          "title": "部署元信息",
+          "type": "kv_grid"
+        },
+        {
+          "aqi": "优 32",
+          "condition": "多云转晴",
+          "feels_like": "17°",
+          "forecast": [
+            {
+              "icon": "sun.max.fill",
+              "label": "14:00",
+              "temp": "20°"
+            },
+            {
+              "icon": "cloud.sun.fill",
+              "label": "17:00",
+              "temp": "18°"
+            },
+            {
+              "icon": "moon.stars.fill",
+              "label": "20:00",
+              "temp": "15°"
+            }
+          ],
+          "high": "21°",
+          "icon": "cloud.sun.fill",
+          "id": "b_weather",
+          "location": "上海",
+          "low": "12°",
+          "metrics": [
+            {
+              "label": "湿度",
+              "value": "54%"
+            },
+            {
+              "label": "风速",
+              "value": "3级"
+            }
+          ],
+          "temp": "18",
+          "tone": "accent",
+          "type": "weather",
+          "unit": "°C"
+        },
+        {
+          "arrive_time": "10:20",
+          "carrier": "中国东航",
+          "depart_time": "08:00",
+          "duration": "2h 20m",
+          "flight_no": "MU5101",
+          "from_code": "SHA",
+          "from_name": "上海虹桥",
+          "gate": "B18",
+          "id": "b_flight",
+          "progress": 0.35,
+          "seat": "12A",
+          "status": "准点 · 登机中",
+          "terminal": "T2",
+          "to_code": "PEK",
+          "to_name": "北京首都",
+          "tone": "success",
+          "type": "flight"
+        },
+        {
+          "days": [
+            {
+              "active": true,
+              "dots": 1,
+              "label": "28"
+            },
+            {
+              "active": true,
+              "dots": 2,
+              "label": "29"
+            },
+            {
+              "label": "30"
+            },
+            {
+              "active": true,
+              "dots": 1,
+              "label": "31",
+              "today": true,
+              "tone": "accent"
+            }
+          ],
+          "events": [
+            {
+              "date": "12-31 10:00",
+              "title": "Poster v1.9.0 发版",
+              "tone": "accent"
+            }
+          ],
+          "id": "b_calendar_grid",
+          "month_label": "2026 年 12 月",
+          "title": "习惯打卡",
+          "tone": "accent",
+          "type": "calendar_grid"
+        },
+        {
+          "description": "支持 44 种原生 Block 渲染、自由实时卡画布与 E2E 加密推送。",
+          "icon": "link",
+          "id": "b_link_card",
+          "meta": [
+            "v1.9.0",
+            "Python / Swift 6"
+          ],
+          "site": "github.com",
+          "title": "Level6me/poster — 自托管富卡片推送网关",
+          "tone": "accent",
+          "type": "link_card",
+          "url": "https://github.com/Level6me/poster"
+        },
+        {
+          "id": "b_badges",
+          "items": [
+            {
+              "icon": "checkmark.circle.fill",
+              "label": "APNs",
+              "tone": "success",
+              "value": "在线"
+            },
+            {
+              "icon": "lock.shield.fill",
+              "label": "HPKE",
+              "tone": "indigo",
+              "value": "E2E"
+            },
+            {
+              "label": "Blocks",
+              "tone": "accent",
+              "value": "44"
+            }
+          ],
+          "title": "状态标签",
+          "type": "badges"
         }
       ],
       "body": "",

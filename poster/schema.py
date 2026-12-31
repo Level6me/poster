@@ -25,6 +25,15 @@ from .schema_market import (
     normalize_candlestick_block as _normalize_candlestick_block_impl,
     normalize_card_layout as _normalize_card_layout_impl,
 )
+from .schema_blocks_v3 import (
+    BLOCKS_V3_FIELD_ALIASES,
+    BLOCKS_V3_LIMITS,
+    BLOCKS_V3_RENDERER_MAP,
+    BLOCKS_V3_TYPE_ALIASES,
+    BLOCKS_V3_TYPES,
+    build_blocks_v3_specs,
+    normalize_block_v3 as _normalize_block_v3_impl,
+)
 
 PUSH_SCHEMA_VERSION = 1
 
@@ -72,6 +81,8 @@ VALID_BLOCK_TYPES: tuple[str, ...] = (
     "countdown",
     "stack",
     "candlestick",
+    # Blocks v3: 16 种高阶金融、图表、研发运维、生活行程与富信息原生块
+    *BLOCKS_V3_TYPES,
 )
 VALID_BLOCK_DISPLAY_MODES: tuple[str, ...] = ("both", "list", "detail")
 VALID_BLOCK_SURFACES: tuple[str, ...] = ("card", "plain")
@@ -92,19 +103,22 @@ SURFACE_TEMPLATES: tuple[str, ...] = ("progress", "kpi", "timer", "status")
 SURFACE_STATES: tuple[str, ...] = ("live", "stale", "paused", "completed", "failed")
 SURFACE_LIVE_ACTIVITY_MODES: tuple[str, ...] = ("auto", "start", "update", "end", "none")
 
-# 全部 28 种 VALID_BLOCK_TYPES 的跨形态准入分层（前 4 个互斥分层并集 == VALID_BLOCK_TYPES）。
+# 全部 44 种 VALID_BLOCK_TYPES 的跨形态准入分层（前 4 个互斥分层并集 == VALID_BLOCK_TYPES）。
 SURFACE_BLOCK_TIERS: dict[str, tuple[str, ...]] = {
     "tier1_native": (
         "progress", "countdown", "hero_kpi", "metrics", "stat_grid", "rings", "gauge", "steps",
     ),
     "tier2_widget_native_island_degraded": (
         "status_strip", "bar_stack", "chart", "candlestick", "donut", "rank_bars", "node_grid",
+        "ticker_strip", "allocation", "spark_list", "bullet", "weather", "flight", "badges",
     ),
     "tier3_summary_fallback": (
         "callout", "timeline", "bilingual", "markdown",
+        "checklist", "kv_grid", "link_card",
     ),
     "tier4_forbidden": (
         "html", "gallery", "table", "log_tail", "heatmap", "section", "row", "stack", "divider",
+        "order_book", "radar", "waterfall", "diff", "code", "calendar_grid",
     ),
     # 布局容器不直接渲染，但投影提取器会递归穿透其内部子块。
     "transparent_containers": ("section", "row", "stack"),
@@ -190,8 +204,8 @@ LIMITS: dict[str, int] = {
     "max_media_bytes": 5 * 1024 * 1024,
     "meta_bytes": 4_096,
     "card_min_refresh_interval_seconds": 1,
-    # Blocks v2 通用上限
-    "max_blocks": 40,
+    # Blocks v2/v3 通用上限
+    "max_blocks": 48,
     "block_id": 48,
     "max_stat_grid": 16,
     "max_rings": 4,
@@ -329,6 +343,7 @@ BLOCK_TYPE_ALIASES: dict[str, str] = {
     "vstack": "stack",
     "kline": "candlestick",
     "ohlc": "candlestick",
+    **BLOCKS_V3_TYPE_ALIASES,
 }
 ACTION_TYPE_ALIASES: dict[str, str] = {"url": "open_url"}
 
@@ -362,6 +377,7 @@ BLOCK_FIELD_ALIASES: dict[str, dict[str, list[str]]] = {
     "countdown": {},
     "stack": {},
     "candlestick": {"candles": ["data", "bars", "kline"]},
+    **BLOCKS_V3_FIELD_ALIASES,
 }
 
 TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
@@ -463,6 +479,7 @@ BLOCK_LIMITS_SPEC: dict[str, dict[str, int]] = {
         "max_markers": LIMITS["max_candle_markers"],
         "max_stats": LIMITS["max_candle_stats"],
     },
+    **BLOCKS_V3_LIMITS,
 }
 
 ACTION_LIMITS_SPEC: dict[str, int] = {
@@ -501,6 +518,7 @@ BLOCK_RENDERER_MAP: dict[str, dict[str, str]] = {
     "countdown": {"web_css_class": "v2-countdown", "ios_view": "CountdownBlockView"},
     "stack": {"web_css_class": "v2-stack", "ios_view": "StackBlockView"},
     "candlestick": {"web_css_class": "v2-candlestick", "ios_view": "CandlestickBlockView"},
+    **BLOCKS_V3_RENDERER_MAP,
 }
 
 HTML_WHITELIST_SPEC: dict[str, Any] = {
@@ -883,6 +901,7 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "limits": BLOCK_LIMITS_SPEC["candlestick"],
             "widget_supported": False,
         },
+        **build_blocks_v3_specs(),
     },
     "endpoint_capabilities": ENDPOINT_CAPABILITIES,
     "clients": {
@@ -1981,6 +2000,20 @@ def normalize_single_block(
             normalize_tone=normalize_tone,
             normalize_stat_items=_normalize_stat_items,
         )
+    elif btype in BLOCKS_V3_TYPES:
+        out = _normalize_block_v3_impl(
+            btype,
+            blk,
+            default_tone=default_tone,
+            sanitize_single_line=sanitize_single_line,
+            sanitize_multiline=sanitize_multiline,
+            to_scalar_str=to_scalar_str,
+            to_int=to_int,
+            to_bool=to_bool,
+            normalize_tone=normalize_tone,
+            safe_http_url=safe_http_url,
+            safe_media_url=safe_media_url,
+        )
 
     if out is None:
         return None
@@ -2171,6 +2204,27 @@ def derive_summary(
         parts_tl = [p for p in (it0.get("title"), it0.get("text")) if p]
         if parts_tl:
             return _WS_COLLAPSE_RE.sub(" ", " · ".join(parts_tl))[: LIMITS["auto_summary"]]
+    if "weather" in by_type:
+        wb = by_type["weather"]
+        w_parts = [p for p in (wb.get("location"), f"{wb.get('temp')}{wb.get('unit') or ''}", wb.get("condition")) if p]
+        if w_parts:
+            return " · ".join(w_parts)[: LIMITS["auto_summary"]]
+    if "flight" in by_type:
+        fb = by_type["flight"]
+        f_parts = [p for p in (fb.get("flight_no"), f"{fb.get('from_code')}→{fb.get('to_code')}", fb.get("status")) if p]
+        if f_parts:
+            return " · ".join(f_parts)[: LIMITS["auto_summary"]]
+    if "ticker_strip" in by_type and by_type["ticker_strip"].get("items"):
+        t_parts = [f"{it.get('symbol')} {it.get('price')}" for it in by_type["ticker_strip"]["items"][:3]]
+        if t_parts:
+            return " · ".join(t_parts)[: LIMITS["auto_summary"]]
+    if "link_card" in by_type and by_type["link_card"].get("title"):
+        return str(by_type["link_card"]["title"])[: LIMITS["auto_summary"]]
+    if "checklist" in by_type and by_type["checklist"].get("items"):
+        c_items = by_type["checklist"]["items"]
+        done_n = sum(1 for x in c_items if x.get("status") == "done")
+        c_title = str(by_type["checklist"].get("title") or "清单")
+        return f"{c_title} ({done_n}/{len(c_items)})"[: LIMITS["auto_summary"]]
 
     if images:
         return f"[图片 ×{len(images)}]" if len(images) > 1 else "[图片]"

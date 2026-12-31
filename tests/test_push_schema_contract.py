@@ -58,7 +58,7 @@ class PushSchemaContractTests(unittest.TestCase):
         self.assertEqual(c["schema_version"], schema.PUSH_SCHEMA_VERSION)
         self.assertEqual(c["spec"], "poster.push.v1")
         self.assertEqual(list(schema.VALID_BLOCK_TYPES), c["block_types"])
-        self.assertEqual(len(c["block_types"]), 28)
+        self.assertEqual(len(c["block_types"]), 44)
         self.assertEqual(set(c["blocks_spec"]), set(c["block_types"]))
         self.assertEqual(set(c["block_limits"]), set(c["block_types"]))
         self.assertEqual(set(c["block_field_aliases"]), set(c["block_types"]))
@@ -270,6 +270,86 @@ class PushSchemaContractTests(unittest.TestCase):
                     "candles": [{"t": "10:00", "o": 100, "h": 105, "l": 99, "c": 103, "v": 1000}],
                 },
                 lambda b: b["symbol"] == "AAPL" and len(b["candles"]) == 1,
+            ),
+            (
+                "ticker_strip",
+                {"type": "ticker_strip", "items": [{"symbol": "NVDA", "price": "139.0", "change_pct": 2.5}]},
+                lambda b: b["items"][0]["symbol"] == "NVDA",
+            ),
+            (
+                "order_book",
+                {"type": "order_book", "bids": [[100.0, 2.5]], "asks": [[100.5, 1.8]]},
+                lambda b: len(b["bids"]) == 1 and len(b["asks"]) == 1,
+            ),
+            (
+                "allocation",
+                {"type": "allocation", "items": [{"symbol": "NVDA", "weight": 50, "value": "$50k"}]},
+                lambda b: b["items"][0]["weight"] == 50.0,
+            ),
+            (
+                "radar",
+                {"type": "radar", "axes": ["A", "B", "C"], "series": [{"name": "S1", "values": [80, 90, 70]}]},
+                lambda b: len(b["axes"]) == 3 and len(b["series"]) == 1,
+            ),
+            (
+                "spark_list",
+                {"type": "spark_list", "items": [{"label": "API", "value": "18ms", "values": [20, 18]}]},
+                lambda b: b["items"][0]["value"] == "18ms",
+            ),
+            (
+                "waterfall",
+                {"type": "waterfall", "items": [{"label": "收入", "value": 100}, {"label": "成本", "value": -40}]},
+                lambda b: len(b["items"]) == 2,
+            ),
+            (
+                "bullet",
+                {"type": "bullet", "items": [{"label": "SLA", "value": 99.9, "target": 99.5, "max": 100}]},
+                lambda b: b["items"][0]["target"] == 99.5,
+            ),
+            (
+                "checklist",
+                {"type": "checklist", "items": [{"label": "CI", "status": "done"}]},
+                lambda b: b["items"][0]["status"] == "done",
+            ),
+            (
+                "diff",
+                {"type": "diff", "filename": "a.py", "text": "+new\n-old"},
+                lambda b: b["additions"] == 1 and b["deletions"] == 1,
+            ),
+            (
+                "code",
+                {"type": "code", "language": "python", "code": "print(1)"},
+                lambda b: b["code"] == "print(1)" and b["language"] == "python",
+            ),
+            (
+                "kv_grid",
+                {"type": "kv_grid", "items": [{"label": "版本", "value": "1.9.0"}]},
+                lambda b: b["items"][0]["value"] == "1.9.0",
+            ),
+            (
+                "weather",
+                {"type": "weather", "location": "上海", "temp": "18"},
+                lambda b: b["temp"] == "18" and b["location"] == "上海",
+            ),
+            (
+                "flight",
+                {"type": "flight", "from_code": "SHA", "to_code": "PEK"},
+                lambda b: b["from_code"] == "SHA" and b["to_code"] == "PEK",
+            ),
+            (
+                "calendar_grid",
+                {"type": "calendar_grid", "days": [{"label": "1", "active": True}]},
+                lambda b: b["days"][0]["active"] is True,
+            ),
+            (
+                "link_card",
+                {"type": "link_card", "title": "Poster", "url": "https://poster.level6.me"},
+                lambda b: b["title"] == "Poster",
+            ),
+            (
+                "badges",
+                {"type": "badges", "items": [{"label": "OK", "tone": "success"}]},
+                lambda b: b["items"][0]["label"] == "OK",
             ),
         ]
         self.assertEqual([name for name, _, _ in cases], list(self.contract["block_types"]))
