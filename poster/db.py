@@ -1197,6 +1197,7 @@ class PosterDB:
             "started_at": float(meta.get("started_at") or 0.0),
             "finished_at": float(meta.get("finished_at") or 0.0),
             "surface": meta.get("surface") if isinstance(meta.get("surface"), dict) else None,
+            "card_layout": meta.get("card_layout") if isinstance(meta.get("card_layout"), dict) else None,
             "channel": row["channel_id"],
             "thread": row["thread"] or "",
             "title": row["title"] or "",

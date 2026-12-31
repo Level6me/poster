@@ -58,7 +58,7 @@ class PushSchemaContractTests(unittest.TestCase):
         self.assertEqual(c["schema_version"], schema.PUSH_SCHEMA_VERSION)
         self.assertEqual(c["spec"], "poster.push.v1")
         self.assertEqual(list(schema.VALID_BLOCK_TYPES), c["block_types"])
-        self.assertEqual(len(c["block_types"]), 26)
+        self.assertEqual(len(c["block_types"]), 28)
         self.assertEqual(set(c["blocks_spec"]), set(c["block_types"]))
         self.assertEqual(set(c["block_limits"]), set(c["block_types"]))
         self.assertEqual(set(c["block_field_aliases"]), set(c["block_types"]))
@@ -256,6 +256,20 @@ class PushSchemaContractTests(unittest.TestCase):
                 "countdown",
                 {"type": "countdown", "target_ts": 1900000000},
                 lambda b: b["target_ts"] == 1900000000,
+            ),
+            (
+                "stack",
+                {"type": "stack", "items": [{"type": "callout", "text": "stacked"}]},
+                lambda b: len(b["items"]) == 1 and b["items"][0]["type"] == "callout",
+            ),
+            (
+                "candlestick",
+                {
+                    "type": "candlestick",
+                    "symbol": "AAPL",
+                    "candles": [{"t": "10:00", "o": 100, "h": 105, "l": 99, "c": 103, "v": 1000}],
+                },
+                lambda b: b["symbol"] == "AAPL" and len(b["candles"]) == 1,
             ),
         ]
         self.assertEqual([name for name, _, _ in cases], list(self.contract["block_types"]))

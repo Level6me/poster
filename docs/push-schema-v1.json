@@ -84,6 +84,13 @@
       ]
     },
     "callout": {},
+    "candlestick": {
+      "candles": [
+        "data",
+        "bars",
+        "kline"
+      ]
+    },
     "chart": {},
     "countdown": {},
     "divider": {},
@@ -129,6 +136,7 @@
     "rings": {},
     "row": {},
     "section": {},
+    "stack": {},
     "stat_grid": {},
     "status_strip": {},
     "steps": {},
@@ -153,6 +161,13 @@
       "icon": 32,
       "text": 500,
       "title": 80
+    },
+    "candlestick": {
+      "max_candles": 240,
+      "max_markers": 24,
+      "max_overlays": 8,
+      "max_refs": 6,
+      "max_stats": 12
     },
     "chart": {
       "max_points": 120,
@@ -230,6 +245,9 @@
       "subtitle": 120,
       "title": 64
     },
+    "stack": {
+      "max_items": 6
+    },
     "stat_grid": {
       "max_items": 16
     },
@@ -251,7 +269,11 @@
     }
   },
   "block_type_aliases": {
-    "kv": "metrics"
+    "column": "stack",
+    "kline": "candlestick",
+    "kv": "metrics",
+    "ohlc": "candlestick",
+    "vstack": "stack"
   },
   "block_types": [
     "metrics",
@@ -279,7 +301,9 @@
     "rank_bars",
     "steps",
     "log_tail",
-    "countdown"
+    "countdown",
+    "stack",
+    "candlestick"
   ],
   "blocks_spec": {
     "bar_stack": {
@@ -362,6 +386,68 @@
       "required": [
         "type",
         "text"
+      ],
+      "widget_supported": false
+    },
+    "candlestick": {
+      "color_schemes": [
+        "us",
+        "cn"
+      ],
+      "field_aliases": {
+        "candles": [
+          "data",
+          "bars",
+          "kline"
+        ]
+      },
+      "limits": {
+        "max_candles": 240,
+        "max_markers": 24,
+        "max_overlays": 8,
+        "max_refs": 6,
+        "max_stats": 12
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "full_preview",
+        "symbol",
+        "name",
+        "market",
+        "currency",
+        "timeframe",
+        "color_scheme",
+        "price",
+        "prev_close",
+        "change",
+        "change_pct",
+        "overlays",
+        "sub_indicator",
+        "height",
+        "show_header",
+        "show_volume",
+        "show_grid",
+        "show_stats",
+        "stats",
+        "reference_lines",
+        "markers",
+        "unit"
+      ],
+      "renderers": {
+        "ios_view": "CandlestickBlockView",
+        "web_css_class": "v2-candlestick"
+      },
+      "required": [
+        "type",
+        "candles"
+      ],
+      "sub_indicators": [
+        "volume",
+        "macd",
+        "rsi",
+        "none"
       ],
       "widget_supported": false
     },
@@ -899,6 +985,34 @@
       ],
       "widget_supported": false
     },
+    "stack": {
+      "aligns": [
+        "leading",
+        "center",
+        "trailing"
+      ],
+      "field_aliases": {},
+      "limits": {
+        "max_items": 6
+      },
+      "optional": [
+        "id",
+        "display",
+        "surface",
+        "spacing",
+        "align",
+        "full_preview"
+      ],
+      "renderers": {
+        "ios_view": "StackBlockView",
+        "web_css_class": "v2-stack"
+      },
+      "required": [
+        "type",
+        "items"
+      ],
+      "widget_supported": false
+    },
     "stat_grid": {
       "field_aliases": {},
       "limits": {
@@ -1123,7 +1237,9 @@
         "rank_bars",
         "steps",
         "log_tail",
-        "countdown"
+        "countdown",
+        "stack",
+        "candlestick"
       ],
       "html_modes": [
         "inline",
@@ -1181,7 +1297,9 @@
         "rank_bars",
         "steps",
         "log_tail",
-        "countdown"
+        "countdown",
+        "stack",
+        "candlestick"
       ],
       "html_modes": [
         "inline",
@@ -1209,6 +1327,7 @@
           "status_strip",
           "bar_stack",
           "chart",
+          "candlestick",
           "donut",
           "rank_bars",
           "node_grid"
@@ -1227,11 +1346,13 @@
           "heatmap",
           "section",
           "row",
+          "stack",
           "divider"
         ],
         "transparent_containers": [
           "section",
-          "row"
+          "row",
+          "stack"
         ]
       },
       "blocks": [
@@ -1365,7 +1486,9 @@
         "rank_bars",
         "steps",
         "log_tail",
-        "countdown"
+        "countdown",
+        "stack",
+        "candlestick"
       ],
       "format_html_shorthand": "format=html + body 会转成 html 块并清空 body",
       "notes": "gallery / markdown 只能通过 blocks 数组传入",
@@ -1404,7 +1527,9 @@
         "rank_bars",
         "steps",
         "log_tail",
-        "countdown"
+        "countdown",
+        "stack",
+        "candlestick"
       ],
       "mode": "upsert",
       "top_level_shorthands": [
@@ -1730,6 +1855,11 @@
     "image_caption": 160,
     "max_actions": 8,
     "max_blocks": 40,
+    "max_candle_markers": 24,
+    "max_candle_overlays": 8,
+    "max_candle_refs": 6,
+    "max_candle_stats": 12,
+    "max_candles": 240,
     "max_chart_points": 120,
     "max_chart_series": 4,
     "max_heatmap_cells": 168,
@@ -1741,6 +1871,7 @@
     "max_rank_bars": 12,
     "max_rings": 4,
     "max_segments": 8,
+    "max_stack_items": 6,
     "max_stat_grid": 16,
     "max_status_points": 60,
     "max_steps": 8,

@@ -60,6 +60,7 @@ from .schema import (
     normalize_actions as _normalize_actions,
     normalize_bilingual_block as _normalize_bilingual_block,
     normalize_blocks as _normalize_blocks,
+    normalize_candle_item as _normalize_candle_item,
     normalize_single_block as _normalize_single_block,
     VALID_LOG_LEVELS as _VALID_LOG_LEVELS,
     VALID_STATUS_POINTS as _VALID_STATUS_POINTS,
@@ -220,6 +221,44 @@ def _apply_single_block_patch(
             updated["latency"] = _sanitize_single_line(patch.get("latency"), 24)
         return updated
 
+    # 3.5 candlestick 增量追加新 K 线或实时更新最新一根 K 线 (OHLCV tick)
+    if btype == "candlestick" and (
+        isinstance(patch.get("append_candle"), dict) or isinstance(patch.get("update_last_candle"), dict)
+    ):
+        updated = dict(cur)
+        candles = [dict(x) for x in (cur.get("candles") or []) if isinstance(x, dict)]
+        if isinstance(patch.get("update_last_candle"), dict) and candles:
+            raw_u = patch["update_last_candle"]
+            merged_last = dict(candles[-1])
+            for k_src, k_dst in (
+                ("t", "t"), ("time", "t"),
+                ("o", "o"), ("open", "o"),
+                ("h", "h"), ("high", "h"),
+                ("l", "l"), ("low", "l"),
+                ("c", "c"), ("close", "c"),
+                ("v", "v"), ("volume", "v"),
+                ("turnover", "turnover"), ("amount", "turnover"),
+            ):
+                if k_src in raw_u and raw_u[k_src] is not None:
+                    merged_last[k_dst] = raw_u[k_src]
+            norm_last = _normalize_candle_item(merged_last)
+            if norm_last is not None:
+                candles[-1] = norm_last
+        if isinstance(patch.get("append_candle"), dict):
+            norm_new_c = _normalize_candle_item(patch["append_candle"])
+            if norm_new_c is not None:
+                candles.append(norm_new_c)
+        candles = candles[-LIMITS["max_candles"] :]
+        updated["candles"] = candles
+        if candles:
+            last_c = float(candles[-1]["c"])
+            updated["price"] = round(last_c, 6)
+            base_ref = float(updated.get("prev_close") or 0) or float(candles[0]["o"])
+            if base_ref > 0:
+                updated["change"] = round(last_c - base_ref, 6)
+                updated["change_pct"] = round(((last_c - base_ref) / base_ref) * 100.0, 4)
+        return updated
+
     # 4. 整块字段合并 / 替换（保留原有 type 与 id）
     merged_raw = dict(cur)
     for k, v in patch.items():
@@ -255,8 +294,9 @@ def _apply_block_patches(
                     result[i] = updated
                 matched = True
                 break
-            if cur.get("type") == "row" and isinstance(cur.get("items"), list):
+            if cur.get("type") in ("row", "stack") and isinstance(cur.get("items"), list):
                 row_items = list(cur["items"])
+                is_row = cur.get("type") == "row"
                 for j, child in enumerate(row_items):
                     if isinstance(child, dict) and child.get("id") == pid:
                         updated_child = _apply_single_block_patch(child, raw_p, default_tone=default_tone, allow_row=False)
@@ -275,6 +315,25 @@ def _apply_block_patches(
                             result[i] = new_row
                         matched = True
                         break
+                    if is_row and isinstance(child, dict) and child.get("type") == "stack" and isinstance(child.get("items"), list):
+                        st_items = list(child["items"])
+                        for k, grand in enumerate(st_items):
+                            if isinstance(grand, dict) and grand.get("id") == pid:
+                                updated_g = _apply_single_block_patch(grand, raw_p, default_tone=default_tone, allow_row=False)
+                                if updated_g is None:
+                                    st_items.pop(k)
+                                else:
+                                    st_items[k] = updated_g
+                                new_st = dict(child)
+                                new_st["items"] = st_items
+                                row_items[j] = new_st
+                                new_row = dict(cur)
+                                new_row["items"] = row_items
+                                result[i] = new_row
+                                matched = True
+                                break
+                        if matched:
+                            break
                 if matched:
                     break
         if not matched and not _to_bool(raw_p.get("remove"), False) and len(result) < LIMITS["max_blocks"]:

@@ -48,6 +48,8 @@ ALL_26_BLOCK_TYPES = [
     "steps",
     "log_tail",
     "countdown",
+    "stack",
+    "candlestick",
 ]
 
 
@@ -302,6 +304,43 @@ def _raw_all_blocks_payload() -> dict:
                 "mode": "countdown",
                 "tone": "accent",
                 "finished_text": "已到期",
+            },
+            {
+                "id": "b_stack",
+                "type": "stack",
+                "spacing": 6,
+                "items": [
+                    {"type": "callout", "tone": "accent", "title": "自由容器", "text": "可嵌套进 row 实现 Bento 拼图"},
+                ],
+            },
+            {
+                "id": "b_candlestick",
+                "type": "candlestick",
+                "symbol": "AAPL",
+                "name": "Apple Inc.",
+                "market": "NASDAQ",
+                "currency": "$",
+                "timeframe": "1D",
+                "color_scheme": "us",
+                "prev_close": 244.2,
+                "overlays": ["MA5", "MA10", "BOLL"],
+                "sub_indicator": "volume",
+                "height": 220,
+                "candles": [
+                    {"t": "12-26", "o": 241.0, "h": 244.5, "l": 240.2, "c": 243.8, "v": 41200000},
+                    {"t": "12-27", "o": 243.9, "h": 246.0, "l": 242.5, "c": 244.2, "v": 38900000},
+                    {"t": "12-30", "o": 244.5, "h": 249.2, "l": 244.0, "c": 248.6, "v": 46500000},
+                ],
+                "stats": [
+                    {"label": "市盈率", "value": "34.2"},
+                    {"label": "总市值", "value": "3.74T"},
+                ],
+                "reference_lines": [
+                    {"value": 245.0, "label": "成本价", "tone": "warning"},
+                ],
+                "markers": [
+                    {"index": 0, "label": "B", "tone": "success"},
+                ],
             },
         ],
     }

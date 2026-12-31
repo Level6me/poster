@@ -13,6 +13,19 @@ import time
 from typing import Any
 import urllib.parse
 
+from .schema_market import (
+    VALID_CANDLE_COLOR_SCHEMES,
+    VALID_CANDLE_SUB_INDICATORS,
+    VALID_CARD_FOOTER_MODES,
+    VALID_CARD_HEADER_MODES,
+    VALID_CARD_LAYOUT_MODES,
+    VALID_CARD_PADDING_MODES,
+    VALID_STACK_ALIGNS,
+    normalize_candle_item as _normalize_candle_item_impl,
+    normalize_candlestick_block as _normalize_candlestick_block_impl,
+    normalize_card_layout as _normalize_card_layout_impl,
+)
+
 PUSH_SCHEMA_VERSION = 1
 
 # 有序枚举：既派生运行时白名单集合，也是契约 JSON 的稳定输出顺序。
@@ -57,6 +70,8 @@ VALID_BLOCK_TYPES: tuple[str, ...] = (
     "steps",
     "log_tail",
     "countdown",
+    "stack",
+    "candlestick",
 )
 VALID_BLOCK_DISPLAY_MODES: tuple[str, ...] = ("both", "list", "detail")
 VALID_BLOCK_SURFACES: tuple[str, ...] = ("card", "plain")
@@ -77,22 +92,22 @@ SURFACE_TEMPLATES: tuple[str, ...] = ("progress", "kpi", "timer", "status")
 SURFACE_STATES: tuple[str, ...] = ("live", "stale", "paused", "completed", "failed")
 SURFACE_LIVE_ACTIVITY_MODES: tuple[str, ...] = ("auto", "start", "update", "end", "none")
 
-# 全部 26 种 VALID_BLOCK_TYPES 的跨形态准入分层（前 4 个互斥分层并集 == VALID_BLOCK_TYPES）。
+# 全部 28 种 VALID_BLOCK_TYPES 的跨形态准入分层（前 4 个互斥分层并集 == VALID_BLOCK_TYPES）。
 SURFACE_BLOCK_TIERS: dict[str, tuple[str, ...]] = {
     "tier1_native": (
         "progress", "countdown", "hero_kpi", "metrics", "stat_grid", "rings", "gauge", "steps",
     ),
     "tier2_widget_native_island_degraded": (
-        "status_strip", "bar_stack", "chart", "donut", "rank_bars", "node_grid",
+        "status_strip", "bar_stack", "chart", "candlestick", "donut", "rank_bars", "node_grid",
     ),
     "tier3_summary_fallback": (
         "callout", "timeline", "bilingual", "markdown",
     ),
     "tier4_forbidden": (
-        "html", "gallery", "table", "log_tail", "heatmap", "section", "row", "divider",
+        "html", "gallery", "table", "log_tail", "heatmap", "section", "row", "stack", "divider",
     ),
     # 布局容器不直接渲染，但投影提取器会递归穿透其内部子块。
-    "transparent_containers": ("section", "row"),
+    "transparent_containers": ("section", "row", "stack"),
 }
 
 SURFACE_LIMITS: dict[str, int] = {
@@ -188,6 +203,12 @@ LIMITS: dict[str, int] = {
     "max_nodes": 24,
     "max_rank_bars": 12,
     "max_heatmap_cells": 168,
+    "max_stack_items": 6,
+    "max_candles": 240,
+    "max_candle_overlays": 8,
+    "max_candle_refs": 6,
+    "max_candle_markers": 24,
+    "max_candle_stats": 12,
     "max_steps": 8,
     "max_log_lines": 30,
     "max_segments": 8,
@@ -302,7 +323,13 @@ _SANDBOX_CSS_BANNED_PROP_RE = re.compile(
 # 同步 8 处实现与文档，并跑 npm test / python unittest 的跨端守卫。
 # ---------------------------------------------------------------------------
 
-BLOCK_TYPE_ALIASES: dict[str, str] = {"kv": "metrics"}
+BLOCK_TYPE_ALIASES: dict[str, str] = {
+    "kv": "metrics",
+    "column": "stack",
+    "vstack": "stack",
+    "kline": "candlestick",
+    "ohlc": "candlestick",
+}
 ACTION_TYPE_ALIASES: dict[str, str] = {"url": "open_url"}
 
 # canonical_field -> 实际接受的别名（按块分组）
@@ -333,6 +360,8 @@ BLOCK_FIELD_ALIASES: dict[str, dict[str, list[str]]] = {
     "steps": {},
     "log_tail": {},
     "countdown": {},
+    "stack": {},
+    "candlestick": {"candles": ["data", "bars", "kline"]},
 }
 
 TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
@@ -426,6 +455,14 @@ BLOCK_LIMITS_SPEC: dict[str, dict[str, int]] = {
     "steps": {"max_items": LIMITS["max_steps"]},
     "log_tail": {"max_lines": LIMITS["max_log_lines"]},
     "countdown": {"label": 64, "finished_text": 48},
+    "stack": {"max_items": LIMITS["max_stack_items"]},
+    "candlestick": {
+        "max_candles": LIMITS["max_candles"],
+        "max_overlays": LIMITS["max_candle_overlays"],
+        "max_refs": LIMITS["max_candle_refs"],
+        "max_markers": LIMITS["max_candle_markers"],
+        "max_stats": LIMITS["max_candle_stats"],
+    },
 }
 
 ACTION_LIMITS_SPEC: dict[str, int] = {
@@ -462,6 +499,8 @@ BLOCK_RENDERER_MAP: dict[str, dict[str, str]] = {
     "steps": {"web_css_class": "v2-steps", "ios_view": "StepsBlockView"},
     "log_tail": {"web_css_class": "v2-log-tail", "ios_view": "LogTailBlockView"},
     "countdown": {"web_css_class": "v2-countdown", "ios_view": "CountdownBlockView"},
+    "stack": {"web_css_class": "v2-stack", "ios_view": "StackBlockView"},
+    "candlestick": {"web_css_class": "v2-candlestick", "ios_view": "CandlestickBlockView"},
 }
 
 HTML_WHITELIST_SPEC: dict[str, Any] = {
@@ -816,6 +855,32 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "field_aliases": BLOCK_FIELD_ALIASES["countdown"],
             "renderers": BLOCK_RENDERER_MAP["countdown"],
             "limits": BLOCK_LIMITS_SPEC["countdown"],
+            "widget_supported": False,
+        },
+        "stack": {
+            "required": ["type", "items"],
+            "optional": ["id", "display", "surface", "spacing", "align", "full_preview"],
+            "aligns": list(VALID_STACK_ALIGNS),
+            "field_aliases": BLOCK_FIELD_ALIASES["stack"],
+            "renderers": BLOCK_RENDERER_MAP["stack"],
+            "limits": BLOCK_LIMITS_SPEC["stack"],
+            "widget_supported": False,
+        },
+        "candlestick": {
+            "required": ["type", "candles"],
+            "optional": [
+                "id", "display", "surface", "full_preview",
+                "symbol", "name", "market", "currency", "timeframe", "color_scheme",
+                "price", "prev_close", "change", "change_pct",
+                "overlays", "sub_indicator", "height",
+                "show_header", "show_volume", "show_grid", "show_stats",
+                "stats", "reference_lines", "markers", "unit",
+            ],
+            "color_schemes": list(VALID_CANDLE_COLOR_SCHEMES),
+            "sub_indicators": list(VALID_CANDLE_SUB_INDICATORS),
+            "field_aliases": BLOCK_FIELD_ALIASES["candlestick"],
+            "renderers": BLOCK_RENDERER_MAP["candlestick"],
+            "limits": BLOCK_LIMITS_SPEC["candlestick"],
             "widget_supported": False,
         },
     },
@@ -1388,7 +1453,19 @@ def _attach_common_block_meta(out: dict[str, Any], raw: dict[str, Any]) -> dict[
     surf = sanitize_single_line(raw.get("surface") or "", 12).lower()
     if surf in VALID_BLOCK_SURFACES and surf != "card":
         out["surface"] = surf
+    if to_bool(raw.get("full_preview") if "full_preview" in raw else raw.get("fullPreview"), False):
+        out["full_preview"] = True
     return out
+
+
+def normalize_candle_item(raw: Any) -> dict[str, Any] | None:
+    return _normalize_candle_item_impl(raw, sanitize_single_line=sanitize_single_line, to_scalar_str=to_scalar_str)
+
+
+def normalize_card_layout(raw: Any) -> dict[str, Any] | None:
+    return _normalize_card_layout_impl(
+        raw, sanitize_single_line=sanitize_single_line, to_scalar_str=to_scalar_str, to_int=to_int
+    )
 
 
 def normalize_single_block(
@@ -1396,15 +1473,17 @@ def normalize_single_block(
     *,
     default_tone: str = "accent",
     allow_row: bool = True,
+    allow_stack: bool = True,
 ) -> dict[str, Any] | None:
     if not isinstance(blk, dict):
         return None
     btype = sanitize_single_line(blk.get("type") or "", 24).lower()
     if not btype:
         return None
+    btype = BLOCK_TYPE_ALIASES.get(btype, btype)
 
     out: dict[str, Any] | None = None
-    if btype in {"metrics", "kv"}:
+    if btype == "metrics":
         items = normalize_metrics_items(blk.get("items") if "items" in blk else blk.get("data"))
         if items:
             out = {"type": "metrics", "items": items}
@@ -1452,19 +1531,36 @@ def normalize_single_block(
         if isinstance(raw_items, list):
             children: list[dict[str, Any]] = []
             for ch in raw_items:
-                norm_ch = normalize_single_block(ch, default_tone=default_tone, allow_row=False)
+                norm_ch = normalize_single_block(ch, default_tone=default_tone, allow_row=False, allow_stack=True)
                 if norm_ch is not None:
                     children.append(norm_ch)
-                if len(children) >= 2:
+                if len(children) >= 3:
                     break
-            if len(children) == 2:
+            if len(children) >= 2:
                 out = {"type": "row", "items": children}
-                raw_ratio = blk.get("ratio")
-                if isinstance(raw_ratio, list) and len(raw_ratio) == 2:
-                    r0 = _to_float(raw_ratio[0])
-                    r1 = _to_float(raw_ratio[1])
-                    if r0 and r1 and r0 > 0 and r1 > 0:
-                        out["ratio"] = [round(max(0.25, min(4.0, r0)), 2), round(max(0.25, min(4.0, r1)), 2)]
+                raw_ratio = blk.get("ratio") if "ratio" in blk else blk.get("ratios")
+                if isinstance(raw_ratio, list) and len(raw_ratio) == len(children):
+                    parsed_r = [_to_float(x) for x in raw_ratio]
+                    if all(r is not None and r > 0 for r in parsed_r):
+                        out["ratio"] = [round(max(0.25, min(6.0, float(r))), 2) for r in parsed_r]
+    elif btype == "stack" and allow_stack:
+        raw_items = blk.get("items")
+        if isinstance(raw_items, list):
+            children_st: list[dict[str, Any]] = []
+            for ch in raw_items:
+                norm_ch = normalize_single_block(ch, default_tone=default_tone, allow_row=False, allow_stack=False)
+                if norm_ch is not None:
+                    children_st.append(norm_ch)
+                if len(children_st) >= LIMITS["max_stack_items"]:
+                    break
+            if children_st:
+                out = {"type": "stack", "items": children_st}
+                if "spacing" in blk and blk["spacing"] is not None:
+                    sp = max(0, min(24, to_int(blk.get("spacing"), 8)))
+                    out["spacing"] = sp
+                al = sanitize_single_line(blk.get("align") or "leading", 16).lower()
+                if al in VALID_STACK_ALIGNS and al != "leading":
+                    out["align"] = al
     elif btype == "callout":
         text = sanitize_multiline(blk.get("text") or "", 500, strip_edges=True)
         if text:
@@ -1625,7 +1721,7 @@ def normalize_single_block(
             kind = sanitize_single_line(blk.get("kind") or "line", 12).lower()
             if kind not in VALID_CHART_KINDS:
                 kind = "line"
-            h = max(60, min(220, to_int(blk.get("height"), 110)))
+            h = max(60, min(420, to_int(blk.get("height"), 110)))
             out = {
                 "type": "chart",
                 "kind": kind,
@@ -1874,6 +1970,17 @@ def normalize_single_block(
             ft = sanitize_single_line(blk.get("finished_text") or "", 48)
             if ft:
                 out["finished_text"] = ft
+    elif btype == "candlestick":
+        out = _normalize_candlestick_block_impl(
+            blk,
+            limits=LIMITS,
+            sanitize_single_line=sanitize_single_line,
+            to_scalar_str=to_scalar_str,
+            to_int=to_int,
+            to_bool=to_bool,
+            normalize_tone=normalize_tone,
+            normalize_stat_items=_normalize_stat_items,
+        )
 
     if out is None:
         return None
@@ -2002,6 +2109,21 @@ def derive_summary(
         s = f"{hk.get('label') or ''}: {hk.get('value') or ''}{hk.get('unit') or ''}".strip(": ")
         if s:
             return s[: LIMITS["auto_summary"]]
+    if "candlestick" in by_type:
+        cs = by_type["candlestick"]
+        sym = str(cs.get("symbol") or cs.get("name") or "").strip()
+        cur = str(cs.get("currency") or "").strip()
+        pr = cs.get("price")
+        pct = cs.get("change_pct")
+        parts_cs = []
+        if sym:
+            parts_cs.append(sym)
+        if pr is not None:
+            parts_cs.append(f"{cur}{pr:g}" if isinstance(pr, (int, float)) else f"{cur}{pr}")
+        if isinstance(pct, (int, float)):
+            parts_cs.append(f"{pct:+.2f}%")
+        if parts_cs:
+            return " ".join(parts_cs)[: LIMITS["auto_summary"]]
     if "metrics" in by_type and by_type["metrics"].get("items"):
         parts = [
             f"{it.get('label')}: {it.get('value')}{it.get('unit') or ''}"
@@ -2170,6 +2292,14 @@ def normalize_meta(
             if k in raw and raw[k] is not None:
                 return True, raw[k]
         return False, None
+
+    has_cl, raw_cl = _pick_meta("card_layout", "cardLayout", "layout")
+    if has_cl:
+        norm_cl = normalize_card_layout(raw_cl)
+        if norm_cl:
+            meta["card_layout"] = norm_cl
+        else:
+            meta.pop("card_layout", None)
 
     has_cm, raw_cm = _pick_meta("card_mode", "cardMode")
     if has_cm:
