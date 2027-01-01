@@ -397,6 +397,7 @@ TOP_LEVEL_FIELD_ALIASES: dict[str, list[str]] = {
     "devices": ["device_keys"],
     "timeline_append": ["timelineAppend"],
     "html_mode": ["htmlMode"],
+    "hide_after": ["hideAfter", "collapse_after", "collapseAfter"],
 }
 
 # 顶层简写键：不必写 blocks 数组即可生成对应块（gallery / markdown 只能放进 blocks）。
@@ -601,8 +602,8 @@ PUSH_SCHEMA_V1: dict[str, Any] = {
             "complete_ttl",
         ],
         "process_defaults": {
-            "hide_after": 0,
-            "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）后自动流转为已结束并按 hide_after 自动隐藏（未设置时默认 0 秒立即隐藏）",
+            "hide_after": 7200,
+            "ends_at_behavior": "到达 ends_at（或 ends_in 推算的结束时刻）或流转为 completed/failed/stale 后，按推送端定义的 hide_after（别名 collapse_after，秒）延迟自动收起至「已结束」折叠区；未定义时默认 7200 秒（2 小时）自动收起，传 0 立即收起，传 -1 永不自动收起",
             "restore_behavior": "推送端主动更新 card_state=live 或将 ends_at/ends_in 延后至未来时间即可自动恢复显示",
         },
         "min_refresh_interval_seconds": 1,
@@ -2398,7 +2399,7 @@ def normalize_meta(
         else:
             meta.pop("stale_after", None)
 
-    has_ha, raw_ha = _pick_meta("hide_after", "hideAfter")
+    has_ha, raw_ha = _pick_meta("hide_after", "hideAfter", "collapse_after", "collapseAfter")
     if has_ha:
         if isinstance(raw_ha, str) and raw_ha.strip().lower() in {"", "default", "none", "null"}:
             meta.pop("hide_after", None)

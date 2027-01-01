@@ -242,9 +242,14 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         self.assertAlmostEqual(ext_msg["ends_at"], future_ts, places=2)
         self.assertEqual(ext_msg["hide_after"], 120)
 
-        # 传入 hide_after="default" 可清空协议显式覆盖，回退默认（立即隐藏）
+        # 传入 hide_after="default" 可清空协议显式覆盖，回退默认（7200 秒 = 2 小时自动收起）
         res_clear = self.svc.patch_card("timed-process", {"hide_after": "default"})
         self.assertIsNone(res_clear["message"]["hide_after"])
+        # 支持别名 collapse_after
+        res_alias = self.svc.patch_card("timed-process", {"collapse_after": 1800})
+        self.assertEqual(res_alias["message"]["hide_after"], 1800)
+        from poster.schema import PUSH_SCHEMA_V1
+        self.assertEqual(PUSH_SCHEMA_V1["card_lifecycle"]["process_defaults"]["hide_after"], 7200)
 
         # 5. 极简 URL (/p/<key>/...) 同样支持 card_mode / ends_in / hide_after 参数及进度 100% 自动完成
         import json
