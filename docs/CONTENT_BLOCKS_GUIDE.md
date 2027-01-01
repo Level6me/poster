@@ -13,7 +13,7 @@
 | 契约常量 + 归一化实现 | `poster/schema.py` | **唯一权威**：`VALID_BLOCK_TYPES`、`BLOCK_*`、`ACTIONS_SPEC`、`HTML_WHITELIST_SPEC`、`PUSH_SCHEMA_V1`、`normalize_*` |
 | 落盘机器可读契约 | `docs/push-schema-v1.json` | 离线 diff、CI 校验、第三方代码生成；由 `python tools/export_push_schema.py` 从 `PUSH_SCHEMA_V1` 导出 |
 | 运行时契约端点 | `GET /api/v1/schema` | 返回与 JSON 完全相同的 `PUSH_SCHEMA_V1` 对象（无需鉴权） |
-| 跨端同步守卫 | `tests/web/push_schema_contract.test.js`、`tests/test_push_schema_contract.py` | 断言 8 处类型清单一致、7 块参数化归一化行为正确 |
+| 跨端同步守卫 | `tests/web/push_schema_contract.test.js`、`tests/test_push_schema_contract.py` | 断言跨端类型清单一致、全部 **106 种**原生块（7 基础 + 21 v2 + 16 v3 + 62 v4）归一化行为正确 |
 | 面向接入者的文档 | `README.md` §2、本指南 | 人读规范、示例、SOP |
 
 **不要把「代码里有实现」当成「有规范」**：新增块类型时，只改渲染代码会立刻被同步守卫拦下。
@@ -38,7 +38,7 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 ├── 顶层标量字段     title / subtitle / summary / body / footer / channel / thread / tags ...
 ├── 顶层媒体字段     image / images / icon / url / copy / auto_copy
 ├── 顶层控制字段     mode / card_key / level / tone / privacy / pinned / ttl / delete / schedule_at ...
-├── blocks[]         ← 本指南的 7 种结构化块（可任意顺序、任意数量混排）
+├── blocks[]         ← 106 种原生结构化块（7 基础块 + 99 Blocks v2/v3/v4，可任意顺序混排）
 ├── actions[]        ← 3 种交互动作（与 blocks 平级，最多 8 项）
 └── history{}        ← metrics 的趋势历史（配合实时卡 patch）
 ```
@@ -263,8 +263,8 @@ limits / endpoint_capabilities / clients / media_upload / versioning
 
 | 端 | 能显示 | 关键限制 |
 | --- | --- | --- |
-| Web PWA 详情 | 7 块 + 3 动作 + 灯箱 + HTML 双模式 | 未知块 `buildBlockNode` 返回 `null` |
-| iOS App 详情 | 7 块 + 3 动作 | HTML 统一 WKWebView 禁 JS；MarkdownUI 缺失降级；外链仅 https；未知块 `EmptyView()` |
+| Web PWA 详情 | 7 基础块 + 99 Blocks v2/v3/v4（共 106 块）+ 3 动作 + 灯箱 + HTML 双模式 | 未知块 `buildBlockNode` 返回 `null` |
+| iOS App 详情 | 全量 106 种原生 SwiftUI 块（含交互式股票 K 线与自由画布）+ 3 动作 | HTML 统一 WKWebView 禁 JS；外链仅 https；未知块 `EmptyView()` |
 | Web Push（SW） | `title/body/icon/badge/tag/`**单张** `image`、`copy`、跳转 `url` | 无原生 category 按钮；`media_urls` 只预缓存；≤ 4096 B |
 | APNs + NSE | 文本、`icon` 头像、`image` 主图附件、`media_urls`（≤8）、copy category、thread-id、badge | **不渲染任何 block**；`privacy` / `delete` 跳过媒体下载；同源 URL 校验；≤ 4096 B |
 | Widget / 灵动岛 / Live Activity | 仅 `progress` + `summary` | 只取 `pinned && !privacy` 前 20 张实时卡 |

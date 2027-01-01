@@ -62,8 +62,8 @@ Poster 是一套自托管私有推送与实时数据卡片系统。本仓库为 
 
 1. **无字符限制的富文本 Markdown**：完整消息存入 SQLite WAL，通知栏发送标准化轻量摘要（自动适配 APNs 4KB 限制），点开直达 iOS 原生完整排版页面。
 2. **标准结构化数据块引擎 (`poster.push.v1` + Blocks v2/v3/v4 · 106 种原生组件)**：内置 **106 种跨行业原生 Block 组件**（7 种基础块 + 21 种 Blocks v2 含 `stack` 纵列容器与可拖动股票 K 线 `candlestick` + 16 种 Blocks v3 + 62 种 Blocks v4 覆盖金融/AI/运维/高阶可视化/电商/IoT/健康/媒体/出行/办公/验证码等 11 大行业）、自由实时卡画布 `card_layout` 以及 3 种 `actions`，严格按发送顺序混排渲染。
-3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理）、**零线程协程 SSE 实时事件流**（默认单实例上限 512 并发，2 vCPU 实测 1,000 并发长连接线程数零增长、100% 投递，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
-4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口），默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
+3. **原生 iOS 客户端 + 异步 ASGI 引擎 + 端到端加密多通道触达**：服务端基于 **Uvicorn + Starlette 异步 ASGI** 运行，支持 HTTP/2 原生 **APNs**（4 级中断策略 + **RFC 9180 HPKE 端到端密文推送** + 通知服务扩展 NSE 本地离线解密与附件处理 + **每设备 APNs 转发/失败计数**，Web 管理后台 `/admin` → 「设备」页实时查看）、**零线程协程 SSE 实时事件流**（默认单实例上限 512 并发，2 vCPU 实测 1,000 并发长连接线程数零增长、100% 投递，15s 心跳 + 持久化 `sync_events.seq` 断线补偿）、以及基于 RFC 8291/8292 的 Web Push 推送引擎。
+4. **原地静默刷新实时数据卡 (Live Cards)**：`PUT / PATCH /api/v1/cards/<key>` 支持常驻监控与过程任务双模式、指标 Deep Merge、**`patch_blocks` 按 `block.id` 1Hz 局部增量刷新**（支持 `chart.append` / `log_tail.append_lines` / `status_strip.append_point` 滑动窗口）、**零裁切 `3U`/`4U` 整块装配预览与过期/已完成自动折叠收纳**，默认 `notify: false` 不打扰锁屏；触发阈值时可传 `notify: true` 弹出告警。
 5. **多级分类与全文检索**：`父频道 / 子频道 (Channel，支持自定义图标与独立免打扰时段) -> 话题线程 (Thread) -> 标签 (Tags)`，内置 SQLite FTS5 `trigram` 索引（同时覆盖正文与结构化数据块全文检索）。
 6. **极简 URL 推送入口**：除标准 JSON API 外，同时支持 `/p/<key>/标题/内容`、`/p/<key>/标题/副标题/内容` 极简短链与 `channel`/`copy`/`auto_copy`/`icon`/`image`/`url`/`level`/`ttl`/`is_archive`/`card_key`/`delete`/`delay`/`privacy`/`sound` 等标准参数。
 7. **协议自描述与轻量化接入**：可通过 `GET /api/v1/schema` 编程查询完整推送规范，并附带零依赖 Python / Node.js 单文件客户端与 iOS App 内置一键测试工具。
