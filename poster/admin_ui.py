@@ -252,6 +252,7 @@ button, a, input, select, textarea, label, .card, .dock, .modal-sheet, .table-wr
               <th>设备</th>
               <th>状态</th>
               <th>版本</th>
+              <th>APNs 转发</th>
               <th>最近心跳</th>
               <th>最近状态</th>
               <th class="col-right">操作</th>
@@ -1139,11 +1140,19 @@ function renderDevicesTable() {{
       const pushTs = formatLocalDateTime(d.last_push_ok_at);
       errText = `<span style="color:var(--success);font-size:12px;">✓ 已提交</span> <span class="val-sub mono tabular">${{escapeHtml(pushTs || '—')}}</span>`;
     }}
+    const sentCnt = Number(d.push_sent_count || 0);
+    const failCnt = Number(d.push_failed_count || 0);
+    let fwdCell = '<span class="val-sub">—</span>';
+    if (!isAppOnly) {{
+      const failSub = failCnt > 0 ? `<div class="val-sub mono tabular" style="color:var(--danger);font-size:11px;">失败 ${{failCnt.toLocaleString()}}</div>` : '';
+      fwdCell = `<div class="mono tabular" style="font-weight:600;">${{sentCnt.toLocaleString()}}</div>${{failSub}}`;
+    }}
     const testBtn = isAppOnly ? '' : `<button class="action-btn" onclick="sendDevTest('${{encId}}')">测试</button>`;
     return `<tr>
       <td><div style="font-weight:600;display:flex;align-items:center;gap:6px;"><span>${{kindIcon}}</span><span>${{escapeHtml(devLabel)}}</span>${{chanTag}}</div><div class="geo-subline">${{escapeHtml(platLabel)}}</div></td>
       <td>${{tag}}</td>
       <td class="mono tabular">${{escapeHtml(d.app_version || '—')}}</td>
+      <td>${{fwdCell}}</td>
       <td>${{timeCell(d.last_seen_at)}}</td>
       <td>${{errText}}</td>
       <td class="col-right">
@@ -1165,7 +1174,7 @@ function openDevMenu(ev, trigger, encId, isMuted) {{
   togglePopover(trigger, 'row-popover');
 }}
 async function sendDevTest(encId) {{
-  try {{ await api('POST', `/api/admin/devices/${{encId}}/test`, {{}}); showToast('测试推送已发送', {{type:'success'}}); }}
+  try {{ await api('POST', `/api/admin/devices/${{encId}}/test`, {{}}); showToast('测试推送已发送', {{type:'success'}}); loadDevices(); }}
   catch (e) {{ showToast(e.message, {{type:'danger'}}); }}
 }}
 async function setDevMute(encId, muted) {{

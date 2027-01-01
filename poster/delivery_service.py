@@ -584,7 +584,8 @@ class DeliveryServiceMixin:
                         with self._device_seen_lock:
                             self._device_seen_flushed[str(dev_id)] = now
                         conn.execute(
-                            "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='' WHERE id=?",
+                            "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='', "
+                            "push_sent_count=COALESCE(push_sent_count, 0)+1 WHERE id=?",
                             (now, now, dev_id),
                         )
                         if oid:
@@ -635,7 +636,8 @@ class DeliveryServiceMixin:
                         if is_gone:
                             pruned += 1
                             conn.execute(
-                                "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=? WHERE id=?",
+                                "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=?, "
+                                "push_failed_count=COALESCE(push_failed_count, 0)+1 WHERE id=?",
                                 (now, err_msg, dev_id),
                             )
                         else:
@@ -644,10 +646,17 @@ class DeliveryServiceMixin:
                                 if reason == "E2EPublicKeyMissing"
                                 else ("retrying" if requeued else "error")
                             )
-                            conn.execute(
-                                "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=? WHERE id=?",
-                                (now, push_st, err_msg, dev_id),
-                            )
+                            if requeued:
+                                conn.execute(
+                                    "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=? WHERE id=?",
+                                    (now, push_st, err_msg, dev_id),
+                                )
+                            else:
+                                conn.execute(
+                                    "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=?, "
+                                    "push_failed_count=COALESCE(push_failed_count, 0)+1 WHERE id=?",
+                                    (now, push_st, err_msg, dev_id),
+                                )
             if any_requeued:
                 self._wake_bg()
             if has_apns and sent > 0:
@@ -860,7 +869,8 @@ class DeliveryServiceMixin:
                     succeeded += 1
                     conn.execute("DELETE FROM delivery_outbox WHERE id=?", (oid,))
                     conn.execute(
-                        "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='' WHERE id=?",
+                        "UPDATE devices SET last_seen_at=?, last_push_ok_at=?, last_push_status='ok', last_error='', "
+                        "push_sent_count=COALESCE(push_sent_count, 0)+1 WHERE id=?",
                         (t_done, t_done, dev_id),
                     )
                 else:
@@ -889,13 +899,15 @@ class DeliveryServiceMixin:
                     )
                     if is_gone:
                         conn.execute(
-                            "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=? WHERE id=?",
+                            "UPDATE devices SET active=0, last_push_error_at=?, last_push_status='gone', last_error=?, "
+                            "push_failed_count=COALESCE(push_failed_count, 0)+1 WHERE id=?",
                             (t_done, err_msg, dev_id),
                         )
                     else:
                         push_st = "e2e_key_missing" if reason == "E2EPublicKeyMissing" else "error"
                         conn.execute(
-                            "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=? WHERE id=?",
+                            "UPDATE devices SET last_push_error_at=?, last_push_status=?, last_error=?, "
+                            "push_failed_count=COALESCE(push_failed_count, 0)+1 WHERE id=?",
                             (t_done, push_st, err_msg, dev_id),
                         )
 

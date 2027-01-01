@@ -389,6 +389,10 @@ class DevicesServiceMixin:
             "last_push_error_at": float(row.get("last_push_error_at") or 0),
             "last_push_status": str(row.get("last_push_status") or ""),
             "last_error": row["last_error"],
+            "push_sent_count": int(row.get("push_sent_count") or 0),
+            "push_failed_count": int(row.get("push_failed_count") or 0),
+            "apns_sent_count": int(row.get("push_sent_count") or 0) if ch_type == "apns" else 0,
+            "apns_failed_count": int(row.get("push_failed_count") or 0) if ch_type == "apns" else 0,
         }
 
     def prune_stale_devices(self, *, owner_key_id: int | None = None, max_idle_seconds: float = 86400.0) -> int:

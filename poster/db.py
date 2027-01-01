@@ -419,7 +419,9 @@ class PosterDB:
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL,
                     last_seen_at REAL NOT NULL,
-                    last_error TEXT NOT NULL DEFAULT ''
+                    last_error TEXT NOT NULL DEFAULT '',
+                    push_sent_count INTEGER NOT NULL DEFAULT 0,
+                    push_failed_count INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -451,6 +453,10 @@ class PosterDB:
                 conn.execute("ALTER TABLE devices ADD COLUMN last_push_error_at REAL NOT NULL DEFAULT 0")
             if "last_push_status" not in dev_cols:
                 conn.execute("ALTER TABLE devices ADD COLUMN last_push_status TEXT NOT NULL DEFAULT ''")
+            if "push_sent_count" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN push_sent_count INTEGER NOT NULL DEFAULT 0")
+            if "push_failed_count" not in dev_cols:
+                conn.execute("ALTER TABLE devices ADD COLUMN push_failed_count INTEGER NOT NULL DEFAULT 0")
             if dev_owner_added:
                 conn.execute("UPDATE devices SET owner_key_id=? WHERE owner_key_id=0", (self._legacy_owner_id(conn),))
             conn.execute(
