@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export & verify cross-repo golden PosterMessage payloads covering all 26 block types.
+"""Export & verify cross-repo golden PosterMessage payloads covering all 106 block types.
 
 Run without flags to regenerate `docs/golden-payloads-v1.json`.
 Run with `--check` in CI to assert the committed snapshot matches `PosterService.push()`.
@@ -22,7 +22,7 @@ from poster.service import PosterService
 
 GOLDEN_OUT = ROOT / "docs" / "golden-payloads-v1.json"
 
-ALL_26_BLOCK_TYPES = [
+ALL_BLOCK_TYPES = [
     "metrics",
     "progress",
     "bilingual",
@@ -75,9 +75,9 @@ def _raw_all_blocks_payload() -> dict:
     return {
         "channel": "ops",
         "thread": "golden-contract",
-        "title": "All 26 Blocks Golden Contract",
-        "subtitle": "poster.push.v1 + Blocks v2",
-        "summary": "Golden fixture covering all 7 core blocks and 19 dashboard blocks",
+        "title": "All 106 Blocks Golden Contract",
+        "subtitle": "poster.push.v1 (Core + v2 + v3 + v4)",
+        "summary": "Golden fixture covering all 106 native blocks (7 core + 21 v2 + 16 v3 + 62 v4)",
         "tone": "accent",
         "level": "active",
         "tags": ["contract", "v1"],
@@ -86,7 +86,7 @@ def _raw_all_blocks_payload() -> dict:
         "actions": [
             {"type": "open_url", "label": "文档", "url": "https://poster.level6.me", "tone": "accent"},
             {"type": "copy", "label": "复制", "text": "GOLDEN-OK", "tone": "neutral"},
-            {"type": "mark_read", "label": "已读", "tone": "success"},
+            {"type": "webhook", "label": "回调", "url": "https://poster.level6.me/health", "tone": "success"},
         ],
         "blocks": [
             {
@@ -623,12 +623,12 @@ def build_golden_document() -> dict:
             msg["created_at"] = 1798600000.0
             msg["updated_at"] = 1798600000.0
             found_types = [b["type"] for b in msg["blocks"]]
-            missing = [t for t in ALL_26_BLOCK_TYPES if t not in found_types]
+            missing = [t for t in ALL_BLOCK_TYPES if t not in found_types]
             if missing:
                 raise RuntimeError(f"Golden payload missing block types: {missing}")
             return {
                 "schema": "poster.push.v1",
-                "expected_block_types": ALL_26_BLOCK_TYPES,
+                "expected_block_types": ALL_BLOCK_TYPES,
                 "messages": [msg],
             }
         finally:

@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 
 from poster.schema import normalize_blocks, normalize_push_payload
-from poster.schema_blocks_v3 import BLOCKS_V3_TYPE_ALIASES, BLOCKS_V3_TYPES
+from poster.schema_blocks_v3 import BLOCKS_V3_LIMITS, BLOCKS_V3_TYPE_ALIASES, BLOCKS_V3_TYPES
 
 
 class TestBlocksV3V190(unittest.TestCase):
@@ -48,3 +48,35 @@ class TestBlocksV3V190(unittest.TestCase):
 
     def test_link_card_rejects_javascript_url(self) -> None:
         self.assertEqual(normalize_blocks([{"type": "link_card", "title": "Bad", "url": "javascript:alert(1)"}]), [])
+        self.assertEqual(normalize_blocks([{"type": "link_card", "title": "BadData", "url": "data:text/html,<h1>x</h1>"}]), [])
+        self.assertEqual(normalize_blocks([{"type": "link_card", "title": "BadFile", "url": "file:///etc/passwd"}]), [])
+
+    def test_all_16_v3_empty_blocks_dropped_and_oversized_arrays_clamped(self) -> None:
+        for btype in BLOCKS_V3_TYPES:
+            with self.subTest(empty_block=btype):
+                self.assertEqual(normalize_blocks([{"type": btype}]), [])
+
+        # 超长数组截断与非法数值过滤
+        many_tickers = [{"symbol": f"S{i}", "price": str(i), "sparkline": list(range(100))} for i in range(40)]
+        t_out = normalize_blocks([{"type": "ticker_strip", "items": many_tickers}])[0]
+        self.assertLessEqual(len(t_out["items"]), BLOCKS_V3_LIMITS["ticker_strip"]["max_items"])
+        self.assertLessEqual(len(t_out["items"][0]["sparkline"]), BLOCKS_V3_LIMITS["ticker_strip"]["max_sparkline"])
+
+        many_tasks = [{"label": f"task-{i}", "status": "unknown_st"} for i in range(50)]
+        c_out = normalize_blocks([{"type": "checklist", "items": many_tasks}])[0]
+        self.assertLessEqual(len(c_out["items"]), BLOCKS_V3_LIMITS["checklist"]["max_items"])
+
+        many_kv = [{"label": f"k{i}", "value": "v" * 300} for i in range(40)]
+        kv_out = normalize_blocks([{"type": "kv_grid", "items": many_kv}])[0]
+        self.assertLessEqual(len(kv_out["items"]), BLOCKS_V3_LIMITS["kv_grid"]["max_items"])
+        self.assertLessEqual(len(kv_out["items"][0]["value"]), 160)
+
+        # NaN / Inf / 非数字输入不会导致异常或非法 JSON 浮点
+        radar_out = normalize_blocks([
+            {
+                "type": "radar",
+                "axes": ["A", "B", "C"],
+                "series": [{"name": "S1", "values": [float("nan"), float("inf"), "bad", 42]}],
+            }
+        ])
+        self.assertIsInstance(radar_out, list)

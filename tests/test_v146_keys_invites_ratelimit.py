@@ -8,7 +8,9 @@ import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+_NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
 from poster.db import PosterDB
 from poster.server import PosterHTTPServer
@@ -42,7 +44,7 @@ class TestV146KeysInvitesAndRateLimit(unittest.TestCase):
             hdrs["Content-Type"] = "application/json"
         req = Request(self.base + path, data=data, headers=hdrs, method=method)
         try:
-            with urlopen(req, timeout=5) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except HTTPError as err:
             raw = err.read().decode("utf-8")

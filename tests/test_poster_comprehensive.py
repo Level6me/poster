@@ -1058,8 +1058,9 @@ class TestRichMediaHtmlLayoutAndUpload(unittest.TestCase):
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         req = urllib.request.Request(f"{self.base}{path}", data=body, headers=headers or {}, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with opener.open(req, timeout=5) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as exc:
             return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()

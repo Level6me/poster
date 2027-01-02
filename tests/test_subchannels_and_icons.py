@@ -262,12 +262,13 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             url1 = (
                 f"http://127.0.0.1:{port}/p/{key}/deploy/running"
                 "?mode=upsert&card_key=url-job&card_mode=process&progress=50&ends_in=600&hide_after=180"
             )
-            with urllib.request.urlopen(url1, timeout=5) as resp:
+            with opener.open(url1, timeout=5) as resp:
                 b1 = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(b1["message"]["card_mode"], "process")
                 self.assertEqual(b1["message"]["card_state"], "live")
@@ -278,7 +279,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 f"http://127.0.0.1:{port}/p/{key}/deploy/done"
                 "?mode=upsert&card_key=url-job&card_mode=process&progress=100"
             )
-            with urllib.request.urlopen(url2, timeout=5) as resp:
+            with opener.open(url2, timeout=5) as resp:
                 b2 = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(b2["message"]["card_state"], "completed")
                 self.assertGreater(b2["message"]["finished_at"], 0)
@@ -305,6 +306,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
         port = srv.server_address[1]
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             # scope=live_cards 仅清空实时卡，保留普通消息
             req_live = urllib.request.Request(
@@ -313,7 +315,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 headers={"X-Poster-Key": key, "Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req_live, timeout=5) as resp:
+            with opener.open(req_live, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(body["ok"])
@@ -328,7 +330,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 headers={"X-Poster-Key": key, "Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with opener.open(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(body["ok"])
@@ -347,7 +349,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 headers={"X-Poster-Key": key, "Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req_all, timeout=5) as resp:
+            with opener.open(req_all, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(body["scope"], "all")
@@ -360,7 +362,7 @@ class TestSubchannelsAndChannelIcons(unittest.TestCase):
                 method="POST",
             )
             with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(req404, timeout=5)
+                opener.open(req404, timeout=5)
             self.assertEqual(ctx.exception.code, 404)
         finally:
             srv.shutdown()

@@ -27,7 +27,7 @@ from poster.service import PosterService
 
 
 class TestSurfaceSpecContract(unittest.TestCase):
-    def test_all_26_blocks_classified_without_gaps_or_duplicates(self) -> None:
+    def test_all_106_blocks_classified_without_gaps_or_duplicates(self) -> None:
         tiers = [
             SURFACE_BLOCK_TIERS["tier1_native"],
             SURFACE_BLOCK_TIERS["tier2_widget_native_island_degraded"],

@@ -121,6 +121,13 @@
           "tone": "neutral",
           "type": "copy",
           "value": "GOLDEN-OK"
+        },
+        {
+          "label": "回调",
+          "method": "POST",
+          "tone": "success",
+          "type": "webhook",
+          "url": "https://poster.level6.me/health"
         }
       ],
       "auto_copy": false,
@@ -2342,15 +2349,15 @@
       "starred": false,
       "started_at": 0.0,
       "state_label": "",
-      "subtitle": "poster.push.v1 + Blocks v2",
-      "summary": "Golden fixture covering all 7 core blocks and 19 dashboard blocks",
+      "subtitle": "poster.push.v1 (Core + v2 + v3 + v4)",
+      "summary": "Golden fixture covering all 106 native blocks (7 core + 21 v2 + 16 v3 + 62 v4)",
       "surface": null,
       "tags": [
         "contract",
         "v1"
       ],
       "thread": "golden-contract",
-      "title": "All 26 Blocks Golden Contract",
+      "title": "All 106 Blocks Golden Contract",
       "tone": "accent",
       "updated_at": 1798600000.0,
       "url": "https://poster.level6.me"

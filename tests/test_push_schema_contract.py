@@ -1,8 +1,8 @@
-"""poster.push.v1 契约测试：代码/JSON 同源 + 七种块逐块参数化归一化。
+"""poster.push.v1 契约测试：代码/JSON 同源 + 全量 106 种块逐块参数化归一化与边界校验。
 
-与 tests/web/push_schema_contract.test.js 互补：
-- 本文件验证「契约对象与落盘 JSON 一致」以及后端归一化行为；
-- Node 守卫验证「后端 / Web / iOS / 文档的 8 处类型清单一致」。
+与跨仓黄金样例（`docs/golden-payloads-v1.json` + iOS `PosterSharedKitTests`）互补：
+- 本文件验证服务端契约对象与落盘 `docs/push-schema-v1.json` 字节同源及归一化边界行为；
+- 黄金样例与 iOS 单测共同验证两端全部 106 种块解码一致、零未知回退。
 """
 from __future__ import annotations
 

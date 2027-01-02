@@ -20,15 +20,15 @@
   2. 单元测试通过：`python3 -m unittest discover -s tests -p "test_*.py"`。
 
 ## 5. Git 推送与 PyPI 自动发版流程
-1. 提交变更并推送主分支：
+1. 提交变更（包含 `poster/__init__.py` 中递增后的 `__version__`）并推送主分支：
    ```bash
    git push origin main
    ```
-2. 创建与 `__version__` 严格一致的 `v*` 标签并推送（自动触发 `.github/workflows/publish-pypi.yml` 通过 PyPI Trusted Publishing 发布 `poster-server`）：
-   ```bash
-   git tag -a v<版本号> -m "Release v<版本号>"
-   git push origin v<版本号>
-   ```
+2. `.github/workflows/publish-pypi.yml` 监听 `main` 分支上 `poster/__init__.py` 的变更（亦支持 GitHub Actions `workflow_dispatch` 手动触发），自动执行：
+   - 核验该版本尚未在 PyPI 发布；
+   - 运行完整单元测试并 `uv build` 构建 sdist / wheel；
+   - 通过 PyPI Trusted Publishing 发布 `poster-server`；
+   - 若对应 `v<版本号>` 标签尚不存在，自动创建并推送 `v<版本号>` 标签与 GitHub Release（**无需**单独手打标签去触发工作流）。
 3. 核验发版结果：
    - 确认 GitHub Actions `Publish to PyPI` 全部步骤通过；
    - 确认 `https://pypi.org/pypi/poster-server/json` 返回最新版本号且 `.whl` 包含完整静态资源与 CLI 入口（`poster` / `poster-server`）。

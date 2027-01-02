@@ -6,7 +6,9 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+
+_NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
 from poster.db import PosterDB
 from poster.server import PosterHTTPServer
@@ -29,7 +31,7 @@ class TestV148BootstrapFullLiveCards(unittest.TestCase):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urlopen(req, timeout=5) as r:
+        with _NO_PROXY_OPENER.open(req, timeout=5) as r:
             self.token = json.loads(r.read().decode())["token"]
 
     def tearDown(self) -> None:
@@ -65,7 +67,7 @@ class TestV148BootstrapFullLiveCards(unittest.TestCase):
             headers={"Authorization": f"Bearer {self.token}"},
             method="GET",
         )
-        with urlopen(req, timeout=5) as r:
+        with _NO_PROXY_OPENER.open(req, timeout=5) as r:
             boot = json.loads(r.read().decode())
         cards = boot["cards"]["items"]
         self.assertEqual(len(cards), 1)

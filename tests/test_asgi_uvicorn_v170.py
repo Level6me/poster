@@ -156,10 +156,14 @@ class TestModularSplitContract(unittest.TestCase):
         server_lines = len((poster_dir / "server.py").read_text(encoding="utf-8").splitlines())
         auth_lines = len((poster_dir / "auth.py").read_text(encoding="utf-8").splitlines())
         schema_lines = len((poster_dir / "schema.py").read_text(encoding="utf-8").splitlines())
+        read_routes_lines = len((poster_dir / "handler_routes.py").read_text(encoding="utf-8").splitlines())
+        write_routes_lines = len((poster_dir / "handler_write_routes.py").read_text(encoding="utf-8").splitlines())
         self.assertLess(service_lines, 2700)
         self.assertLess(server_lines, 600)
         self.assertLess(auth_lines, 1000)
-        self.assertLess(schema_lines, 3000)
+        self.assertLess(schema_lines, 2200)
+        self.assertLess(read_routes_lines, 1000)
+        self.assertLess(write_routes_lines, 1500)
 
     def test_golden_payloads_snapshot_in_sync(self) -> None:
         import subprocess
